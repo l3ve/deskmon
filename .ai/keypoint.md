@@ -126,6 +126,7 @@
 - 截图覆盖层中的 `[hidden]` 需要专用 CSS 强制 `display: none`，避免工具栏的 `display: grid` 覆盖 HTML 隐藏属性。
 - 截图工具栏初始隐藏；有效选区完成后按下方优先、上方兜底定位，正常选区与工具栏之间保持 8px 间距。
 - MCP 试验优先作为开发期本地 stdio server，暴露 repo 状态、日志、PRD 和 QA 动作；不要把 AI 对话/长期记忆直接并入 V1 产品体验，涉及剪贴板或笔记本内容时默认只读或显式确认。
+- 后续 AI 对话由用户选定直连 DeepSeek API，Deskmon 自主管理本地工具。首个工具为文件夹整理，交互与权限边界见 `docs/superpowers/specs/2026-11-30-deepseek-assistant-design.md` 草案。
 - `deskmon notify` 只公开 macOS 本地 CLI；应用未运行时静默成功，不自动启动应用。
 - PRD 011 要求所有可见宠物提醒保持原位置和常态尺寸，不再放大、居中或缩回；成功和普通提醒只按原尺寸播放一轮 `celebrate`，错误保持 `idle`。
 - README 只描述当前已实现能力；历史方案留在 PRD 与日志中，不再混入当前使用说明。
