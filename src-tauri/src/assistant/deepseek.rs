@@ -2,43 +2,20 @@ use super::trace::TraceContext;
 use reqwest::{header::ACCEPT, redirect::Policy, StatusCode};
 use serde::{de::IgnoredAny, Deserialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
-const CHAT_MAX_TOKENS: u32 = 8192;
-const TOOL_MAX_TOKENS: u32 = 16384;
+const MAX_TOKENS: u32 = 8192;
 const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
-const MAX_CALLS: usize = 16;
 const CANCELLED: &str = "已停止 DeepSeek 回复";
 const MALFORMED: &str = "DeepSeek 返回了无法识别的数据";
 const INCOMPLETE: &str = "DeepSeek 回复意外中断，请重试";
 const OVERSIZED: &str = "DeepSeek 回复数据超过大小限制";
 const SERVER_ERROR: &str = "DeepSeek 服务未能完成回复，请重试";
 const TIMED_OUT: &str = "DeepSeek 回复超时，请重试";
-
-#[derive(Debug)]
-pub(super) struct Turn {
-    pub(super) content: String,
-    pub(super) calls: Vec<ToolCall>,
-    finish_reason: &'static str,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct ToolCall {
-    pub(super) id: String,
-    pub(super) name: String,
-    pub(super) arguments: String,
-}
-
-impl ToolCall {
-    pub(super) fn to_wire(&self) -> Value {
-        json!({"id":self.id, "type":"function", "function":{"name":self.name, "arguments":self.arguments}})
-    }
-}
 
 pub(super) struct Client {
     http: reqwest::Client,
@@ -71,27 +48,34 @@ impl Client {
         &self,
         key: &str,
         messages: &[Value],
-        tools: &[Value],
         cancel: &CancellationToken,
         trace: Option<&TraceContext>,
         on_text: impl FnMut(&str) + Send,
-    ) -> Result<Turn, String> {
+    ) -> Result<String, String> {
         let trace = trace.map(|trace| trace.with_secret(key));
         let started = Instant::now();
         let result = self
-            .complete_stream(key, messages, tools, cancel, trace.as_ref(), on_text)
+            .complete_stream(key, messages, cancel, trace.as_ref(), on_text)
             .await;
         if let Some(trace) = &trace {
             match &result {
-                Ok(turn) => trace.record("llm_response", || json!({
-                    "elapsedMs": started.elapsed().as_millis(),
-                    "finish_reason":turn.finish_reason,
-                    "message":{"role":"assistant","content":turn.content,
-                        "tool_calls":turn.calls.iter().map(ToolCall::to_wire).collect::<Vec<_>>()}
-                })),
+                Ok(content) => trace.record("llm_response", || {
+                    json!({
+                        "elapsedMs": started.elapsed().as_millis(),
+                        "finish_reason":"stop",
+                        "message":{"role":"assistant","content":content}
+                    })
+                }),
                 Err(error) => {
-                    let kind = if error == CANCELLED { "llm_cancelled" } else { "llm_error" };
-                    trace.record(kind, || json!({"elapsedMs":started.elapsed().as_millis(),"message":error}));
+                    let kind = if error == CANCELLED {
+                        "llm_cancelled"
+                    } else {
+                        "llm_error"
+                    };
+                    trace.record(
+                        kind,
+                        || json!({"elapsedMs":started.elapsed().as_millis(),"message":error}),
+                    );
                 }
             }
         }
@@ -102,29 +86,20 @@ impl Client {
         &self,
         key: &str,
         messages: &[Value],
-        tools: &[Value],
         cancel: &CancellationToken,
         trace: Option<&TraceContext>,
         mut on_text: impl FnMut(&str) + Send,
-    ) -> Result<Turn, String> {
+    ) -> Result<String, String> {
         if cancel.is_cancelled() {
             return Err(CANCELLED.into());
         }
-        let max_tokens = if tools.is_empty() {
-            CHAT_MAX_TOKENS
-        } else {
-            TOOL_MAX_TOKENS
-        };
-        let mut body = json!({
+        let body = json!({
             "model": "deepseek-flash",
             "messages": messages,
             "thinking": { "type": "disabled" },
             "stream": true,
-            "max_tokens": max_tokens,
+            "max_tokens": MAX_TOKENS,
         });
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
-        }
         if let Some(trace) = trace {
             trace.record(
                 "llm_request",
@@ -211,9 +186,7 @@ struct Stream {
     data: String,
     after_cr: bool,
     received_bytes: usize,
-    output_bytes: usize,
     content: String,
-    calls: BTreeMap<usize, ToolCall>,
     finish_reason: Option<Finish>,
     done: bool,
 }
@@ -245,22 +218,7 @@ enum Finish {
 #[derive(Deserialize)]
 struct Delta {
     content: Option<String>,
-    tool_calls: Option<Vec<CallDelta>>,
-}
-
-#[derive(Deserialize)]
-struct CallDelta {
-    index: usize,
-    id: Option<String>,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    function: Option<FunctionDelta>,
-}
-
-#[derive(Deserialize)]
-struct FunctionDelta {
-    name: Option<String>,
-    arguments: Option<String>,
+    tool_calls: Option<Vec<IgnoredAny>>,
 }
 
 impl Stream {
@@ -353,73 +311,34 @@ impl Stream {
             }
             Some(Finish::InsufficientSystemResource) => return Err(SERVER_ERROR),
             Some(Finish::Aborted) => return Err(INCOMPLETE),
+            Some(Finish::ToolCalls) => return Err(MALFORMED),
             reason => self.finish_reason = reason,
         }
-        for delta in choice.delta.tool_calls.into_iter().flatten() {
-            self.add_call(delta)?;
+        if choice
+            .delta
+            .tool_calls
+            .is_some_and(|calls| !calls.is_empty())
+        {
+            return Err(MALFORMED);
         }
         if let Some(text) = choice.delta.content.filter(|text| !text.is_empty()) {
-            self.add_output_bytes(text.len())?;
+            if self.content.len() + text.len() > MAX_OUTPUT_BYTES {
+                return Err(OVERSIZED);
+            }
             self.content.push_str(&text);
             on_text(&text);
         }
         Ok(())
     }
 
-    fn add_output_bytes(&mut self, len: usize) -> Result<(), &'static str> {
-        self.output_bytes += len;
-        if self.output_bytes > MAX_OUTPUT_BYTES {
-            return Err(OVERSIZED);
-        }
-        Ok(())
-    }
-
-    fn add_call(&mut self, delta: CallDelta) -> Result<(), &'static str> {
-        if delta.index >= MAX_CALLS {
-            return Err(OVERSIZED);
-        }
-        if delta.kind.as_deref().is_some_and(|kind| kind != "function") {
-            return Err(MALFORMED);
-        }
-        let id = delta.id.as_deref().unwrap_or_default();
-        let (name, arguments) = delta.function.as_ref().map_or(("", ""), |function| {
-            (
-                function.name.as_deref().unwrap_or_default(),
-                function.arguments.as_deref().unwrap_or_default(),
-            )
-        });
-        self.add_output_bytes(id.len() + name.len() + arguments.len())?;
-        let call = self.calls.entry(delta.index).or_default();
-        call.id.push_str(id);
-        call.name.push_str(name);
-        call.arguments.push_str(arguments);
-        Ok(())
-    }
-
-    fn finish(self) -> Result<Turn, &'static str> {
+    fn finish(self) -> Result<String, &'static str> {
         if !self.done {
             return Err(INCOMPLETE);
         }
-        let finish_reason = match self.finish_reason {
-            Some(Finish::Stop) if self.calls.is_empty() => "stop",
-            Some(Finish::ToolCalls) if !self.calls.is_empty() => "tool_calls",
-            _ => return Err(MALFORMED),
-        };
-        let mut ids = HashSet::new();
-        for (expected, (&index, call)) in self.calls.iter().enumerate() {
-            if index != expected
-                || call.id.is_empty()
-                || call.name.is_empty()
-                || !ids.insert(&call.id)
-            {
-                return Err(MALFORMED);
-            }
+        if !matches!(self.finish_reason, Some(Finish::Stop)) {
+            return Err(MALFORMED);
         }
-        Ok(Turn {
-            content: self.content,
-            calls: self.calls.into_values().collect(),
-            finish_reason,
-        })
+        Ok(self.content)
     }
 }
 
@@ -449,45 +368,17 @@ mod tests {
                 .push(byte, &mut |piece| text.push_str(piece))
                 .unwrap();
         }
-        let turn = stream.finish().unwrap();
         assert_eq!(text, "你好 👋");
-        assert_eq!(turn.content, "你好 👋");
-        assert!(turn.calls.is_empty());
+        assert_eq!(stream.finish().unwrap(), text);
     }
 
     #[test]
-    fn reassembles_interleaved_tool_calls_and_multiline_sse() {
-        let payload = concat!(
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[\n",
-            "data: {\"index\":1,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"scan\",\"arguments\":\"{\"}},\n",
-            "data: {\"index\":0,\"id\":\"call_\",\"type\":\"function\",\"function\":{\"name\":\"propose_\",\"arguments\":\"{\\\"name\\\":\"}}]}}]}\n\n",
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
-            "{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"plan\",\"arguments\":\"\\\"截图\\\"}\"}},",
-            "{\"index\":1,\"function\":{\"arguments\":\"}\"}}]}}]}\n\n",
-            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
-            "data: [DONE]\n\n",
-        );
-        let mut stream = Stream::default();
-        assert!(stream.push(payload.as_bytes(), &mut |_| {}).unwrap());
-        let turn = stream.finish().unwrap();
-        let calls: Vec<_> = turn
-            .calls
-            .iter()
-            .map(|call| {
-                (
-                    call.id.as_str(),
-                    call.name.as_str(),
-                    call.arguments.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            calls,
-            [
-                ("call_a", "propose_plan", "{\"name\":\"截图\"}"),
-                ("call_b", "scan", "{}")
-            ]
-        );
+    fn rejects_unexpected_tool_calls() {
+        let payload = br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"scan","arguments":"{}"}}]}}]}
+
+"#;
+        let error = Stream::default().push(payload, &mut |_| {}).unwrap_err();
+        assert_eq!(error, MALFORMED);
     }
 
     #[test]
@@ -528,9 +419,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_length_limited_tool_arguments() {
+    fn reports_length_limited_replies() {
         let mut stream = Stream::default();
-        let payload = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"propose_plan\",\"arguments\":\"{\"}}]},\"finish_reason\":\"length\"}]}\n\n";
+        let payload = br#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+"#;
         let error = stream.push(payload, &mut |_| {}).unwrap_err();
         assert_eq!(error, "DeepSeek 回复超过长度限制，请缩短请求后重试");
     }
@@ -555,9 +448,8 @@ mod tests {
                     "model": "deepseek-flash",
                     "thinking": {"type": "disabled"},
                     "stream": true,
-                    "max_tokens": 16384,
+                    "max_tokens": 8192,
                     "messages": [{"role": "user", "content": "测试"}],
-                    "tools": [{"type": "function", "function": {"name": "scan"}}],
                 })
             );
             respond(
@@ -569,21 +461,15 @@ mod tests {
         });
         let client = Client::for_test(endpoint).unwrap();
         let messages = [json!({"role": "user", "content": "测试"})];
-        let tools = [json!({"type": "function", "function": {"name": "scan"}})];
         let cancel = CancellationToken::new();
         let mut emitted = String::new();
-        let turn = client
-            .complete(
-                "sk-test-private",
-                &messages,
-                &tools,
-                &cancel,
-                None,
-                |part| emitted.push_str(part),
-            )
+        let content = client
+            .complete("sk-test-private", &messages, &cancel, None, |part| {
+                emitted.push_str(part)
+            })
             .await
             .unwrap();
-        assert_eq!(emitted, turn.content);
+        assert_eq!(emitted, content);
         assert_eq!(emitted, "你好 👋");
         server.join().unwrap();
     }
@@ -607,17 +493,10 @@ mod tests {
         let mut emitted = String::new();
         let result = tokio::time::timeout(
             TIMEOUT,
-            client.complete(
-                "sk-test-private",
-                &[],
-                &[],
-                &cancel,
-                Some(&context),
-                |part| {
-                    emitted.push_str(part);
-                    cancel.cancel();
-                },
-            ),
+            client.complete("sk-test-private", &[], &cancel, Some(&context), |part| {
+                emitted.push_str(part);
+                cancel.cancel();
+            }),
         )
         .await;
         let _ = finished.send(());
@@ -658,7 +537,6 @@ mod tests {
             .complete(
                 "sk-test-private",
                 &[],
-                &[],
                 &CancellationToken::new(),
                 None,
                 |_| {},
@@ -683,7 +561,6 @@ mod tests {
         let error = client
             .complete(
                 "sk-test-private",
-                &[],
                 &[],
                 &CancellationToken::new(),
                 None,

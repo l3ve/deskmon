@@ -1,8 +1,9 @@
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     borrow::Cow,
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -20,6 +21,7 @@ struct TraceState {
     enabled: bool,
     generation: u64,
     run_id: Option<u128>,
+    file_names: HashMap<u64, String>,
     sequence: u64,
     error: Option<&'static str>,
 }
@@ -110,6 +112,7 @@ impl TraceState {
         context: &TraceContext,
         kind: &'static str,
         data: Value,
+        timestamp: DateTime<Utc>,
     ) -> Result<(), &'static str> {
         let path = self.directory.as_ref().ok_or(DIRECTORY_ERROR)?;
         let directory = storage::open_directory(path).map_err(|_| DIRECTORY_ERROR)?;
@@ -118,7 +121,7 @@ impl TraceState {
         let sequence = self.sequence.checked_add(1).ok_or(WRITE_ERROR)?;
         let event = TraceEvent {
             schema_version: 1,
-            timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            timestamp: timestamp.to_rfc3339_opts(SecondsFormat::Millis, true),
             sequence,
             session_id: &session_id,
             turn_id: context.turn_id,
@@ -128,8 +131,14 @@ impl TraceState {
         };
         let mut line = serde_json::to_vec(&event).map_err(|_| WRITE_ERROR)?;
         line.push(b'\n');
-        storage::append(&directory, &format!("assistant-{session_id}.jsonl"), &line)
-            .map_err(|_| WRITE_ERROR)?;
+        let file_name = self.file_names.entry(context.scope_id).or_insert_with(|| {
+            let started_at = timestamp.with_timezone(&Local);
+            format!(
+                "ai-log-{}-{session_id}.jsonl",
+                started_at.format("%Y%m%d%H%M")
+            )
+        });
+        storage::append(&directory, file_name, &line).map_err(|_| WRITE_ERROR)?;
         self.sequence = sequence;
         Ok(())
     }
@@ -175,7 +184,7 @@ impl TraceContext {
         let mut state = self.log.lock();
         // A toggle may happen while the event payload is being built.
         if state.enabled && state.generation == generation {
-            state.error = state.append(self, kind, data).err();
+            state.error = state.append(self, kind, data, Utc::now()).err();
         }
     }
 }
@@ -409,8 +418,20 @@ mod tests {
         log.set_enabled(true);
         scope.turn(7).request(9).record("chunk", || json!("字"));
 
-        let (_, events) = read_trace(&directory);
+        let (path, events) = read_trace(&directory);
         assert_eq!(events.len(), 2);
+        let first_event_time =
+            DateTime::parse_from_rfc3339(events[0]["timestamp"].as_str().unwrap())
+                .unwrap()
+                .with_timezone(&Local);
+        let session_id = events[0]["sessionId"].as_str().unwrap();
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            format!(
+                "ai-log-{}-{session_id}.jsonl",
+                first_event_time.format("%Y%m%d%H%M")
+            )
+        );
         assert_eq!(events[0]["schemaVersion"], 1);
         assert_eq!(events[0]["sequence"], 1);
         assert_eq!(events[1]["sequence"], 2);
@@ -422,6 +443,29 @@ mod tests {
         assert_eq!(events[0]["type"], "start");
         assert_eq!(events[0]["data"], json!({"text": "line 1\nline 2"}));
         assert!(events[0]["timestamp"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[test]
+    fn trace_keeps_the_first_file_name_across_minutes() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("logs");
+        let log = TraceLog::default();
+        log.configure(Some(directory.clone()), true);
+        let scope = log.scope(0);
+        let first_time = "2026-11-30T08:04:00Z".parse::<DateTime<Utc>>().unwrap();
+        let later_time = first_time + chrono::TimeDelta::minutes(1);
+
+        let mut state = log.lock();
+        state
+            .append(&scope, "start", Value::Null, first_time)
+            .unwrap();
+        state
+            .append(&scope, "next", Value::Null, later_time)
+            .unwrap();
+
+        let (_, events) = read_trace(&directory);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["timestamp"], "2026-11-30T08:05:00.000Z");
     }
 
     #[test]

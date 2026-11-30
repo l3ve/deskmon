@@ -414,7 +414,7 @@ class SettingsController {
     const row = element("div", "settings-assistant-log-row");
     const copy = element("div", "cli-tool-copy");
     const label = element("label", "field-label", "AI 对话日志");
-    const description = element("p", "cli-tool-description", "开启后会在本机保存对话内容、工具参数和文件名。");
+    const description = element("p", "cli-tool-description", "开启后会在本机保存对话内容、模型请求和流式回复。");
     label.htmlFor = "settings-assistant-log-toggle";
     description.id = "settings-assistant-log-description";
     copy.append(label, description);
