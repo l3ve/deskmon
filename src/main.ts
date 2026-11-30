@@ -1,4 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { mountAssistant } from "./assistant";
 import { mountPet } from "./pet";
 import { mountRemember } from "./remember";
 import { mountScreenshot } from "./screenshot";
@@ -16,6 +17,8 @@ const route =
 
 if (route === "settings") {
   mountSettings(root);
+} else if (route === "assistant") {
+  mountAssistant(root);
 } else if (route === "remember") {
   mountRemember(root);
 } else if (route === "screenshot") {

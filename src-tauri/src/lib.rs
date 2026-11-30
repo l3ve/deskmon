@@ -1,3 +1,4 @@
+mod assistant;
 mod countdown;
 mod external_notification;
 mod geometry;
@@ -411,6 +412,10 @@ async fn set_screenshot_shortcut_recording(app: AppHandle, window: WebviewWindow
 }
 
 fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    open_settings_window_at(app, "index.html#settings")
+}
+
+fn open_settings_window_at(app: AppHandle, route: &str) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(SETTINGS_WINDOW) {
         return show_window_in_front(&window);
     }
@@ -418,11 +423,30 @@ fn open_settings_window(app: AppHandle) -> Result<(), String> {
     let window = WebviewWindowBuilder::new(
         &app,
         SETTINGS_WINDOW,
-        WebviewUrl::App("index.html#settings".into()),
+        WebviewUrl::App(route.into()),
     )
     .title("Deskmon 设置")
     .inner_size(920.0, 720.0)
     .min_inner_size(620.0, 520.0)
+    .center()
+    .resizable(true)
+    .build()
+    .map_err(|err| err.to_string())?;
+    show_window_in_front(&window)
+}
+
+fn open_assistant_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(assistant::WINDOW) {
+        return show_window_in_front(&window);
+    }
+    let window = WebviewWindowBuilder::new(
+        &app,
+        assistant::WINDOW,
+        WebviewUrl::App("index.html#assistant".into()),
+    )
+    .title("AI 对话")
+    .inner_size(820.0, 700.0)
+    .min_inner_size(560.0, 480.0)
     .center()
     .resizable(true)
     .build()
@@ -1558,6 +1582,7 @@ fn build_tray_menu(
     builder = builder
         .separator()
         .text("region_screenshot", "区域截图")
+        .text("open_assistant", "AI 对话")
         .separator()
         .text("open_remember", "回忆")
         .separator()
@@ -1607,7 +1632,10 @@ fn build_pet_menu(
             .separator();
     }
 
-    builder = builder.text("region_screenshot", "区域截图").separator();
+    builder = builder
+        .text("region_screenshot", "区域截图")
+        .text("open_assistant", "AI 对话")
+        .separator();
     let remember_submenu = build_remember_reset_submenu(app, state)?;
     builder = builder.item(&remember_submenu).separator();
     builder = builder
@@ -1759,6 +1787,9 @@ fn handle_menu_event(app: &AppHandle, event_id: &str) {
         }
         "open_settings" => {
             let _ = open_settings_window(app.clone());
+        }
+        "open_assistant" => {
+            let _ = open_assistant_window(app.clone());
         }
         "open_remember" => {
             let _ = open_remember_window(app.clone());
@@ -1925,6 +1956,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(global_shortcuts::GlobalShortcuts::default())
+        .manage(assistant::Assistant::default())
         .manage(AppState::default())
         .setup(|app| {
             let loaded_settings = load_settings(app.handle());
@@ -1964,6 +1996,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == assistant::WINDOW {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
             if window.label() == SETTINGS_WINDOW && matches!(event, tauri::WindowEvent::Destroyed | tauri::WindowEvent::Focused(false)) {
                 if let Err(error) = global_shortcuts::set_screenshot_shortcut_recording(window.app_handle(), false) {
                     eprintln!("failed to restore screenshot shortcut: {error}");
@@ -1971,6 +2009,19 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            assistant::assistant_snapshot,
+            assistant::assistant_send,
+            assistant::assistant_stop_reply,
+            assistant::assistant_pick_folder,
+            assistant::assistant_clear_folder,
+            assistant::assistant_reset,
+            assistant::assistant_confirm,
+            assistant::assistant_stop_batch,
+            assistant::assistant_undo,
+            assistant::assistant_open_settings,
+            assistant::assistant_key_status,
+            assistant::assistant_save_key,
+            assistant::assistant_clear_key,
             get_bootstrap,
             get_desktop_snapshot,
             get_pet_window_frame,

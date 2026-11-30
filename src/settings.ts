@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { formatShortcut, shortcutFromEvent, ShortcutRecorder } from "./screenshot/shortcut";
 import type {
   ActivityLevel,
@@ -52,6 +53,14 @@ class SettingsController {
   private statusTone: "neutral" | "success" | "warning" | "error" = "neutral";
   private shortcutBusy = false;
   private shortcutFeedback: string | null = null;
+  private assistantKeyConfigured: boolean | null = null;
+  private assistantKeyBusy = false;
+  private readonly assistantKeyInput = element("input", "settings-assistant-key-input");
+  private readonly assistantKeyStatus = element("span", "cli-tool-state");
+  private readonly assistantKeyFeedback = element("p", "cli-tool-feedback");
+  private readonly assistantKeySave = element("button", "ghost-button", "保存 Key");
+  private readonly assistantKeyClear = element("button", "ghost-button", "清除 Key");
+  private readonly assistantPanel = this.buildAssistantPanel();
   private readonly shortcutRecorder = new ShortcutRecorder(async (recording) => {
     // Wait for earlier preference saves before temporarily changing registration.
     await this.saveQueue;
@@ -63,9 +72,22 @@ class SettingsController {
 
   async start(): Promise<void> {
     this.root.className = "settings-root";
+    let openAssistantOnRender = window.location.hash.split("?")[1] === "assistant";
+    void listen("deskmon-settings-open-assistant", () => {
+      if (!this.bootstrap) {
+        openAssistantOnRender = true;
+        return;
+      }
+      this.focusAssistantSettings();
+      void this.refreshAssistantKey();
+    }).catch(() => {
+      // The initial window route can still open the credential panel.
+    });
     this.bootstrap = await invoke<BootstrapPayload>("get_desktop_snapshot");
     this.customArea = this.bootstrap.settings.customActivityArea;
     this.render();
+    void this.refreshAssistantKey();
+    if (openAssistantOnRender) this.focusAssistantSettings();
     this.installCanvasHandlers();
     window.addEventListener("resize", () => this.drawAreaCanvas());
     window.addEventListener("keydown", (event) => this.handleShortcutKey(event), true);
@@ -83,6 +105,8 @@ class SettingsController {
     if (!this.bootstrap) {
       return;
     }
+    const previousFocus = document.activeElement;
+    const restoreAssistantFocus = previousFocus instanceof HTMLElement && this.assistantPanel.contains(previousFocus);
     const previousScrollTop =
       this.root.querySelector<HTMLElement>(".settings-content")?.scrollTop ?? 0;
     const settings = this.bootstrap.settings;
@@ -154,13 +178,14 @@ class SettingsController {
     areaPanel.append(areaHeader, canvasWrap, this.status);
 
     const content = element("main", "settings-content");
-    content.append(controls, countdownPanel, screenshotPanel, cliToolPanel, areaPanel);
+    content.append(controls, countdownPanel, screenshotPanel, this.assistantPanel, cliToolPanel, areaPanel);
 
     const workspace = element("div", "settings-workspace");
     workspace.append(sidebar, content);
 
     shell.append(header, workspace);
     this.root.append(shell);
+    if (restoreAssistantFocus) previousFocus.focus({ preventScroll: true });
     requestAnimationFrame(() => {
       content.scrollTop = previousScrollTop;
       this.drawAreaCanvas();
@@ -330,6 +355,105 @@ class SettingsController {
     feedback.setAttribute("aria-live", "polite");
     panel.append(header, body, feedback);
     return panel;
+  }
+
+  private buildAssistantPanel(): HTMLElement {
+    const panel = element("section", "settings-panel settings-assistant-panel");
+    panel.setAttribute("aria-labelledby", "settings-assistant-heading");
+    const header = element("div", "panel-header");
+    const heading = element("h2", "", "AI 对话");
+    heading.id = "settings-assistant-heading";
+    header.append(heading, this.assistantKeyStatus);
+
+    const form = element("form", "settings-assistant-form");
+    const label = element("label", "field-label", "DeepSeek API Key");
+    label.htmlFor = "settings-assistant-key";
+    this.assistantKeyInput.id = label.htmlFor;
+    this.assistantKeyInput.type = "password";
+    this.assistantKeyInput.autocomplete = "off";
+    this.assistantKeyInput.spellcheck = false;
+    this.assistantKeyInput.autocapitalize = "none";
+    this.assistantKeyInput.setAttribute("aria-describedby", "settings-assistant-storage");
+    const storage = element("p", "cli-tool-description", "Key 保存在 macOS 钥匙串中。");
+    storage.id = "settings-assistant-storage";
+    const actions = element("div", "screenshot-directory-actions settings-assistant-actions");
+    this.assistantKeySave.type = "submit";
+    this.assistantKeyClear.type = "button";
+    actions.append(this.assistantKeySave, this.assistantKeyClear);
+    form.append(label, this.assistantKeyInput, storage, actions);
+    this.assistantKeyFeedback.setAttribute("role", "status");
+    this.assistantKeyFeedback.hidden = true;
+    panel.append(header, form, this.assistantKeyFeedback);
+
+    this.assistantKeyInput.addEventListener("input", () => this.renderAssistantKeyState());
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void this.updateAssistantKey(true);
+    });
+    this.assistantKeyClear.addEventListener("click", () => void this.updateAssistantKey(false));
+    this.renderAssistantKeyState();
+    return panel;
+  }
+
+  private focusAssistantSettings(): void {
+    requestAnimationFrame(() => {
+      this.assistantPanel.scrollIntoView({ block: "start" });
+      this.assistantKeyInput.focus({ preventScroll: true });
+    });
+  }
+
+  private async refreshAssistantKey(): Promise<void> {
+    if (this.assistantKeyBusy) return;
+    this.assistantKeyBusy = true;
+    this.renderAssistantKeyState();
+    try {
+      this.assistantKeyConfigured = await invoke<boolean>("assistant_key_status");
+    } catch {
+      this.setAssistantKeyFeedback("无法读取 DeepSeek API Key 状态。请检查 macOS 钥匙串后重试。", "error");
+    } finally {
+      this.assistantKeyBusy = false;
+      this.renderAssistantKeyState();
+    }
+  }
+
+  private async updateAssistantKey(save: boolean): Promise<void> {
+    const control = save ? this.assistantKeySave : this.assistantKeyClear;
+    if (control.disabled) return;
+    this.assistantKeyBusy = true;
+    this.assistantKeyFeedback.hidden = true;
+    this.renderAssistantKeyState();
+    try {
+      if (save) {
+        await invoke<void>("assistant_save_key", { key: this.assistantKeyInput.value.trim() });
+      } else {
+        await invoke<void>("assistant_clear_key");
+      }
+      this.assistantKeyConfigured = save;
+      this.assistantKeyInput.value = "";
+      this.setAssistantKeyFeedback(save ? "DeepSeek API Key 已保存。" : "DeepSeek API Key 已清除。", "success");
+    } catch {
+      this.setAssistantKeyFeedback(save ? "无法保存 DeepSeek API Key。请检查 Key 和 macOS 钥匙串后重试。" : "无法清除 DeepSeek API Key。请检查 macOS 钥匙串后重试。", "error");
+    } finally {
+      this.assistantKeyBusy = false;
+      this.renderAssistantKeyState();
+    }
+  }
+
+  private renderAssistantKeyState(): void {
+    const configured = this.assistantKeyConfigured;
+    this.assistantKeyStatus.textContent = configured === null
+      ? (this.assistantKeyBusy ? "正在读取…" : "状态未知")
+      : configured ? "已配置" : "未配置";
+    this.assistantKeyStatus.classList.toggle("success", configured === true);
+    this.assistantKeyInput.readOnly = this.assistantKeyBusy;
+    this.assistantKeySave.disabled = this.assistantKeyBusy || !this.assistantKeyInput.value.trim();
+    this.assistantKeyClear.disabled = this.assistantKeyBusy || configured === false;
+  }
+
+  private setAssistantKeyFeedback(message: string, tone: "error" | "success"): void {
+    this.assistantKeyFeedback.className = `cli-tool-feedback ${tone}`;
+    this.assistantKeyFeedback.textContent = message;
+    this.assistantKeyFeedback.hidden = false;
   }
 
   private async setCliInstalled(installed: boolean): Promise<void> {

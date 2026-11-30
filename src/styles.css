@@ -2308,3 +2308,39 @@ button {
   border-color: #be8588;
   background: #fffafa;
 }
+
+.settings-assistant-panel {
+  flex: 0 0 auto;
+  scroll-margin-top: 2px;
+}
+
+.settings-assistant-form {
+  display: grid;
+  gap: 8px;
+  padding: 12px 16px;
+}
+
+.settings-assistant-key-input {
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid #cbd5ca;
+  border-radius: 6px;
+  color: inherit;
+  background: #f9fbf8;
+}
+
+.settings-assistant-actions {
+  justify-content: flex-end;
+}
+
+@media (prefers-color-scheme: dark) {
+  .settings-assistant-form .field-label {
+    color: #dfe9e2;
+  }
+
+  .settings-assistant-key-input {
+    border-color: #3b4a40;
+    background: #202821;
+  }
+}

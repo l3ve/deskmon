@@ -21,6 +21,10 @@
 - `src-tauri/src/external_notification.rs`: `deskmon notify` 参数、本地 Unix Socket、端点权限和 CLI 安装归属管理。
 - `src-tauri/src/settings.rs`: 用户偏好类型、默认值、逻辑尺寸映射和 settings.json 读写。
 - `src-tauri/src/global_shortcuts.rs`: Tauri 全局热键、唯一原生注册 ID、截图绑定事务和录入暂停/恢复。
+- `src-tauri/src/assistant/mod.rs`: AI 对话与工具授权、预览确认、批次互斥和应用进程内撤销状态。
+- `src-tauri/src/assistant/deepseek.rs` 和 `credential.rs`: DeepSeek 流式响应与工具调用协议、macOS 钥匙串。
+- `src-tauri/src/assistant/files.rs`: 目录扫描、文件身份校验、原子无覆盖移动和撤销。
+- `src/assistant.ts`: AI 对话窗口、计划勾选、进度和执行结果。
 - `src-tauri/vendor/global-hotkey/README.deskmon.md`: global-hotkey 0.8 的 macOS 独占注册上游修复来源及升级移除条件。
 - `src-tauri/assets/tray-icon.png`: macOS 菜单栏专用 template 图标，编译进 Rust，不放进 `src-tauri/icons`。
 - `src-tauri/src/remember.rs`: 「记忆中」临时状态、记忆链加密存储和旧版数据清理。
