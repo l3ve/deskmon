@@ -87,7 +87,7 @@ class AssistantController {
   private readonly input = element("textarea", "assistant-input");
   private readonly inputHint = element("small", "assistant-hint");
   private readonly send = action("发送", "assistant-primary");
-  private readonly plan = action("思考方案", "assistant-plan");
+  private readonly plan = action("发送", "assistant-plan");
   private readonly stopReply = action("停止回复");
   private readonly chooseFolder = action("选择文件夹");
   private readonly clearFolder = action("清除选择");
@@ -314,7 +314,7 @@ class AssistantController {
       ? "输入消息开始对话，也可以选择一个文件夹进行整理。"
       : "正在读取对话…");
     this.pendingHint.hidden = !(snapshot?.pendingFolderPrompt && snapshot.folder);
-    setText(this.pendingHint, "已选择文件夹，点击「思考方案」继续。");
+    setText(this.pendingHint, "已选择文件夹，点击「发送」继续。");
     setText(this.replyStatus, snapshot?.replyRunning ? "正在回复…" : "");
     this.replyStatus.classList.toggle("is-responding", Boolean(snapshot?.replyRunning));
     this.renderMessages(snapshot?.messages ?? []);

@@ -244,7 +244,7 @@ impl Session {
         if !organize && self.folder.is_none() && asks_to_organize(&text) {
             let id = self.allocate_id();
             let trace = self.trace_scope().turn(id);
-            let reply = "请先选择要整理的文件夹，再点「思考方案」。";
+            let reply = "请先选择要整理的文件夹，再点「发送」。";
             trace.record("user_message", || json!({"role":"user","content":text}));
             trace.record(
                 "local_reply",
@@ -271,7 +271,7 @@ impl Session {
             Some(folder)
         } else {
             if self.folder.is_some() {
-                return Err("请使用「思考方案」，或先清除当前文件夹".into());
+                return Err("已选择文件夹，请重新发送或清除当前文件夹".into());
             }
             None
         };
@@ -893,7 +893,7 @@ async fn complete_turn(
                 (Some(folder), None) => dispatch_tool(folder, &call, &mut scan, &mut plan).await,
                 (Some(_), Some(_)) => ToolResponse::Value(json!({"error":"请等用户缩小整理范围"})),
                 (None, _) => {
-                    ToolResponse::Value(json!({"error":"请先选择文件夹，再点「思考方案」"}))
+                    ToolResponse::Value(json!({"error":"请先选择文件夹，再点「发送」"}))
                 }
             };
             let response = match response {
