@@ -133,6 +133,7 @@
 - MCP 试验优先作为开发期本地 stdio server，暴露 repo 状态、日志、PRD 和 QA 动作；不要把 AI 对话/长期记忆直接并入 V1 产品体验，涉及剪贴板或笔记本内容时默认只读或显式确认。
 - AI 对话直连 DeepSeek API，Deskmon 自主管理工具。文件夹整理仅处理用户授权目录的顶层文件，预览后一次确认，全局串行执行移动和撤销。详见 `docs/superpowers/specs/2026-11-30-deepseek-assistant-design.md`。
 - AI 对话日志由用户在偏好设置主动开启，默认关闭。每个会话独立写入本地 JSONL，记录实际请求、SSE 及工具执行，API Key 和认证头排除。见 `docs/assistant-trace.md`。
+- 文件夹整理请求在系统消息中声明本轮目录已选定并授权，避免 DeepSeek 因上一轮误问目录而重复追问。扫描工具自动使用已授权目录，授权上下文不携带文件夹名称或路径。
 - `deskmon notify` 只公开 macOS 本地 CLI；应用未运行时静默成功，不自动启动应用。
 - PRD 011 要求所有可见宠物提醒保持原位置和常态尺寸，不再放大、居中或缩回；成功和普通提醒只按原尺寸播放一轮 `celebrate`，错误保持 `idle`。
 - README 只描述当前已实现能力；历史方案留在 PRD 与日志中，不再混入当前使用说明。
