@@ -1,6 +1,7 @@
 mod credential;
 mod deepseek;
 mod files;
+mod trace;
 
 use files::{
     Assignment, Candidate, Folder, ItemResult, Plan, PreviewItem, ScanOutcome, UndoRecord,
@@ -17,6 +18,8 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tokio_util::sync::CancellationToken;
+pub(crate) use trace::TraceStatus;
+use trace::{TraceContext, TraceLog};
 
 pub(crate) const WINDOW: &str = "assistant";
 const STATE_EVENT: &str = "deskmon-assistant-state";
@@ -34,6 +37,7 @@ pub(crate) struct Assistant {
 
 #[derive(Default)]
 struct Session {
+    trace: TraceLog,
     revision: u64,
     scope_id: u64,
     next_id: u64,
@@ -66,6 +70,7 @@ struct Preview {
 
 struct StoredPreview {
     id: String,
+    turn_id: u64,
     plan: Plan,
 }
 
@@ -78,6 +83,7 @@ struct Reply {
 
 struct TurnContext {
     id: u64,
+    trace: TraceContext,
     text: String,
     folder: Option<Folder>,
     history: Vec<Value>,
@@ -104,6 +110,7 @@ struct ActiveBatch {
     root: (u64, u64),
     stop: Arc<AtomicBool>,
     view: Batch,
+    trace: TraceContext,
 }
 
 #[derive(Clone, Serialize)]
@@ -116,6 +123,7 @@ struct Report {
 struct LastMove {
     name: String,
     record: UndoRecord,
+    trace: TraceContext,
 }
 
 #[derive(Clone, Serialize)]
@@ -142,6 +150,10 @@ pub(crate) struct Snapshot {
 }
 
 impl Session {
+    fn trace_scope(&self) -> TraceContext {
+        self.trace.scope(self.scope_id)
+    }
+
     fn allocate_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
@@ -179,12 +191,18 @@ impl Session {
 
     fn cancel_reply(&mut self) {
         if let Some(reply) = self.reply.take() {
+            self.trace_scope()
+                .turn(reply.id)
+                .record("cancel_requested", || json!({}));
             reply.cancel.cancel();
         }
     }
 
     fn reset_chat(&mut self, folder: Option<Folder>) {
         self.cancel_reply();
+        if !self.messages.is_empty() {
+            self.trace_scope().record("session_ended", || json!({}));
+        }
         self.scope_id += 1;
         self.messages.clear();
         self.history.clear();
@@ -217,13 +235,21 @@ impl Session {
             return Err("请先停止当前回复".into());
         }
         if !organize && self.folder.is_none() && asks_to_organize(&text) {
+            let id = self.allocate_id();
+            let trace = self.trace_scope().turn(id);
+            let reply = "请先选择要整理的文件夹，再点「思考方案」。";
+            trace.record("user_message", || json!({"role":"user","content":text}));
+            trace.record(
+                "local_reply",
+                || json!({"role":"assistant","content":reply,"reason":"folder_required"}),
+            );
             self.messages.push(Message {
                 role: "user",
                 text: text.clone(),
             });
             self.messages.push(Message {
                 role: "assistant",
-                text: "请先选择要整理的文件夹，再点「思考方案」。".into(),
+                text: reply.into(),
             });
             self.pending_folder_prompt = Some(text);
             self.error = None;
@@ -244,6 +270,8 @@ impl Session {
         };
 
         let id = self.allocate_id();
+        let trace = self.trace_scope().turn(id);
+        trace.record("turn_started", || json!({"organize":organize}));
         let cancel = CancellationToken::new();
         let reuse_prompt = self.pending_folder_prompt.take().as_deref() == Some(&text);
         if !reuse_prompt {
@@ -261,6 +289,7 @@ impl Session {
         });
         Ok(Some(TurnContext {
             id,
+            trace,
             text,
             folder,
             history: self.history.iter().flatten().cloned().collect(),
@@ -296,6 +325,7 @@ impl Session {
         folder: String,
         kind: BatchKind,
         total: usize,
+        trace: TraceContext,
     ) -> (u64, Arc<AtomicBool>) {
         let id = self.allocate_id();
         let stop = Arc::new(AtomicBool::new(false));
@@ -303,6 +333,7 @@ impl Session {
             id,
             root,
             stop: Arc::clone(&stop),
+            trace,
             view: Batch {
                 folder,
                 kind,
@@ -343,9 +374,23 @@ impl Session {
         if count != selected.len() {
             return Err("有勾选项无法移动，请重新核对预览".into());
         }
-        let plan = self.preview.take().expect("preview validated").plan;
-        let (id, stop) = self.begin_batch(folder.identity(), folder.name(), BatchKind::Move, count);
-        Ok((folder, plan, id, stop))
+        let preview = self.preview.take().expect("preview validated");
+        let trace = self.trace_scope().turn(preview.turn_id);
+        let (id, stop) = self.begin_batch(
+            folder.identity(),
+            folder.name(),
+            BatchKind::Move,
+            count,
+            trace.clone(),
+        );
+        trace.record("move_confirmed", || {
+            json!({
+                "batchId":id, "previewId":preview_id,
+                "selectedIds":preview.plan.items.iter().filter(|item| selected.contains(&item.id))
+                    .map(|item| &item.id).collect::<Vec<_>>()
+            })
+        });
+        Ok((folder, preview.plan, id, stop))
     }
 
     fn start_undo(&mut self) -> Result<(LastMove, u64, Arc<AtomicBool>), String> {
@@ -355,8 +400,15 @@ impl Session {
         let undo = self.undo.take().ok_or("没有可撤销的整理")?;
         let root = undo.record.folder_identity();
         self.invalidate_preview_for(root);
-        let (id, stop) =
-            self.begin_batch(root, undo.name.clone(), BatchKind::Undo, undo.record.len());
+        let (id, stop) = self.begin_batch(
+            root,
+            undo.name.clone(),
+            BatchKind::Undo,
+            undo.record.len(),
+            undo.trace.clone(),
+        );
+        undo.trace
+            .record("undo_confirmed", || json!({"batchId":id}));
         Ok((undo, id, stop))
     }
 }
@@ -403,6 +455,65 @@ fn with_key_access<T>(app: &AppHandle, f: impl FnOnce() -> Result<T, String>) ->
     let shared = app.state::<Assistant>();
     let _guard = shared.key_access.lock().map_err(|_| "暂时无法访问钥匙串")?;
     f()
+}
+
+pub(crate) fn configure_trace(app: &AppHandle, enabled: bool) {
+    let directory = app
+        .path()
+        .app_log_dir()
+        .ok()
+        .map(|path| path.join("assistant"));
+    let _ = with_state(app, |state| state.trace.configure(directory, enabled));
+}
+
+#[tauri::command]
+pub(crate) fn assistant_log_status(window: WebviewWindow) -> Result<TraceStatus, String> {
+    require_window(&window, super::SETTINGS_WINDOW)?;
+    with_state(window.app_handle(), |state| state.trace.status())
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_set_log_enabled(
+    window: WebviewWindow,
+    enabled: bool,
+) -> Result<TraceStatus, String> {
+    require_window(&window, super::SETTINGS_WINDOW)?;
+    let app = window.app_handle().clone();
+    let trace = with_state(&app, |state| state.trace.clone())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let app_state = app.state::<super::AppState>();
+        let mut settings = app_state.settings.lock().map_err(|_| "无法读取偏好设置")?;
+        if enabled {
+            trace.prepare_directory()?;
+        }
+        let mut updated = settings.clone();
+        updated.assistant_trace_enabled = enabled;
+        super::save_settings(&app, &updated).map_err(|_| "无法保存 AI 对话日志设置")?;
+        trace.set_enabled(enabled);
+        *settings = updated;
+        Ok(trace.status())
+    })
+    .await
+    .map_err(|_| "暂时无法更新 AI 对话日志设置")?
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_open_log_directory(window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, super::SETTINGS_WINDOW)?;
+    let trace = with_state(window.app_handle(), |state| state.trace.clone())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let directory = trace.prepare_directory()?;
+        let opened = std::process::Command::new("/usr/bin/open")
+            .arg(directory)
+            .status()
+            .map_err(|_| "无法打开日志目录")?;
+        if !opened.success() {
+            return Err("无法打开日志目录".into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "暂时无法打开日志目录")?
 }
 
 #[tauri::command]
@@ -527,6 +638,11 @@ pub(crate) async fn assistant_pick_folder(window: WebviewWindow) -> Result<(), S
             state.folder = Some(folder);
             state.error = None;
         }
+        state.trace_scope().record("folder_selected", || {
+            json!({
+                "folder":state.folder.as_ref().map(Folder::name)
+            })
+        });
         Ok(())
     })
 }
@@ -595,7 +711,16 @@ fn asks_to_organize(text: &str) -> bool {
 
 async fn run_reply(app: AppHandle, context: TurnContext) {
     let id = context.id;
+    let trace = context.trace.clone();
+    let cancel = context.cancel.clone();
     let result = run_with_key(&app, context).await;
+    if let Err(error) = &result {
+        if cancel.is_cancelled() {
+            trace.record("turn_cancelled", || json!({"message":error}));
+        } else {
+            trace.record("turn_error", || json!({"message":error}));
+        }
+    }
     let _ = update(&app, |state| {
         state.active_reply(id)?;
         state.reply = None;
@@ -607,7 +732,13 @@ async fn run_reply(app: AppHandle, context: TurnContext) {
                 }
                 state.preview = turn.plan.map(|plan| StoredPreview {
                     id: id.to_string(),
+                    turn_id: id,
                     plan,
+                });
+                trace.record("turn_completed", || {
+                    json!({
+                        "previewId":state.preview.as_ref().map(|preview| &preview.id)
+                    })
                 });
             }
             Err(error) => state.error = Some(error),
@@ -626,7 +757,18 @@ async fn run_with_key(app: &AppHandle, context: TurnContext) -> Result<Completed
         })
     })
     .await
-    .map_err(|_| "暂时无法读取钥匙串")??;
+    .map_err(|_| "暂时无法读取钥匙串".to_string())
+    .and_then(|key| key);
+    let trace = key.as_ref().map_or_else(
+        |_| context.trace.clone(),
+        |key| context.trace.with_secret(key),
+    );
+    trace.record("user_message", || {
+        json!({
+            "role":"user","content":context.text,"organize":context.folder.is_some()
+        })
+    });
+    let key = key?;
     let client = deepseek::Client::new()?;
     let id = context.id;
     complete_turn(&client, &key, context, |text| {
@@ -683,32 +825,46 @@ async fn complete_turn(
     api_history.push(json!({"role":"user", "content":context.text}));
     let available = context.folder.is_some().then(organize_tools);
     let tools = available.as_ref().map_or(&[][..], |tools| &tools[..]);
-    let mut plan = None;
+    let mut plan: Option<Plan> = None;
     let mut scan = None;
     let mut shown_text = false;
-    for _ in 0..MAX_TOOL_ROUNDS {
+    let trace = context.trace.with_secret(key);
+    for request_id in 1..=MAX_TOOL_ROUNDS {
+        let request = trace.request(request_id as u64);
         let mut first_chunk = true;
         let turn = client
-            .complete(key, &api_history, tools, &context.cancel, |text| {
-                if first_chunk && shown_text {
-                    on_text("\n\n");
-                }
-                first_chunk = false;
-                shown_text = true;
-                on_text(text);
-            })
+            .complete(
+                key,
+                &api_history,
+                tools,
+                &context.cancel,
+                Some(&request),
+                |text| {
+                    if first_chunk && shown_text {
+                        on_text("\n\n");
+                    }
+                    first_chunk = false;
+                    shown_text = true;
+                    on_text(text);
+                },
+            )
             .await?;
         if turn.calls.is_empty() {
             api_history.push(json!({"role":"assistant", "content":turn.content}));
+            if let Some(preview) = &plan {
+                trace.record("preview_created", || {
+                    json!({
+                        "previewId":context.id.to_string(),"items":preview.items
+                    })
+                });
+            }
             return Ok(CompletedTurn {
                 history: api_history.split_off(turn_start),
                 plan,
             });
         }
 
-        let calls: Vec<Value> = turn.calls.iter().map(|call| json!({
-            "id":call.id, "type":"function", "function":{"name":call.name,"arguments":call.arguments}
-        })).collect();
+        let calls: Vec<Value> = turn.calls.iter().map(deepseek::ToolCall::to_wire).collect();
         let content = (!turn.content.is_empty()).then_some(turn.content);
         api_history.push(json!({"role":"assistant", "content":content, "tool_calls":calls}));
         let mut too_many = None;
@@ -716,6 +872,11 @@ async fn complete_turn(
             if context.cancel.is_cancelled() {
                 return Err("已停止当前回复".into());
             }
+            request.record("tool_call", || {
+                json!({
+                    "tool_call_id":call.id,"name":call.name,"arguments":call.arguments
+                })
+            });
             let response = match (&context.folder, too_many) {
                 (Some(folder), None) => dispatch_tool(folder, &call, &mut scan, &mut plan).await,
                 (Some(_), Some(_)) => ToolResponse::Value(json!({"error":"请等用户缩小整理范围"})),
@@ -730,6 +891,11 @@ async fn complete_turn(
                     json!({"error":"超出单批 300 个文件，请等用户缩小范围","count":count})
                 }
             };
+            request.record("tool_result", || {
+                json!({
+                    "tool_call_id":call.id,"name":call.name,"result":response
+                })
+            });
             api_history
                 .push(json!({"role":"tool","tool_call_id":call.id,"content":response.to_string()}));
         }
@@ -742,6 +908,11 @@ async fn complete_turn(
                 on_text("\n\n");
             }
             on_text(&message);
+            trace.record("local_reply", || {
+                json!({
+                    "role":"assistant","content":message,"reason":"over_limit"
+                })
+            });
             api_history.push(json!({"role":"assistant","content":message}));
             return Ok(CompletedTurn {
                 history: api_history.split_off(turn_start),
@@ -878,7 +1049,11 @@ pub(crate) fn assistant_stop_batch(window: WebviewWindow) -> Result<(), String> 
     with_state(window.app_handle(), |state| {
         if let Some(batch) = &state.batch {
             if batch.view.kind == BatchKind::Move {
-                batch.stop.store(true, Ordering::Relaxed);
+                if !batch.stop.swap(true, Ordering::Relaxed) {
+                    batch
+                        .trace
+                        .record("batch_stop_requested", || json!({"batchId":batch.id}));
+                }
             }
         }
     })
@@ -919,24 +1094,29 @@ fn update_progress(app: &AppHandle, id: u64, current: usize, total: usize) {
 }
 
 fn finish_batch(app: &AppHandle, id: u64, items: Vec<ItemResult>, undo: Option<UndoRecord>) {
-    let _ = update(app, |state| {
-        if state.batch.as_ref().is_none_or(|batch| batch.id != id) {
-            return Err("批次已结束".into());
-        }
-        let batch = state.batch.take().expect("batch validated");
-        if let Some(record) = undo {
-            state.undo = Some(LastMove {
-                name: batch.view.folder.clone(),
-                record,
+    let _ =
+        update(app, |state| {
+            if state.batch.as_ref().is_none_or(|batch| batch.id != id) {
+                return Err("批次已结束".into());
+            }
+            let batch = state.batch.take().expect("batch validated");
+            batch.trace.record("batch_result", || json!({
+            "batchId":batch.id,"kind":batch.view.kind,"folder":batch.view.folder,"items":items
+        }));
+            if let Some(record) = undo {
+                state.undo = Some(LastMove {
+                    name: batch.view.folder.clone(),
+                    record,
+                    trace: batch.trace,
+                });
+            }
+            state.report = Some(Report {
+                folder: batch.view.folder,
+                kind: batch.view.kind,
+                items,
             });
-        }
-        state.report = Some(Report {
-            folder: batch.view.folder,
-            kind: batch.view.kind,
-            items,
+            Ok(())
         });
-        Ok(())
-    });
 }
 
 fn fail_batch(app: &AppHandle, id: u64) {
@@ -944,8 +1124,13 @@ fn fail_batch(app: &AppHandle, id: u64) {
         if state.batch.as_ref().is_none_or(|batch| batch.id != id) {
             return Err("批次已结束".into());
         }
-        state.batch = None;
-        state.error = Some("文件操作意外中断，请在 Finder 核对实际结果后重新扫描".into());
+        let batch = state.batch.take().expect("batch validated");
+        let error = "文件操作意外中断，请在 Finder 核对实际结果后重新扫描";
+        batch.trace.record(
+            "batch_error",
+            || json!({"batchId":batch.id,"message":error}),
+        );
+        state.error = Some(error.into());
         Ok(())
     });
 }
@@ -977,6 +1162,7 @@ mod tests {
         state.folder = Some(folder.clone());
         state.preview = Some(StoredPreview {
             id: "plan-id".into(),
+            turn_id: 1,
             plan: files::plan(
                 &folder,
                 &files,
@@ -1021,7 +1207,8 @@ mod tests {
         state.reset_chat(None);
         assert!(first.cancel.is_cancelled());
         assert!(state.append_reply(first.id, "过期回复").is_err());
-        state.begin_batch(folder.identity(), folder.name(), BatchKind::Move, 1);
+        let trace = state.trace_scope();
+        state.begin_batch(folder.identity(), folder.name(), BatchKind::Move, 1, trace);
         state.reset_chat(None);
         assert!(state.snapshot().batch.is_some());
     }
@@ -1064,6 +1251,7 @@ mod tests {
         state.undo = Some(LastMove {
             name: folder.name(),
             record: record.unwrap(),
+            trace: state.trace_scope().turn(1),
         });
         state.reset_chat(None);
         assert!(state.snapshot().undo_folder.is_some());
@@ -1152,6 +1340,7 @@ mod tests {
     #[tokio::test]
     async fn mock_chat_api_scans_proposes_and_finishes_before_local_confirmation() {
         let (root, folder) = folder_with_file("installer.dmg");
+        let logs = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
@@ -1197,6 +1386,8 @@ mod tests {
             folder: Some(folder.clone()),
             ..Session::default()
         };
+        let log_directory = logs.path().join("assistant");
+        state.trace.configure(Some(log_directory.clone()), true);
         let context = state
             .begin_reply("整理安装包".into(), true)
             .unwrap()
@@ -1213,9 +1404,11 @@ mod tests {
         assert_eq!(plan.items[0].target, "安装包/installer.dmg");
 
         let selected = HashSet::from([plan.items[0].id.clone()]);
+        let turn_id = state.reply.as_ref().unwrap().id;
         state.cancel_reply();
         state.preview = Some(StoredPreview {
             id: "plan-id".into(),
+            turn_id,
             plan,
         });
         let (folder, plan, _, stop) = state.start_move("plan-id", &selected).unwrap();
@@ -1224,6 +1417,42 @@ mod tests {
         files::undo(record.unwrap(), &stop, |_, _| {});
         assert!(root.path().join("installer.dmg").is_file());
         assert!(!root.path().join("安装包").exists());
+
+        let trace_file = fs::read_dir(&log_directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw = fs::read_to_string(trace_file).unwrap();
+        assert!(!raw.contains("sk-test"));
+        let events: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let requests: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "llm_request")
+            .collect();
+        assert_eq!(requests.len(), 3);
+        let replay_messages = requests[1]["data"]["body"]["messages"].as_array().unwrap();
+        assert_eq!(replay_messages.last().unwrap()["tool_call_id"], "call-scan");
+        let tool_result = events
+            .iter()
+            .find(|event| event["type"] == "tool_result")
+            .unwrap();
+        assert_eq!(tool_result["requestId"], 1);
+        assert_eq!(tool_result["turnId"], turn_id);
+        assert_eq!(
+            tool_result["data"]["result"]["files"][0]["name"],
+            "installer.dmg"
+        );
+        assert!(events.iter().any(|event| event["type"] == "llm_stream"));
+        assert!(events.iter().any(|event| event["type"] == "llm_response"));
+        assert!(events
+            .iter()
+            .any(|event| event["type"] == "preview_created"));
+        assert!(events.iter().any(|event| event["type"] == "move_confirmed"));
     }
 
     #[tokio::test]

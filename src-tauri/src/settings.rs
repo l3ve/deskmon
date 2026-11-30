@@ -86,6 +86,8 @@ pub(crate) struct Settings {
     legacy_focus_timer: Option<LegacyFocusTimerPreferences>,
     #[serde(default)]
     pub(crate) screenshot: ScreenshotPreferences,
+    #[serde(default)]
+    pub(crate) assistant_trace_enabled: bool,
     pub(crate) pet_visible: bool,
     pub(crate) movement_paused: bool,
     pub(crate) custom_activity_area: Option<Rect>,
@@ -101,6 +103,7 @@ impl Default for Settings {
             countdown: CountdownPreferences::default(),
             legacy_focus_timer: None,
             screenshot: ScreenshotPreferences::default(),
+            assistant_trace_enabled: false,
             pet_visible: true,
             movement_paused: false,
             custom_activity_area: None,
@@ -386,6 +389,7 @@ mod tests {
         let settings: Settings =
             serde_json::from_value(legacy).expect("legacy settings should load");
         assert_eq!(settings.screenshot, ScreenshotPreferences::default());
+        assert!(!settings.assistant_trace_enabled);
     }
 
     #[test]

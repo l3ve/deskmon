@@ -1960,6 +1960,7 @@ pub fn run() {
         .manage(AppState::default())
         .setup(|app| {
             let loaded_settings = load_settings(app.handle());
+            assistant::configure_trace(app.handle(), loaded_settings.assistant_trace_enabled);
             let loaded_remember = remember::load(app.handle());
             if let Ok(cache_directory) = app.path().app_cache_dir() {
                 screenshot::cleanup_cache(&cache_directory);
@@ -2022,6 +2023,9 @@ pub fn run() {
             assistant::assistant_key_status,
             assistant::assistant_save_key,
             assistant::assistant_clear_key,
+            assistant::assistant_log_status,
+            assistant::assistant_set_log_enabled,
+            assistant::assistant_open_log_directory,
             get_bootstrap,
             get_desktop_snapshot,
             get_pet_window_frame,

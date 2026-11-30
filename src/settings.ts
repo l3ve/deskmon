@@ -19,6 +19,12 @@ import type {
 const timerMinMinutes = 1;
 const timerMaxMinutes = 180;
 type PreferencesPatch = Omit<Partial<UserPreferences>, "screenshot"> & { screenshot?: Partial<ScreenshotPreferences> };
+type AssistantLogOperation = "reading" | "saving" | "opening";
+
+interface AssistantLogStatus {
+  enabled: boolean;
+  error: string | null;
+}
 
 const sizeLabels: Record<PetSize, string> = {
   small: "小",
@@ -60,6 +66,12 @@ class SettingsController {
   private readonly assistantKeyFeedback = element("p", "cli-tool-feedback");
   private readonly assistantKeySave = element("button", "ghost-button", "保存 Key");
   private readonly assistantKeyClear = element("button", "ghost-button", "清除 Key");
+  private assistantLogStatus: AssistantLogStatus | null = null;
+  private assistantLogOperation: AssistantLogOperation | null = null;
+  private readonly assistantLogToggle = element("input", "");
+  private readonly assistantLogState = element("span", "cli-tool-state");
+  private readonly assistantLogFeedback = element("p", "cli-tool-feedback error");
+  private readonly assistantLogOpen = element("button", "ghost-button", "打开日志目录");
   private readonly assistantPanel = this.buildAssistantPanel();
   private readonly shortcutRecorder = new ShortcutRecorder(async (recording) => {
     // Wait for earlier preference saves before temporarily changing registration.
@@ -80,6 +92,7 @@ class SettingsController {
       }
       this.focusAssistantSettings();
       void this.refreshAssistantKey();
+      void this.updateAssistantLogStatus();
     }).catch(() => {
       // The initial window route can still open the credential panel.
     });
@@ -87,6 +100,7 @@ class SettingsController {
     this.customArea = this.bootstrap.settings.customActivityArea;
     this.render();
     void this.refreshAssistantKey();
+    void this.updateAssistantLogStatus();
     if (openAssistantOnRender) this.focusAssistantSettings();
     this.installCanvasHandlers();
     window.addEventListener("resize", () => this.drawAreaCanvas());
@@ -383,7 +397,7 @@ class SettingsController {
     form.append(label, this.assistantKeyInput, storage, actions);
     this.assistantKeyFeedback.setAttribute("role", "status");
     this.assistantKeyFeedback.hidden = true;
-    panel.append(header, form, this.assistantKeyFeedback);
+    panel.append(header, form, this.assistantKeyFeedback, this.buildAssistantLogSettings());
 
     this.assistantKeyInput.addEventListener("input", () => this.renderAssistantKeyState());
     form.addEventListener("submit", (event) => {
@@ -393,6 +407,104 @@ class SettingsController {
     this.assistantKeyClear.addEventListener("click", () => void this.updateAssistantKey(false));
     this.renderAssistantKeyState();
     return panel;
+  }
+
+  private buildAssistantLogSettings(): HTMLElement {
+    const section = element("div", "settings-assistant-log");
+    const row = element("div", "settings-assistant-log-row");
+    const copy = element("div", "cli-tool-copy");
+    const label = element("label", "field-label", "AI 对话日志");
+    const description = element("p", "cli-tool-description", "开启后会在本机保存对话内容、工具参数和文件名。");
+    label.htmlFor = "settings-assistant-log-toggle";
+    description.id = "settings-assistant-log-description";
+    copy.append(label, description);
+
+    const controls = element("div", "settings-assistant-log-controls");
+    const switchEl = element("span", "switch");
+    const track = element("span", "switch-track");
+    track.setAttribute("aria-hidden", "true");
+    this.assistantLogToggle.id = label.htmlFor;
+    this.assistantLogToggle.type = "checkbox";
+    this.assistantLogToggle.setAttribute("role", "switch");
+    this.assistantLogToggle.setAttribute("aria-describedby", description.id);
+    switchEl.append(this.assistantLogToggle, track);
+    this.assistantLogState.setAttribute("role", "status");
+    controls.append(this.assistantLogState, switchEl);
+    row.append(copy, controls);
+
+    const actions = element("div", "screenshot-directory-actions settings-assistant-actions");
+    this.assistantLogOpen.type = "button";
+    actions.append(this.assistantLogOpen);
+    this.assistantLogFeedback.setAttribute("role", "status");
+    this.assistantLogFeedback.hidden = true;
+    section.append(row, actions, this.assistantLogFeedback);
+
+    this.assistantLogToggle.addEventListener("change", () => {
+      void this.updateAssistantLogStatus(this.assistantLogToggle.checked);
+    });
+    this.assistantLogOpen.addEventListener("click", () => void this.openAssistantLogDirectory());
+    this.renderAssistantLogState();
+    return section;
+  }
+
+  private async updateAssistantLogStatus(enabled?: boolean): Promise<void> {
+    if (this.assistantLogOperation) {
+      this.renderAssistantLogState();
+      return;
+    }
+    this.assistantLogOperation = enabled === undefined ? "reading" : "saving";
+    this.renderAssistantLogState();
+    let errorMessage: string | null = null;
+    try {
+      this.assistantLogStatus = enabled === undefined
+        ? await invoke<AssistantLogStatus>("assistant_log_status")
+        : await invoke<AssistantLogStatus>("assistant_set_log_enabled", { enabled });
+    } catch (error) {
+      const action = enabled === undefined ? "读取" : "保存";
+      errorMessage = `无法${action} AI 对话日志设置。${String(error)}`;
+      this.assistantLogStatus = enabled === undefined
+        ? null
+        : await invoke<AssistantLogStatus>("assistant_log_status").catch(() => null);
+    } finally {
+      this.assistantLogOperation = null;
+      this.renderAssistantLogState();
+      this.setAssistantLogFeedback(errorMessage ?? this.assistantLogStatus?.error ?? null);
+    }
+  }
+
+  private async openAssistantLogDirectory(): Promise<void> {
+    if (this.assistantLogOperation) return;
+    this.assistantLogOperation = "opening";
+    this.renderAssistantLogState();
+    try {
+      await invoke<void>("assistant_open_log_directory");
+      this.setAssistantLogFeedback(this.assistantLogStatus?.error ?? null);
+    } catch (error) {
+      this.setAssistantLogFeedback(`无法打开日志目录。${String(error)}`);
+    } finally {
+      this.assistantLogOperation = null;
+      this.renderAssistantLogState();
+    }
+  }
+
+  private renderAssistantLogState(): void {
+    const status = this.assistantLogStatus;
+    const operation = this.assistantLogOperation;
+    this.assistantLogState.textContent = operation === "reading" ? "正在读取…"
+      : operation === "saving" ? "正在保存…"
+      : status === null ? "状态未知"
+      : status.enabled ? "已开启" : "已关闭";
+    this.assistantLogState.classList.toggle("success", status?.enabled === true && operation !== "saving");
+    this.assistantLogToggle.checked = status?.enabled ?? false;
+    this.assistantLogToggle.disabled = status === null;
+    this.assistantLogToggle.setAttribute("aria-disabled", String(operation !== null || status === null));
+    this.assistantLogOpen.setAttribute("aria-disabled", String(operation !== null));
+    this.assistantLogOpen.textContent = operation === "opening" ? "正在打开…" : "打开日志目录";
+  }
+
+  private setAssistantLogFeedback(error: string | null): void {
+    this.assistantLogFeedback.textContent = error ?? "";
+    this.assistantLogFeedback.hidden = !error;
   }
 
   private focusAssistantSettings(): void {

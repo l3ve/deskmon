@@ -23,6 +23,7 @@
 - `src-tauri/src/global_shortcuts.rs`: Tauri 全局热键、唯一原生注册 ID、截图绑定事务和录入暂停/恢复。
 - `src-tauri/src/assistant/mod.rs`: AI 对话与工具授权、预览确认、批次互斥和应用进程内撤销状态。
 - `src-tauri/src/assistant/deepseek.rs` 和 `credential.rs`: DeepSeek 流式响应与工具调用协议、macOS 钥匙串。
+- `src-tauri/src/assistant/trace.rs`: 本地 AI 对话 JSONL 日志，负责事件关联、凭据脱敏和私有目录写入。
 - `src-tauri/src/assistant/files.rs`: 目录扫描、文件身份校验、原子无覆盖移动和撤销。
 - `src/assistant.ts`: AI 对话窗口、计划勾选、进度和执行结果。
 - `src-tauri/vendor/global-hotkey/README.deskmon.md`: global-hotkey 0.8 的 macOS 独占注册上游修复来源及升级移除条件。
@@ -131,6 +132,7 @@
 - 截图工具栏初始隐藏；有效选区完成后按下方优先、上方兜底定位，正常选区与工具栏之间保持 8px 间距。
 - MCP 试验优先作为开发期本地 stdio server，暴露 repo 状态、日志、PRD 和 QA 动作；不要把 AI 对话/长期记忆直接并入 V1 产品体验，涉及剪贴板或笔记本内容时默认只读或显式确认。
 - AI 对话直连 DeepSeek API，Deskmon 自主管理工具。文件夹整理仅处理用户授权目录的顶层文件，预览后一次确认，全局串行执行移动和撤销。详见 `docs/superpowers/specs/2026-11-30-deepseek-assistant-design.md`。
+- AI 对话日志由用户在偏好设置主动开启，默认关闭。每个会话独立写入本地 JSONL，记录实际请求、SSE 及工具执行，API Key 和认证头排除。见 `docs/assistant-trace.md`。
 - `deskmon notify` 只公开 macOS 本地 CLI；应用未运行时静默成功，不自动启动应用。
 - PRD 011 要求所有可见宠物提醒保持原位置和常态尺寸，不再放大、居中或缩回；成功和普通提醒只按原尺寸播放一轮 `celebrate`，错误保持 `idle`。
 - README 只描述当前已实现能力；历史方案留在 PRD 与日志中，不再混入当前使用说明。

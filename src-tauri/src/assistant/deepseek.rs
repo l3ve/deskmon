@@ -1,8 +1,9 @@
+use super::trace::TraceContext;
 use reqwest::{header::ACCEPT, redirect::Policy, StatusCode};
 use serde::{de::IgnoredAny, Deserialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
@@ -23,6 +24,7 @@ const TIMED_OUT: &str = "DeepSeek 回复超时，请重试";
 pub(super) struct Turn {
     pub(super) content: String,
     pub(super) calls: Vec<ToolCall>,
+    finish_reason: &'static str,
 }
 
 #[derive(Debug, Default)]
@@ -30,6 +32,12 @@ pub(super) struct ToolCall {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) arguments: String,
+}
+
+impl ToolCall {
+    pub(super) fn to_wire(&self) -> Value {
+        json!({"id":self.id, "type":"function", "function":{"name":self.name, "arguments":self.arguments}})
+    }
 }
 
 pub(super) struct Client {
@@ -65,6 +73,38 @@ impl Client {
         messages: &[Value],
         tools: &[Value],
         cancel: &CancellationToken,
+        trace: Option<&TraceContext>,
+        on_text: impl FnMut(&str) + Send,
+    ) -> Result<Turn, String> {
+        let trace = trace.map(|trace| trace.with_secret(key));
+        let started = Instant::now();
+        let result = self
+            .complete_stream(key, messages, tools, cancel, trace.as_ref(), on_text)
+            .await;
+        if let Some(trace) = &trace {
+            match &result {
+                Ok(turn) => trace.record("llm_response", || json!({
+                    "elapsedMs": started.elapsed().as_millis(),
+                    "finish_reason":turn.finish_reason,
+                    "message":{"role":"assistant","content":turn.content,
+                        "tool_calls":turn.calls.iter().map(ToolCall::to_wire).collect::<Vec<_>>()}
+                })),
+                Err(error) => {
+                    let kind = if error == CANCELLED { "llm_cancelled" } else { "llm_error" };
+                    trace.record(kind, || json!({"elapsedMs":started.elapsed().as_millis(),"message":error}));
+                }
+            }
+        }
+        result
+    }
+
+    async fn complete_stream(
+        &self,
+        key: &str,
+        messages: &[Value],
+        tools: &[Value],
+        cancel: &CancellationToken,
+        trace: Option<&TraceContext>,
         mut on_text: impl FnMut(&str) + Send,
     ) -> Result<Turn, String> {
         if cancel.is_cancelled() {
@@ -85,6 +125,12 @@ impl Client {
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }
+        if let Some(trace) = trace {
+            trace.record(
+                "llm_request",
+                || json!({"method":"POST","url":self.endpoint,"body":body}),
+            );
+        }
         let request = self
             .http
             .post(&self.endpoint)
@@ -97,11 +143,20 @@ impl Client {
             _ = cancel.cancelled() => return Err(CANCELLED.into()),
             result = request.send() => result.map_err(|err| network_error(err, "无法连接 DeepSeek，请检查网络后重试"))?,
         };
+        if let Some(trace) = trace {
+            trace.record("llm_http_response", || json!({
+                "status":response.status().as_u16(),
+                "providerRequestId":response.headers().get("x-request-id").and_then(|id| id.to_str().ok())
+            }));
+        }
         if !response.status().is_success() {
             return Err(status_error(response.status()).into());
         }
 
-        let mut stream = Stream::default();
+        let mut stream = Stream {
+            trace: trace.cloned(),
+            ..Stream::default()
+        };
         loop {
             let chunk = tokio::select! {
                 biased;
@@ -151,6 +206,7 @@ fn status_error(status: StatusCode) -> &'static str {
 
 #[derive(Default)]
 struct Stream {
+    trace: Option<TraceContext>,
     line: Vec<u8>,
     data: String,
     after_cr: bool,
@@ -264,6 +320,13 @@ impl Stream {
 
     fn read_event(&mut self, on_text: &mut impl FnMut(&str)) -> Result<(), &'static str> {
         let data = self.data.trim_end_matches('\n');
+        if let Some(trace) = &self.trace {
+            trace.record("llm_stream", || {
+                let event = serde_json::from_str::<Value>(data)
+                    .unwrap_or_else(|_| Value::String(data.into()));
+                json!({"event":event})
+            });
+        }
         if data == "[DONE]" {
             self.done = true;
             return Ok(());
@@ -337,11 +400,11 @@ impl Stream {
         if !self.done {
             return Err(INCOMPLETE);
         }
-        match self.finish_reason {
-            Some(Finish::Stop) if self.calls.is_empty() => {}
-            Some(Finish::ToolCalls) if !self.calls.is_empty() => {}
+        let finish_reason = match self.finish_reason {
+            Some(Finish::Stop) if self.calls.is_empty() => "stop",
+            Some(Finish::ToolCalls) if !self.calls.is_empty() => "tool_calls",
             _ => return Err(MALFORMED),
-        }
+        };
         let mut ids = HashSet::new();
         for (expected, (&index, call)) in self.calls.iter().enumerate() {
             if index != expected
@@ -355,6 +418,7 @@ impl Stream {
         Ok(Turn {
             content: self.content,
             calls: self.calls.into_values().collect(),
+            finish_reason,
         })
     }
 }
@@ -509,9 +573,14 @@ mod tests {
         let cancel = CancellationToken::new();
         let mut emitted = String::new();
         let turn = client
-            .complete("sk-test-private", &messages, &tools, &cancel, |part| {
-                emitted.push_str(part)
-            })
+            .complete(
+                "sk-test-private",
+                &messages,
+                &tools,
+                &cancel,
+                None,
+                |part| emitted.push_str(part),
+            )
             .await
             .unwrap();
         assert_eq!(emitted, turn.content);
@@ -521,6 +590,11 @@ mod tests {
 
     #[tokio::test]
     async fn cancels_after_the_first_event_while_the_body_is_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = crate::assistant::trace::TraceLog::default();
+        let log_directory = directory.path().join("assistant");
+        log.configure(Some(log_directory.clone()), cfg!(target_os = "macos"));
+        let context = log.scope(0).turn(4).request(1);
         let (finished, wait) = std::sync::mpsc::channel();
         let (endpoint, server) = serve(move |socket, _, body| {
             assert_eq!(body["max_tokens"], 8192);
@@ -533,16 +607,45 @@ mod tests {
         let mut emitted = String::new();
         let result = tokio::time::timeout(
             TIMEOUT,
-            client.complete("sk-test-private", &[], &[], &cancel, |part| {
-                emitted.push_str(part);
-                cancel.cancel();
-            }),
+            client.complete(
+                "sk-test-private",
+                &[],
+                &[],
+                &cancel,
+                Some(&context),
+                |part| {
+                    emitted.push_str(part);
+                    cancel.cancel();
+                },
+            ),
         )
         .await;
         let _ = finished.send(());
         server.join().unwrap();
         assert_eq!(result.unwrap().unwrap_err(), "已停止 DeepSeek 回复");
         assert_eq!(emitted, "一");
+        #[cfg(target_os = "macos")]
+        {
+            let path = std::fs::read_dir(log_directory)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let raw = std::fs::read_to_string(path).unwrap();
+            assert!(!raw.contains("sk-test-private"));
+            let events: Vec<Value> = raw
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(events[2]["type"], "llm_stream");
+            assert_eq!(
+                events[2]["data"]["event"]["choices"][0]["delta"]["content"],
+                "一"
+            );
+            assert_eq!(events[3]["type"], "llm_cancelled");
+            assert_eq!(events[3]["turnId"], 4);
+        }
     }
 
     #[tokio::test]
@@ -557,6 +660,7 @@ mod tests {
                 &[],
                 &[],
                 &CancellationToken::new(),
+                None,
                 |_| {},
             )
             .await
@@ -582,6 +686,7 @@ mod tests {
                 &[],
                 &[],
                 &CancellationToken::new(),
+                None,
                 |_| {},
             )
             .await
