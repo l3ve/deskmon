@@ -1,7 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::HashSet,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -30,11 +30,20 @@ impl From<PermissionLevel> for u8 {
         value as u8
     }
 }
-fn required_level(tool: &str) -> Option<PermissionLevel> {
-    match tool {
-        "read_file" | "search_file" => Some(PermissionLevel::Read),
-        "edit_file" => Some(PermissionLevel::Write),
-        _ => None,
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(into = "PermissionLevel")]
+pub(super) enum FileAccess {
+    Read,
+    Write,
+}
+
+impl From<FileAccess> for PermissionLevel {
+    fn from(access: FileAccess) -> Self {
+        match access {
+            FileAccess::Read => Self::Read,
+            FileAccess::Write => Self::Write,
+        }
     }
 }
 
@@ -50,6 +59,31 @@ pub(crate) struct ToolPermissions {
     pub(crate) default_level: PermissionLevel,
     pub(crate) directories: Vec<DirectoryRule>,
 }
+
+impl ToolPermissions {
+    // Invalid saved rules fall back to asking for approval without resetting
+    // unrelated preferences. New patches use strict validation below.
+    pub(crate) fn deserialize_stored<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let permissions = serde_json::from_value::<Self>(value)
+            .ok()
+            .filter(|permissions| {
+                let mut seen = HashSet::new();
+                permissions.directories.iter().all(|rule| {
+                    rule.path.is_absolute()
+                        && rule
+                            .path
+                            .components()
+                            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+                        && seen.insert(&rule.path)
+                })
+            });
+        Ok(permissions.unwrap_or_default())
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ToolPermissionsPatch {
@@ -126,7 +160,8 @@ pub(super) struct ApprovalCard {
     pub(super) path: PathBuf,
     pub(super) old_text: Option<String>,
     pub(super) new_text: Option<String>,
-    pub(super) required_level: PermissionLevel,
+    #[serde(rename = "requiredLevel")]
+    required_access: FileAccess,
     pub(super) directories: Vec<PathBuf>,
 }
 #[derive(Clone, Copy, Deserialize)]
@@ -155,24 +190,18 @@ pub(super) struct Permissions {
     grants_revision: u64,
     pending: Option<PendingApproval>,
     grants: Vec<SessionGrant>,
-    denied: HashSet<(u64, bool, PathBuf)>,
+    denied: HashSet<(u64, FileAccess, PathBuf)>,
     revision_cancel: CancellationToken,
 }
 impl Permissions {
     pub(super) fn check(
         &self,
         turn: u64,
-        tool: &str,
+        access: FileAccess,
         path: &Path,
         settings: &ToolPermissions,
     ) -> Check {
-        let Some(required) = required_level(tool) else {
-            return Check::Deny;
-        };
-        if self
-            .denied
-            .contains(&(turn, required == PermissionLevel::Write, path.to_owned()))
-        {
+        if self.denied.contains(&(turn, access, path.to_owned())) {
             return Check::Deny;
         }
         let session = self
@@ -192,7 +221,7 @@ impl Permissions {
                 .map(|rule| rule.level)
                 .unwrap_or(settings.default_level)
         });
-        if level >= required {
+        if level >= PermissionLevel::from(access) {
             Check::Allow
         } else {
             Check::Ask
@@ -245,7 +274,8 @@ impl Permissions {
     pub(super) fn request(
         &mut self,
         turn_id: u64,
-        tool: &str,
+        access: FileAccess,
+        tool_name: &str,
         path: PathBuf,
         old_text: Option<String>,
         new_text: Option<String>,
@@ -256,11 +286,11 @@ impl Permissions {
         self.pending = Some(PendingApproval {
             card: ApprovalCard {
                 id: self.next_id,
-                tool_name: tool.into(),
+                tool_name: tool_name.into(),
                 path,
                 old_text,
                 new_text,
-                required_level: required_level(tool).unwrap_or(PermissionLevel::Write),
+                required_access: access,
                 directories,
             },
             turn_id,
@@ -303,24 +333,25 @@ impl Permissions {
         if matches!(decision, ApprovalDecision::Deny) {
             self.denied.insert((
                 pending.turn_id,
-                pending.card.required_level == PermissionLevel::Write,
+                pending.card.required_access,
                 pending.card.path,
             ));
         }
         if let Some((path, kind)) = grant {
+            let level = PermissionLevel::from(pending.card.required_access);
             if let Some(existing) = self
                 .grants
                 .iter_mut()
                 .find(|rule| rule.path == path && rule.kind == kind)
             {
-                existing.level = pending.card.required_level;
+                existing.level = level;
             } else {
                 self.next_grant_id += 1;
                 self.grants.push(SessionGrant {
                     id: self.next_grant_id,
                     path,
                     kind,
-                    level: pending.card.required_level,
+                    level,
                 });
             }
             self.grants_revision += 1;
@@ -331,15 +362,18 @@ impl Permissions {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        FileAccess::{Read, Write},
+        *,
+    };
     fn policy(level: u8, directories: &[(&str, u8)]) -> ToolPermissions {
         serde_json::from_value(serde_json::json!({
             "defaultLevel":level,
             "directories":directories.iter().map(|(path,level)|serde_json::json!({"path":path,"level":level})).collect::<Vec<_>>()
         })).unwrap()
     }
-    fn grant(state: &mut Permissions, tool: &str, path: &str, directory: Option<&str>) {
-        let receiver = state.request(1, tool, path.into(), None, None);
+    fn grant(state: &mut Permissions, access: FileAccess, path: &str, directory: Option<&str>) {
+        let receiver = state.request(1, access, "file operation", path.into(), None, None);
         let id = state.snapshot().unwrap().id;
         state
             .resolve(
@@ -354,6 +388,32 @@ mod tests {
             .unwrap();
         assert!(receiver.blocking_recv().unwrap());
     }
+
+    #[test]
+    fn approval_and_grant_use_declared_access_regardless_of_display_name() {
+        let path = Path::new("/project/a");
+        for (access, expected_level, wire_level) in [
+            (Read, PermissionLevel::Read, 1),
+            (Write, PermissionLevel::Write, 2),
+        ] {
+            let mut state = Permissions::default();
+            let policy = ToolPermissions::default();
+            assert_eq!(state.check(1, access, path, &policy), Check::Ask);
+
+            let receiver = state.request(1, access, "inspect_notes", path.into(), None, None);
+            let card = state.snapshot().unwrap();
+            let payload = serde_json::to_value(&card).unwrap();
+            assert_eq!(payload["toolName"], "inspect_notes");
+            assert_eq!(payload["requiredLevel"], wire_level);
+            state
+                .resolve(card.id, ApprovalDecision::SessionFile, None)
+                .unwrap();
+
+            assert!(receiver.blocking_recv().unwrap());
+            assert_eq!(state.grants()[0].level, expected_level);
+            assert_eq!(state.check(2, access, path, &policy), Check::Allow);
+        }
+    }
     #[test]
     fn defaults_and_legacy_settings_require_approval_and_invalid_levels_are_rejected() {
         let state = Permissions::default();
@@ -362,7 +422,7 @@ mod tests {
             serde_json::from_str(r#"{"readFile":"allow","editFile":"deny"}"#).unwrap(),
         ] {
             assert_eq!(
-                state.check(1, "read_file", Path::new("/project/a"), &settings),
+                state.check(1, Read, Path::new("/project/a"), &settings),
                 Check::Ask
             );
         }
@@ -373,95 +433,79 @@ mod tests {
         let state = Permissions::default();
         let settings = policy(1, &[("/project", 2), ("/project/data", 0)]);
         assert_eq!(
-            state.check(1, "edit_file", Path::new("/project/a"), &settings),
+            state.check(1, Write, Path::new("/project/a"), &settings),
             Check::Allow
         );
         assert_eq!(
-            state.check(1, "read_file", Path::new("/project/data/a"), &settings),
+            state.check(1, Read, Path::new("/project/data/a"), &settings),
             Check::Ask
         );
         assert_eq!(
-            state.check(1, "edit_file", Path::new("/project-other/a"), &settings),
+            state.check(1, Write, Path::new("/project-other/a"), &settings),
             Check::Ask
         );
         assert_eq!(
-            state.check(1, "search_file", Path::new("/other/a"), &settings),
+            state.check(1, Read, Path::new("/other/a"), &settings),
             Check::Allow
-        );
-        assert_eq!(
-            state.check(1, "unknown", Path::new("/project/a"), &settings),
-            Check::Deny
         );
     }
     #[test]
     fn session_rules_strictly_override_settings_even_when_lower_and_file_beats_directory() {
         let mut state = Permissions::default();
-        grant(&mut state, "edit_file", "/project/a", Some("/project"));
-        grant(
-            &mut state,
-            "read_file",
-            "/project/data/a",
-            Some("/project/data"),
-        );
-        grant(&mut state, "edit_file", "/project/data/special", None);
+        grant(&mut state, Write, "/project/a", Some("/project"));
+        grant(&mut state, Read, "/project/data/a", Some("/project/data"));
+        grant(&mut state, Write, "/project/data/special", None);
         assert_eq!(
-            state.check(2, "edit_file", Path::new("/project/a"), &policy(0, &[])),
+            state.check(2, Write, Path::new("/project/a"), &policy(0, &[])),
             Check::Allow
         );
         assert_eq!(
-            state.check(
-                2,
-                "edit_file",
-                Path::new("/project/data/a"),
-                &policy(2, &[])
-            ),
+            state.check(2, Write, Path::new("/project/data/a"), &policy(2, &[])),
             Check::Ask
         );
         assert_eq!(
-            state.check(
-                2,
-                "read_file",
-                Path::new("/project/data/a"),
-                &policy(0, &[])
-            ),
+            state.check(2, Read, Path::new("/project/data/a"), &policy(0, &[])),
             Check::Allow
         );
         assert_eq!(
             state.check(
                 2,
-                "edit_file",
+                Write,
                 Path::new("/project/data/special"),
                 &policy(0, &[])
             ),
             Check::Allow
         );
         assert_eq!(
-            state.check(
-                2,
-                "read_file",
-                Path::new("/project-other/a"),
-                &policy(0, &[])
-            ),
+            state.check(2, Read, Path::new("/project-other/a"), &policy(0, &[])),
             Check::Ask
         );
     }
     #[test]
-    fn rejection_blocks_both_read_tools_only_for_this_turn_and_once_does_not_grant() {
+    fn rejection_is_scoped_to_access_turn_and_path_and_once_does_not_grant() {
         let mut state = Permissions::default();
-        let rx = state.request(3, "read_file", "/project/a".into(), None, None);
+        let rx = state.request(3, Read, "file operation", "/project/a".into(), None, None);
         state
             .resolve(state.snapshot().unwrap().id, ApprovalDecision::Deny, None)
             .unwrap();
         assert!(!rx.blocking_recv().unwrap());
         assert_eq!(
-            state.check(3, "search_file", Path::new("/project/a"), &policy(2, &[])),
+            state.check(3, Read, Path::new("/project/a"), &policy(2, &[])),
             Check::Deny
         );
         assert_eq!(
-            state.check(4, "search_file", Path::new("/project/a"), &policy(2, &[])),
+            state.check(4, Read, Path::new("/project/a"), &policy(2, &[])),
             Check::Allow
         );
-        let rx = state.request(4, "edit_file", "/project/a".into(), None, None);
+        assert_eq!(
+            state.check(3, Write, Path::new("/project/a"), &policy(2, &[])),
+            Check::Allow
+        );
+        assert_eq!(
+            state.check(3, Read, Path::new("/project/b"), &policy(2, &[])),
+            Check::Allow
+        );
+        let rx = state.request(4, Write, "file operation", "/project/a".into(), None, None);
         state
             .resolve(state.snapshot().unwrap().id, ApprovalDecision::Once, None)
             .unwrap();
@@ -471,11 +515,11 @@ mod tests {
     #[test]
     fn revoking_one_rule_preserves_others_and_invalidates_workers_and_pending_cards() {
         let mut state = Permissions::default();
-        grant(&mut state, "read_file", "/project/a", None);
-        grant(&mut state, "edit_file", "/project/b", None);
+        grant(&mut state, Read, "/project/a", None);
+        grant(&mut state, Write, "/project/b", None);
         let removed = state.grants()[0].id;
         let token = state.revision_cancel();
-        let rx = state.request(2, "read_file", "/project/c".into(), None, None);
+        let rx = state.request(2, Read, "file operation", "/project/c".into(), None, None);
         let card = state.snapshot().unwrap().id;
         state.revoke(Some(removed)).unwrap();
         assert!(token.is_cancelled());
@@ -483,27 +527,27 @@ mod tests {
         assert!(state.resolve(card, ApprovalDecision::Once, None).is_err());
         assert_eq!(state.grants().len(), 1);
         assert_eq!(
-            state.check(3, "read_file", Path::new("/project/a"), &policy(0, &[])),
+            state.check(3, Read, Path::new("/project/a"), &policy(0, &[])),
             Check::Ask
         );
         assert_eq!(
-            state.check(3, "edit_file", Path::new("/project/b"), &policy(0, &[])),
+            state.check(3, Write, Path::new("/project/b"), &policy(0, &[])),
             Check::Allow
         );
         state.clear();
         assert!(state.grants().is_empty());
-        grant(&mut state, "read_file", "/project/a", None);
+        grant(&mut state, Read, "/project/a", None);
         assert_ne!(state.grants()[0].id, removed);
     }
     #[test]
     fn settings_change_invalidates_operations_but_preserves_session_levels() {
         let mut state = Permissions::default();
-        grant(&mut state, "read_file", "/project/a", None);
+        grant(&mut state, Read, "/project/a", None);
         let token = state.revision_cancel();
         state.invalidate();
         assert!(token.is_cancelled());
         assert_eq!(
-            state.check(2, "edit_file", Path::new("/project/a"), &policy(2, &[])),
+            state.check(2, Write, Path::new("/project/a"), &policy(2, &[])),
             Check::Ask
         );
     }
@@ -512,7 +556,8 @@ mod tests {
         let mut state = Permissions::default();
         let rx = state.request(
             1,
-            "edit_file",
+            Write,
+            "file operation",
             "/project/a".into(),
             Some("old".into()),
             Some("new".into()),

@@ -25,6 +25,7 @@ interface Snapshot {
   revision: number;
   scopeId: number;
   keyConfigured: boolean;
+  providerName: string | null;
   messages: Message[];
   replyRunning: boolean;
   error: string | null;
@@ -77,6 +78,7 @@ class AssistantController {
   private readonly stream = element("div", "assistant-stream");
   private readonly error = element("p", "assistant-error");
   private readonly keyPrompt = element("section", "assistant-key-prompt");
+  private readonly keyCopy = element("p", "");
   private readonly messages = element("section", "assistant-messages");
   private readonly approval = element("section", "assistant-approval");
   private readonly emptyState = element("p", "assistant-empty");
@@ -98,8 +100,7 @@ class AssistantController {
     title.append(mark, element("h1", "", "AI 对话"));
     header.append(title, this.reset);
 
-    const keyCopy = element("p", "", "先在偏好设置里配置 DeepSeek API Key。");
-    this.keyPrompt.append(keyCopy, this.openSettings);
+    this.keyPrompt.append(this.keyCopy, this.openSettings);
     this.error.setAttribute("role", "alert");
 
     this.messages.setAttribute("aria-label", "对话记录");
@@ -257,6 +258,7 @@ class AssistantController {
   private render(): void {
     const snapshot = this.snapshot;
     this.keyPrompt.hidden = !snapshot || snapshot.keyConfigured;
+    setText(this.keyCopy, `先在偏好设置里配置 ${this.providerName()} API Key。`);
     this.emptyState.hidden = Boolean(snapshot && (!snapshot.keyConfigured || snapshot.messages.length));
     setText(this.emptyState, snapshot ? "输入消息开始对话。" : "正在读取对话…");
     setText(this.replyStatus, snapshot?.replyRunning
@@ -267,6 +269,10 @@ class AssistantController {
     this.renderSessionPermissions(snapshot?.sessionGrants ?? []);
     this.renderControls();
     this.renderError();
+  }
+
+  private providerName(): string {
+    return this.snapshot?.providerName ?? "模型服务";
   }
 
   private renderApproval(card: ApprovalCard | null): void {
@@ -293,7 +299,7 @@ class AssistantController {
       );
       this.approval.append(diff);
     } else {
-      this.approval.append(element("p", "", "读取结果会发送给 DeepSeek。"));
+      this.approval.append(element("p", "", `读取结果会发送给 ${this.providerName()}。`));
     }
     const capability = card.requiredLevel === 2 ? "读写" : "读取";
     this.approval.append(element("p", "assistant-approval-tool",
@@ -370,7 +376,7 @@ class AssistantController {
         this.messages.append(article);
       }
       article.classList.toggle("assistant-message-user", message.role === "user");
-      setText(article.children[0], message.role === "user" ? "你" : "DeepSeek");
+      setText(article.children[0], message.role === "user" ? "你" : this.providerName());
       setText(article.children[1], message.text);
       const showUsage = message.role === "assistant" && Boolean(message.completed);
       const usage = article.children[2] as HTMLElement;

@@ -24,7 +24,7 @@
 jq -c 'select(.type == "llm_request") | {turnId, requestId, body: .data.body}' /path/to/conversation.jsonl
 ```
 
-开启后，对话内容、模型请求和流式回复会保存在本机。模型调用 `read_file` 后，回传的文件正文会出现在下一条 `llm_request` 的 `role: "tool"` 消息中。应用读取的 DeepSeek API Key 与 HTTP 认证头会从日志数据中排除。
+开启后，对话内容、模型请求和流式回复会保存在本机。模型调用 `read_file` 后，回传的文件正文会出现在下一条 `llm_request` 的 `role: "tool"` 消息中。应用读取的模型服务 API Key 与 HTTP 认证头会从日志数据中排除。
 
 ## 旧版文件夹整理日志
 

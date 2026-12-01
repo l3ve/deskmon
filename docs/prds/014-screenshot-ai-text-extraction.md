@@ -32,4 +32,4 @@
 - 验证成功提示在短文本、恰好 80 个字符及超过 80 个字符时的表现。确认剪贴板包含完整原文，编辑器保存的 PNG 能正常打开。
 - 使用配置有效的 DeepSeek 账户，在原生窗口框选样图并点击提取，核对实际识别文字、成功通知和目标应用中的粘贴结果。
 
-实现入口见[截图工具栏](../../src/screenshot.ts)、[截图会话和上传编码](../../src-tauri/src/screenshot.rs)、[DeepSeek 请求](../../src-tauri/src/assistant/deepseek.rs)和[复制及通知](../../src-tauri/src/lib.rs)。
+实现入口见[截图工具栏](../../src/screenshot.ts)、[截图会话和上传编码](../../src-tauri/src/screenshot/mod.rs)、[模型请求](../../src-tauri/src/model/chat_transport.rs)和[复制及通知](../../src-tauri/src/screenshot/desktop.rs)。

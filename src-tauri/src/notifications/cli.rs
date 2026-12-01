@@ -64,7 +64,7 @@ pub(crate) enum CliInstallationState {
     Conflict,
 }
 
-pub fn run_cli_if_requested() -> Option<i32> {
+pub(crate) fn run_cli_if_requested() -> Option<i32> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let command = match parse_cli_command(&args) {
         Ok(Some(command)) => command,
@@ -540,7 +540,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!(
             "deskmon-install-state-{}-{}",
             std::process::id(),
-            crate::now_ms()
+            crate::platform::now_ms()
         ));
         fs::create_dir_all(&directory).unwrap();
         let current = directory.join("Current.app/Contents/MacOS/deskmon");
@@ -583,7 +583,7 @@ mod tests {
         let socket = std::env::temp_dir().join(format!(
             "deskmon-missing-{}-{}.sock",
             std::process::id(),
-            crate::now_ms()
+            crate::platform::now_ms()
         ));
         let request = ExternalNotificationRequest {
             title: None,
@@ -603,7 +603,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!(
             "deskmon-test-{}-{}",
             std::process::id(),
-            crate::now_ms()
+            crate::platform::now_ms()
         ));
         fs::create_dir_all(&directory).unwrap();
         let socket = std::env::temp_dir().join(format!("dmn-{}.sock", std::process::id()));

@@ -1,15 +1,14 @@
 //! Tauri hotkey callbacks and pasteboard ownership are coordinated on the main thread.
 
+use crate::platform::{clipboard::macos as clipboard, paste_shortcut, registration_shortcut};
 use core_graphics::{
     event::{CGEvent, CGEventFlags},
     event_source::{CGEventSource, CGEventSourceStateID},
 };
 use objc2::{runtime::NSObjectProtocol, sel, MainThreadMarker};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSPasteboard, NSPasteboardTypeString,
-    NSRunningApplication, NSWorkspace,
+    NSApplication, NSApplicationActivationOptions, NSPasteboard, NSRunningApplication, NSWorkspace,
 };
-use objc2_foundation::NSString;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -214,7 +213,7 @@ fn register_hotkey(
     app: &AppHandle,
     id: u32,
 ) -> Result<tauri_plugin_global_shortcut::Shortcut, String> {
-    let hotkey = crate::global_shortcuts::registration_shortcut("Super+KeyV".parse().unwrap())?;
+    let hotkey = registration_shortcut(paste_shortcut())?;
     app.global_shortcut()
         .on_shortcut(hotkey, move |app, _, event| {
             if event.state != ShortcutState::Pressed {
@@ -270,9 +269,7 @@ fn receive_paste(id: u32, pid: i32) {
         // Mark the write before any later history poll and retain only our own change count.
         active.clipboard_revision = board.clearContents();
         active.delivering = true;
-        if !board.setString_forType(&NSString::from_str(&value), unsafe {
-            NSPasteboardTypeString
-        }) {
+        if !clipboard::set_text(&board, &value) {
             *session = None;
             return;
         }

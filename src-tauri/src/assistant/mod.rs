@@ -1,8 +1,15 @@
-mod credential;
-mod deepseek;
+pub(crate) mod desktop;
 mod permissions;
 mod tools;
 mod trace;
+use crate::{
+    app_preferences::{
+        model_preferences, open_settings_window_at, PreferencesState, WINDOW as SETTINGS_WINDOW,
+    },
+    model::{ChatClient, ChatMessage, Completion, Provider, ToolCall},
+    platform::dialogs::pick_folder,
+    settings::save_settings,
+};
 use permissions::{ApprovalCard, ApprovalDecision, Check, Permissions, SessionGrant};
 pub(crate) use permissions::{ToolPermissions, ToolPermissionsPatch};
 
@@ -19,6 +26,7 @@ const STATE_EVENT: &str = "deskmon-assistant-state";
 const MAX_CONTEXT_TURNS: usize = 12;
 const MAX_MESSAGE_BYTES: usize = 24_000;
 const MAX_TOOL_ROUNDS: u64 = 3;
+const CANCELLED: &str = "已停止回复";
 
 #[derive(Default)]
 pub(crate) struct Assistant {
@@ -32,9 +40,9 @@ struct Session {
     revision: u64,
     scope_id: u64,
     next_id: u64,
-    key_configured: Option<bool>,
+    key_status: Option<KeyStatus>,
     messages: Vec<Message>,
-    history: Vec<Vec<Value>>,
+    history: Vec<Vec<ChatMessage>>,
     permissions: Permissions,
     reply: Option<Reply>,
     error: Option<String>,
@@ -50,7 +58,7 @@ struct Message {
 }
 
 struct TurnResult {
-    messages: Vec<Value>,
+    messages: Vec<ChatMessage>,
     total_tokens: Option<u64>,
 }
 
@@ -65,8 +73,15 @@ struct TurnContext {
     trace: TraceContext,
     text: String,
     system_prompt: String,
-    history: Vec<Value>,
+    history: Vec<ChatMessage>,
     cancel: CancellationToken,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KeyStatus {
+    configured: bool,
+    provider_name: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -75,6 +90,7 @@ pub(crate) struct Snapshot {
     revision: u64,
     scope_id: u64,
     key_configured: bool,
+    provider_name: Option<String>,
     messages: Vec<Message>,
     reply_running: bool,
     error: Option<String>,
@@ -105,7 +121,14 @@ impl Session {
         Snapshot {
             revision: self.revision,
             scope_id: self.scope_id,
-            key_configured: self.key_configured.unwrap_or(false),
+            key_configured: self
+                .key_status
+                .as_ref()
+                .is_some_and(|status| status.configured),
+            provider_name: self
+                .key_status
+                .as_ref()
+                .map(|status| status.provider_name.clone()),
             messages: self.messages.clone(),
             reply_running: self.reply.is_some(),
             error: self.error.clone(),
@@ -205,7 +228,7 @@ pub(crate) fn tool_permissions_changed(app: &AppHandle) -> Result<(), String> {
 }
 
 fn require_permission_window(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() != WINDOW && window.label() != super::SETTINGS_WINDOW {
+    if window.label() != WINDOW && window.label() != SETTINGS_WINDOW {
         return Err("此窗口无法管理文件授权".into());
     }
     Ok(())
@@ -233,19 +256,11 @@ pub(crate) fn assistant_revoke_permissions(
 pub(crate) async fn assistant_choose_permission_directory(
     window: WebviewWindow,
 ) -> Result<Option<PathBuf>, String> {
-    use tauri_plugin_dialog::DialogExt;
-    require_window(&window, super::SETTINGS_WINDOW)?;
+    require_window(&window, SETTINGS_WINDOW)?;
     let app = window.app_handle().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app.dialog()
-            .file()
-            .set_title("选择文件工具授权目录")
-            .blocking_pick_folder()
-            .map(|path| path.into_path().map_err(|error| error.to_string()))
-            .transpose()
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || pick_folder(&app, "选择文件工具授权目录"))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -300,7 +315,7 @@ fn update<T>(
     };
     if let Some(permissions) = grants_changed {
         let _ = app.emit_to(
-            super::SETTINGS_WINDOW,
+            SETTINGS_WINDOW,
             "deskmon-assistant-permissions",
             permissions,
         );
@@ -309,10 +324,17 @@ fn update<T>(
     Ok(result)
 }
 
-fn set_configured(app: &AppHandle, configured: bool) -> Result<(), String> {
-    if with_state(app, |state| state.key_configured)? != Some(configured) {
+fn key_status(provider: &Provider, configured: bool) -> KeyStatus {
+    KeyStatus {
+        configured,
+        provider_name: provider.name().into(),
+    }
+}
+
+fn set_key_status(app: &AppHandle, status: KeyStatus) -> Result<(), String> {
+    if !with_state(app, |state| state.key_status.as_ref() == Some(&status))? {
         update(app, |state| {
-            state.key_configured = Some(configured);
+            state.key_status = Some(status);
             Ok(())
         })?;
     }
@@ -336,7 +358,7 @@ pub(crate) fn configure_trace(app: &AppHandle, enabled: bool) {
 
 #[tauri::command]
 pub(crate) fn assistant_log_status(window: WebviewWindow) -> Result<TraceStatus, String> {
-    require_window(&window, super::SETTINGS_WINDOW)?;
+    require_window(&window, SETTINGS_WINDOW)?;
     with_state(window.app_handle(), |state| state.trace.status())
 }
 
@@ -345,18 +367,18 @@ pub(crate) async fn assistant_set_log_enabled(
     window: WebviewWindow,
     enabled: bool,
 ) -> Result<TraceStatus, String> {
-    require_window(&window, super::SETTINGS_WINDOW)?;
+    require_window(&window, SETTINGS_WINDOW)?;
     let app = window.app_handle().clone();
     let trace = with_state(&app, |state| state.trace.clone())?;
     tauri::async_runtime::spawn_blocking(move || {
-        let app_state = app.state::<super::AppState>();
+        let app_state = app.state::<PreferencesState>();
         let mut settings = app_state.settings.lock().map_err(|_| "无法读取偏好设置")?;
         if enabled {
             trace.prepare_directory()?;
         }
         let mut updated = settings.clone();
         updated.assistant_trace_enabled = enabled;
-        super::save_settings(&app, &updated).map_err(|_| "无法保存 AI 对话日志设置")?;
+        save_settings(&app, &updated).map_err(|_| "无法保存 AI 对话日志设置")?;
         trace.set_enabled(enabled);
         *settings = updated;
         Ok(trace.status())
@@ -367,7 +389,7 @@ pub(crate) async fn assistant_set_log_enabled(
 
 #[tauri::command]
 pub(crate) async fn assistant_open_log_directory(window: WebviewWindow) -> Result<(), String> {
-    require_window(&window, super::SETTINGS_WINDOW)?;
+    require_window(&window, SETTINGS_WINDOW)?;
     let trace = with_state(window.app_handle(), |state| state.trace.clone())?;
     tauri::async_runtime::spawn_blocking(move || {
         let directory = trace.prepare_directory()?;
@@ -385,14 +407,15 @@ pub(crate) async fn assistant_open_log_directory(window: WebviewWindow) -> Resul
 }
 
 #[tauri::command]
-pub(crate) async fn assistant_key_status(window: WebviewWindow) -> Result<bool, String> {
-    require_window(&window, super::SETTINGS_WINDOW)?;
+pub(crate) async fn assistant_key_status(window: WebviewWindow) -> Result<KeyStatus, String> {
+    require_window(&window, SETTINGS_WINDOW)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         with_key_access(&app, || {
-            let configured = credential::get()?.is_some();
-            set_configured(&app, configured)?;
-            Ok(configured)
+            let provider = model_preferences(&app)?.provider()?;
+            let status = key_status(&provider, provider.key()?.is_some());
+            set_key_status(&app, status.clone())?;
+            Ok(status)
         })
     })
     .await
@@ -401,12 +424,13 @@ pub(crate) async fn assistant_key_status(window: WebviewWindow) -> Result<bool, 
 
 #[tauri::command]
 pub(crate) async fn assistant_save_key(window: WebviewWindow, key: String) -> Result<(), String> {
-    require_window(&window, super::SETTINGS_WINDOW)?;
+    require_window(&window, SETTINGS_WINDOW)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         with_key_access(&app, || {
-            credential::save(&key)?;
-            set_configured(&app, true)
+            let provider = model_preferences(&app)?.provider()?;
+            provider.save_key(&key)?;
+            set_key_status(&app, key_status(&provider, true))
         })
     })
     .await
@@ -415,13 +439,14 @@ pub(crate) async fn assistant_save_key(window: WebviewWindow, key: String) -> Re
 
 #[tauri::command]
 pub(crate) async fn assistant_clear_key(window: WebviewWindow) -> Result<(), String> {
-    require_window(&window, super::SETTINGS_WINDOW)?;
+    require_window(&window, SETTINGS_WINDOW)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         with_key_access(&app, || {
-            credential::clear()?;
+            let provider = model_preferences(&app)?.provider()?;
+            provider.clear_key()?;
             update(&app, |state| {
-                state.key_configured = Some(false);
+                state.key_status = Some(key_status(&provider, false));
                 state.cancel_reply();
                 Ok(())
             })
@@ -435,14 +460,20 @@ pub(crate) async fn assistant_clear_key(window: WebviewWindow) -> Result<(), Str
 pub(crate) async fn assistant_snapshot(window: WebviewWindow) -> Result<Snapshot, String> {
     require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
-    if with_state(&app, |state| state.key_configured)?.is_none() {
+    if with_state(&app, |state| state.key_status.is_none())? {
+        let provider = model_preferences(&app)?.provider()?;
+        let provider_name = provider.name().to_owned();
         let access_app = app.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || {
             with_key_access(&access_app, || {
-                set_configured(&access_app, credential::get()?.is_some())
+                let configured = provider.key()?.is_some();
+                set_key_status(&access_app, key_status(&provider, configured))
             })
         })
         .await;
+        let mut snapshot = with_state(&app, Session::snapshot)?;
+        snapshot.provider_name.get_or_insert(provider_name);
+        return Ok(snapshot);
     }
     with_state(&app, Session::snapshot)
 }
@@ -451,12 +482,8 @@ pub(crate) async fn assistant_snapshot(window: WebviewWindow) -> Result<Snapshot
 pub(crate) fn assistant_open_settings(window: WebviewWindow) -> Result<(), String> {
     require_window(&window, WINDOW)?;
     let app = window.app_handle();
-    super::open_settings_window_at(app.clone(), "index.html#settings?assistant")?;
-    let _ = app.emit_to(
-        super::SETTINGS_WINDOW,
-        "deskmon-settings-open-assistant",
-        (),
-    );
+    open_settings_window_at(app.clone(), "index.html#settings?assistant")?;
+    let _ = app.emit_to(SETTINGS_WINDOW, "deskmon-settings-open-assistant", ());
     Ok(())
 }
 
@@ -487,7 +514,7 @@ pub(crate) fn assistant_send(window: WebviewWindow, text: String) -> Result<(), 
     }
     let app = window.app_handle().clone();
     let system_prompt = app
-        .state::<super::AppState>()
+        .state::<PreferencesState>()
         .settings
         .lock()
         .map_err(|_| "无法读取 AI 对话设置")?
@@ -533,41 +560,36 @@ async fn run_reply(app: AppHandle, context: TurnContext) {
     });
 }
 
-async fn read_required_key(app: &AppHandle) -> Result<String, String> {
+async fn read_required_key(app: &AppHandle, provider: &Provider) -> Result<String, String> {
     let key_app = app.clone();
+    let provider = provider.clone();
     tauri::async_runtime::spawn_blocking(move || {
         with_key_access(&key_app, || {
-            let key = credential::get()?;
-            set_configured(&key_app, key.is_some())?;
-            key.ok_or_else(|| "请先在偏好设置配置 DeepSeek API Key".into())
+            let key = provider.key()?;
+            set_key_status(&key_app, key_status(&provider, key.is_some()))?;
+            key.ok_or_else(|| provider.missing_key_message())
         })
     })
     .await
     .map_err(|_| "暂时无法读取钥匙串".to_string())?
 }
 
-pub(crate) async fn extract_screenshot_text(
-    app: &AppHandle,
-    image_url: String,
-) -> Result<Option<String>, String> {
-    let key = read_required_key(app).await?;
-    deepseek::Client::new()?
-        .extract_screenshot_text(&key, image_url)
-        .await
-}
-
 async fn run_with_key(app: &AppHandle, context: TurnContext) -> Result<TurnResult, String> {
-    let key = read_required_key(app).await;
-    let trace = key.as_ref().map_or_else(
+    let connection = async {
+        let client = model_preferences(app)?.chat_model()?;
+        let key = read_required_key(app, client.provider()).await?;
+        Ok::<_, String>((client, key))
+    }
+    .await;
+    let trace = connection.as_ref().map_or_else(
         |_| context.trace.clone(),
-        |key| context.trace.with_secret(key),
+        |(_, key)| context.trace.with_secret(key),
     );
     trace.record(
         "user_message",
         || json!({"role":"user","content":context.text}),
     );
-    let key = key?;
-    let client = deepseek::Client::new()?;
+    let (client, key) = connection?;
     let id = context.id;
     complete_turn(
         &client,
@@ -583,7 +605,7 @@ async fn run_with_key(app: &AppHandle, context: TurnContext) -> Result<TurnResul
 }
 
 async fn complete_turn<F, Fut>(
-    client: &deepseek::Client,
+    client: &ChatClient,
     key: &str,
     context: TurnContext,
     home_directory: Option<PathBuf>,
@@ -591,24 +613,28 @@ async fn complete_turn<F, Fut>(
     mut run_tools: F,
 ) -> Result<TurnResult, String>
 where
-    F: FnMut(Vec<deepseek::ToolCall>, Option<PathBuf>, CancellationToken) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
+    F: FnMut(Vec<ToolCall>, Option<PathBuf>, CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<ChatMessage>, String>>,
 {
-    let mut messages = vec![json!({"role":"system", "content":context.system_prompt})];
+    let mut messages = vec![ChatMessage::System(context.system_prompt)];
     messages.extend(context.history);
     let turn_start = messages.len();
-    messages.push(json!({"role":"user", "content":context.text}));
+    messages.push(ChatMessage::User(context.text));
 
     let mut call_ids = std::collections::HashSet::new();
     let mut total_tokens = Some(0_u64);
+    let trace = context.trace.with_secret(key);
+    let tools = tools::definitions();
     for request_id in 1..=MAX_TOOL_ROUNDS + 1 {
-        let request = context.trace.request(request_id);
+        let request = trace.request(request_id);
+        let record = |event, payload: &dyn Fn() -> Value| request.record(event, payload);
         let completion = client
             .complete(
                 key,
                 &messages,
+                &tools,
                 &context.cancel,
-                Some(&request),
+                Some(&record),
                 &mut on_text,
             )
             .await?;
@@ -617,19 +643,19 @@ where
             .zip(completion.total_tokens())
             .and_then(|(total, tokens)| total.checked_add(tokens));
         match completion {
-            deepseek::Completion::Text { .. } => {
+            Completion::Text { .. } => {
                 on_text("");
                 return Ok(TurnResult {
                     messages: messages.split_off(turn_start),
                     total_tokens,
                 });
             }
-            deepseek::Completion::ToolCalls { calls, .. } => {
+            Completion::ToolCalls { calls, .. } => {
                 if request_id > MAX_TOOL_ROUNDS {
                     break;
                 }
                 if !calls.iter().all(|call| call_ids.insert(call.id.clone())) {
-                    return Err("DeepSeek 返回了重复的工具调用".into());
+                    return Err(format!("{} 返回了重复的工具调用", client.provider().name()));
                 }
                 messages.extend(
                     run_tools(calls, home_directory.clone(), context.cancel.clone()).await?,
@@ -642,31 +668,31 @@ where
 
 #[cfg(test)]
 async fn execute_unchecked_tools(
-    calls: Vec<deepseek::ToolCall>,
+    calls: Vec<ToolCall>,
     home_directory: Option<PathBuf>,
     cancel: &CancellationToken,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<ChatMessage>, String> {
     let worker_cancel = cancel.clone();
     let worker = tauri::async_runtime::spawn_blocking(move || {
         calls
             .into_iter()
             .map(|call| {
                 if worker_cancel.is_cancelled() {
-                    return Err(deepseek::CANCELLED.into());
+                    return Err(CANCELLED.into());
                 }
-                let content = tools::execute(
-                    &call.function.name,
-                    &call.function.arguments,
-                    home_directory.as_deref(),
-                )
-                .unwrap_or_else(|error| json!({"error":error}).to_string());
-                Ok(json!({"role":"tool","tool_call_id":call.id,"content":content}))
+                let content =
+                    tools::execute(&call.name, &call.arguments, home_directory.as_deref())
+                        .unwrap_or_else(|error| json!({"error":error}).to_string());
+                Ok(ChatMessage::ToolResult {
+                    call_id: call.id,
+                    content,
+                })
             })
             .collect()
     });
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(deepseek::CANCELLED.into()),
+        _ = cancel.cancelled() => Err(CANCELLED.into()),
         result = worker => result.map_err(|_| "暂时无法执行工具")?,
     }
 }
@@ -677,15 +703,16 @@ async fn authorize_tool(
     prepared: &tools::PreparedTool,
 ) -> Result<CancellationToken, String> {
     let (pending, revision_cancel) = {
-        let shared = app.state::<super::AppState>();
+        let shared = app.state::<PreferencesState>();
         let settings = shared.settings.lock().map_err(|_| "无法读取工具权限")?;
         let policy = &settings.assistant_tool_permissions;
         update(app, |state| {
             state.active_reply(turn)?;
             let revision = state.permissions.revision_cancel();
+            let access = prepared.required_access();
             match state
                 .permissions
-                .check(turn, prepared.name, &prepared.path, policy)
+                .check(turn, access, &prepared.path, policy)
             {
                 Check::Deny => Err("本轮已拒绝该文件操作，请按用户决定继续".into()),
                 Check::Allow => Ok((None, revision)),
@@ -693,6 +720,7 @@ async fn authorize_tool(
                     let (old, new) = prepared.preview();
                     let receiver = state.permissions.request(
                         turn,
+                        access,
                         prepared.name,
                         prepared.path.clone(),
                         old,
@@ -718,21 +746,24 @@ async fn authorize_tool(
 async fn execute_tools(
     app: AppHandle,
     turn: u64,
-    calls: Vec<deepseek::ToolCall>,
+    calls: Vec<ToolCall>,
     home: Option<PathBuf>,
     cancel: CancellationToken,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<ChatMessage>, String> {
     let mut messages = Vec::new();
     for call in calls {
         if cancel.is_cancelled() {
-            return Err(deepseek::CANCELLED.into());
+            return Err(CANCELLED.into());
         }
         let result = execute_tool(&app, turn, &call, home.clone(), &cancel).await;
         if cancel.is_cancelled() {
-            return Err(deepseek::CANCELLED.into());
+            return Err(CANCELLED.into());
         }
         let content = result.unwrap_or_else(|error| json!({"error":error}).to_string());
-        messages.push(json!({"role":"tool","tool_call_id":call.id,"content":content}));
+        messages.push(ChatMessage::ToolResult {
+            call_id: call.id,
+            content,
+        });
     }
     Ok(messages)
 }
@@ -740,23 +771,23 @@ async fn execute_tools(
 async fn execute_tool(
     app: &AppHandle,
     turn: u64,
-    call: &deepseek::ToolCall,
+    call: &ToolCall,
     home: Option<PathBuf>,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
-    let name = call.function.name.clone();
-    let arguments = call.function.arguments.clone();
+    let name = call.name.clone();
+    let arguments = call.arguments.clone();
     let worker = tauri::async_runtime::spawn_blocking(move || {
         tools::prepare(&name, &arguments, home.as_deref())
     });
     let prepared = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err(deepseek::CANCELLED.into()),
+        _ = cancel.cancelled() => return Err(CANCELLED.into()),
         result = worker => result.map_err(|_| "无法准备文件操作")??,
     };
     let permission_cancel = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err(deepseek::CANCELLED.into()),
+        _ = cancel.cancelled() => return Err(CANCELLED.into()),
         result = authorize_tool(app, turn, &prepared) => result?,
     };
     let execution_cancel = cancel.child_token();
@@ -767,7 +798,7 @@ async fn execute_tool(
     });
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => { execution_cancel.cancel(); Err(deepseek::CANCELLED.into()) }
+        _ = cancel.cancelled() => { execution_cancel.cancel(); Err(CANCELLED.into()) }
         _ = permission_cancel.cancelled() => { execution_cancel.cancel(); Err("文件授权已撤销".into()) }
         result = worker => result.map_err(|_| "无法执行文件操作")?.map_err(str::to_owned),
     }
@@ -784,7 +815,7 @@ mod tests {
     };
 
     async fn complete_turn(
-        client: &deepseek::Client,
+        client: &ChatClient,
         key: &str,
         context: TurnContext,
         home: Option<PathBuf>,
@@ -801,6 +832,62 @@ mod tests {
             },
         )
         .await
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn assistant_trace_redacts_the_active_key_in_requests_and_stream_events() {
+        const KEY: &str = "endpoint-credential-example";
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("assistant");
+        let mut state = Session::default();
+        state.trace.configure(Some(directory.clone()), true);
+        let context = state
+            .begin_reply(format!("echo {KEY}"), "prompt".into())
+            .unwrap();
+        let turn_id = context.id;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (socket, _) = recv_request(&listener);
+            reply(socket, json!({"content":KEY}), "stop");
+        });
+        let client = ChatClient::for_test(endpoint).unwrap();
+        complete_turn(&client, KEY, context, None, |_| {})
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert!(state.trace.status().error.is_none());
+        let path = std::fs::read_dir(directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw = std::fs::read_to_string(path).unwrap();
+        assert!(!raw.contains(KEY));
+        let events: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let request = events
+            .iter()
+            .find(|event| event["type"] == "llm_request")
+            .unwrap();
+        assert_eq!(
+            request["data"]["body"]["messages"][1]["content"],
+            "echo [REDACTED]"
+        );
+        let stream = events
+            .iter()
+            .find(|event| event["type"] == "llm_stream")
+            .unwrap();
+        assert_eq!(stream["turnId"], turn_id);
+        assert_eq!(
+            stream["data"]["event"]["choices"][0]["delta"]["content"],
+            "[REDACTED]"
+        );
     }
 
     #[tokio::test]
@@ -842,11 +929,11 @@ mod tests {
         let context = state
             .begin_reply(
                 "读取文件".into(),
-                crate::settings::DEFAULT_SYSTEM_PROMPT.into(),
+                crate::model::DEFAULT_SYSTEM_PROMPT.into(),
             )
             .unwrap();
         let turn_id = context.id;
-        let client = deepseek::Client::for_test(endpoint).unwrap();
+        let client = ChatClient::for_test(endpoint).unwrap();
         let conversation = super::complete_turn(
             &client,
             "sk-test",
@@ -858,18 +945,15 @@ mod tests {
                 let requested = requested.take().unwrap();
                 async move {
                     let call = calls.into_iter().next().unwrap();
-                    let prepared = tools::prepare(
-                        &call.function.name,
-                        &call.function.arguments,
-                        home.as_deref(),
-                    )
-                    .unwrap();
+                    let prepared =
+                        tools::prepare(&call.name, &call.arguments, home.as_deref()).unwrap();
                     let (receiver, id) = {
                         let mut permissions = permissions.lock().unwrap();
+                        let access = prepared.required_access();
                         assert_eq!(
                             permissions.check(
                                 turn_id,
-                                prepared.name,
+                                access,
                                 &prepared.path,
                                 &ToolPermissions::default()
                             ),
@@ -877,6 +961,7 @@ mod tests {
                         );
                         let receiver = permissions.request(
                             turn_id,
+                            access,
                             prepared.name,
                             prepared.path.clone(),
                             None,
@@ -887,9 +972,10 @@ mod tests {
                     requested.send(id).unwrap();
                     assert!(receiver.await.unwrap());
                     let content = prepared.execute(&cancel, &cancel).unwrap();
-                    Ok(vec![
-                        json!({"role":"tool","tool_call_id":call.id,"content":content}),
-                    ])
+                    Ok(vec![ChatMessage::ToolResult {
+                        call_id: call.id,
+                        content,
+                    }])
                 }
             },
         );
@@ -906,8 +992,8 @@ mod tests {
         server.join().unwrap();
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         assert_eq!(
-            result.unwrap().messages.last().unwrap()["content"],
-            "已读取。"
+            result.unwrap().messages.last(),
+            Some(&ChatMessage::Assistant("已读取。".into()))
         );
     }
 
@@ -915,7 +1001,7 @@ mod tests {
     fn a_reset_invalidates_old_reply_events() {
         let mut state = Session::default();
         let first = state
-            .begin_reply("你好".into(), crate::settings::DEFAULT_SYSTEM_PROMPT.into())
+            .begin_reply("你好".into(), crate::model::DEFAULT_SYSTEM_PROMPT.into())
             .unwrap();
         state.reset_chat();
         assert!(first.cancel.is_cancelled());
@@ -1007,21 +1093,21 @@ mod tests {
         });
         let mut state = Session::default();
         let context = state
-            .begin_reply(user_text, crate::settings::DEFAULT_SYSTEM_PROMPT.into())
+            .begin_reply(user_text, crate::model::DEFAULT_SYSTEM_PROMPT.into())
             .unwrap();
-        let client = deepseek::Client::for_test(endpoint).unwrap();
+        let client = ChatClient::for_test(endpoint).unwrap();
         let turn = complete_turn(&client, "sk-test", context, None, |_| {})
             .await
             .unwrap();
         server.join().unwrap();
         assert_eq!(
-            turn.messages.last().unwrap()["content"],
-            "在第 4 行找到了。"
+            turn.messages.last(),
+            Some(&ChatMessage::Assistant("在第 4 行找到了。".into()))
         );
     }
 
     #[tokio::test]
-    async fn completes_a_read_then_edit_tool_round_trip() {
+    async fn compatible_provider_completes_a_read_then_edit_tool_round_trip() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("notes.txt");
         std::fs::write(&path, "before\nold\nafter").unwrap();
@@ -1033,6 +1119,9 @@ mod tests {
         let expected = replacement.clone();
         let server = thread::spawn(move || {
             let (socket, first) = recv_request(&listener);
+            assert_eq!(first["model"], "configured-chat");
+            assert!(first.get("thinking").is_none());
+            assert!(first.get("stream_options").is_none());
             assert_eq!(first["tools"][1]["function"]["name"], "edit_file");
             reply(
                 socket,
@@ -1070,15 +1159,18 @@ mod tests {
         let context = state
             .begin_reply(
                 format!("修改 `{}` 中的 old", path.display()),
-                crate::settings::DEFAULT_SYSTEM_PROMPT.into(),
+                crate::model::DEFAULT_SYSTEM_PROMPT.into(),
             )
             .unwrap();
-        let client = deepseek::Client::for_test(endpoint).unwrap();
+        let client = ChatClient::for_compatible_test(endpoint).unwrap();
         let result = complete_turn(&client, "sk-test", context, None, |_| {})
             .await
             .unwrap();
         server.join().unwrap();
-        assert_eq!(result.messages.last().unwrap()["content"], "文件已修改。");
+        assert_eq!(
+            result.messages.last(),
+            Some(&ChatMessage::Assistant("文件已修改。".into()))
+        );
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
             format!("before\n{expected}\nafter")
@@ -1102,7 +1194,7 @@ mod tests {
             assert_eq!(
                 body["messages"],
                 json!([
-                    {"role":"system", "content":crate::settings::DEFAULT_SYSTEM_PROMPT},
+                    {"role":"system", "content":crate::model::DEFAULT_SYSTEM_PROMPT},
                     {"role":"user", "content":"你好"},
                     {"role":"assistant", "content":"有什么可以帮你？"},
                     {"role":"user", "content":text},
@@ -1113,16 +1205,16 @@ mod tests {
 
         let mut state = Session::default();
         state.history.push(vec![
-            json!({"role":"user", "content":"你好"}),
-            json!({"role":"assistant", "content":"有什么可以帮你？"}),
+            ChatMessage::User("你好".into()),
+            ChatMessage::Assistant("有什么可以帮你？".into()),
         ]);
         let context = state
-            .begin_reply(text.into(), crate::settings::DEFAULT_SYSTEM_PROMPT.into())
+            .begin_reply(text.into(), crate::model::DEFAULT_SYSTEM_PROMPT.into())
             .unwrap();
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].text, text);
         let id = context.id;
-        let client = deepseek::Client::for_test(endpoint).unwrap();
+        let client = ChatClient::for_test(endpoint).unwrap();
         let messages = complete_turn(&client, "sk-test", context, None, |chunk| {
             state.append_reply(id, chunk).unwrap();
         })
@@ -1130,7 +1222,10 @@ mod tests {
         .unwrap();
         server.join().unwrap();
         assert_eq!(state.messages[1].text, "我可以提供整理建议。");
-        assert_eq!(messages.messages[1]["content"], state.messages[1].text);
+        assert_eq!(
+            messages.messages[1],
+            ChatMessage::Assistant(state.messages[1].text.clone())
+        );
         assert!(messages.total_tokens.is_none());
     }
 
@@ -1146,12 +1241,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
-        let result = json!({"role":"tool","tool_call_id":"call_read","content":file_text});
-        let expected = result.clone();
+        let expected = json!({"role":"tool","tool_call_id":"call_read","content":file_text});
         let server = thread::spawn(move || {
             let (socket, body) = recv_request(&listener);
             let definitions = &body["tools"];
-            assert_eq!(definitions, &json!(tools::definitions()));
+            assert_eq!(definitions.as_array().unwrap().len(), 3);
+            assert_eq!(definitions[0]["function"]["name"], "read_file");
+            assert_eq!(definitions[1]["function"]["name"], "edit_file");
+            assert_eq!(definitions[2]["function"]["name"], "search_file");
             assert_eq!(body["messages"][0]["content"], "这是自定义提示词");
             assert_eq!(body["messages"].as_array().unwrap().len(), 2);
             assert_eq!(
@@ -1195,7 +1292,7 @@ mod tests {
             .begin_reply(format!("总结 `{user_path}`。"), "这是自定义提示词".into())
             .unwrap();
         let id = context.id;
-        let client = deepseek::Client::for_test(endpoint).unwrap();
+        let client = ChatClient::for_test(endpoint).unwrap();
         let turn = complete_turn(
             &client,
             "sk-test",
@@ -1209,15 +1306,21 @@ mod tests {
         assert_eq!(state.messages[1].text, "文件有两行。");
         state.reply = None;
         assert_eq!(turn.total_tokens, Some(420));
-        assert!(turn
-            .messages
-            .iter()
-            .all(|message| message.get("totalTokens").is_none()));
+        assert_eq!(
+            turn.messages.last(),
+            Some(&ChatMessage::Assistant("文件有两行。".into()))
+        );
         state.history.push(turn.messages);
         let follow_up = state
             .begin_reply("第二行是什么？".into(), "这是下一轮提示词".into())
             .unwrap();
         assert_eq!(follow_up.system_prompt, "这是下一轮提示词");
-        assert_eq!(follow_up.history[2], result);
+        assert_eq!(
+            follow_up.history[2],
+            ChatMessage::ToolResult {
+                call_id: "call_read".into(),
+                content: file_text.into()
+            }
+        );
     }
 }

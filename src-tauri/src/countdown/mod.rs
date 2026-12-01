@@ -1,4 +1,51 @@
-use serde::Serialize;
+pub(crate) mod desktop;
+
+use serde::{Deserialize, Serialize};
+
+const DEFAULT_COUNTDOWN_MINUTES: u64 = 30;
+pub(crate) const MINUTES_RANGE: MinutesRange = MinutesRange { min: 1, max: 180 };
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(crate) struct MinutesRange {
+    min: u64,
+    max: u64,
+}
+
+impl MinutesRange {
+    pub(crate) fn contains(self, minutes: u64) -> bool {
+        (self.min..=self.max).contains(&minutes)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CountdownPreferences {
+    #[serde(default = "default_countdown_minutes")]
+    pub(crate) minutes: u64,
+}
+
+impl Default for CountdownPreferences {
+    fn default() -> Self {
+        Self {
+            minutes: default_countdown_minutes(),
+        }
+    }
+}
+
+impl CountdownPreferences {
+    pub(crate) fn validated(self) -> Result<Self, String> {
+        if MINUTES_RANGE.contains(self.minutes) {
+            Ok(self)
+        } else {
+            let MinutesRange { min, max } = MINUTES_RANGE;
+            Err(format!("倒计时时长需要在 {min}-{max} 分钟之间"))
+        }
+    }
+}
+
+fn default_countdown_minutes() -> u64 {
+    DEFAULT_COUNTDOWN_MINUTES
+}
 
 #[derive(Debug, Clone)]
 struct ActiveCountdown {

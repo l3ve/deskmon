@@ -1,3 +1,8 @@
+pub(crate) mod desktop;
+#[cfg(target_os = "macos")]
+mod paste;
+
+use crate::platform::atomic_file::{self, Access};
 use base64::{engine::general_purpose, Engine as _};
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
@@ -6,7 +11,7 @@ use chacha20poly1305::{
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -347,23 +352,8 @@ fn decrypt_chains(
 
 fn write_private_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    let temporary = dir.join(new_id("remember-tmp"));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|error| error.to_string())?;
-    let result = file.write_all(bytes).and_then(|_| file.sync_all());
-    let result = result.and_then(|_| fs::rename(&temporary, dir.join(filename)));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.map_err(|error| error.to_string())
+    atomic_file::replace(&dir.join(filename), Access::Private, |file| file.write_all(bytes))
+        .map_err(|error| error.to_string())
 }
 
 fn remove_file_if_present(path: &Path) -> Result<(), String> {
@@ -377,6 +367,21 @@ fn remove_file_if_present(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_memory_storage_keeps_it_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_private_file(dir.path(), DATA_FILE, b"first").unwrap();
+        write_private_file(dir.path(), DATA_FILE, b"second").unwrap();
+
+        let file = dir.path().join(DATA_FILE);
+        assert_eq!(fs::read(&file).unwrap(), b"second");
+        assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn recent_text_is_trimmed_and_truncated_without_breaking_unicode() {

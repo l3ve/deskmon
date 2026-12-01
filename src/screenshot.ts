@@ -36,6 +36,7 @@ interface ScreenshotCapturePayload {
   dataUrl: string;
   pixelWidth: number;
   pixelHeight: number;
+  providerName: string;
 }
 
 interface ScreenshotEditingPayload {
@@ -174,7 +175,6 @@ export const mountScreenshot = (root: HTMLElement) => {
     ScanText,
     "screenshot-ai-button",
   );
-  extractButton.title = "AI 文字提取 · 将选区发送给 DeepSeek";
   const extractLabel = document.createElement("span");
   extractButton.append(extractLabel);
   const discardButton = createIconButton(
@@ -326,6 +326,7 @@ export const mountScreenshot = (root: HTMLElement) => {
     extractButton.disabled = busy || repairingDirectory;
     extractButton.setAttribute("aria-busy", String(extracting));
     extractLabel.textContent = extracting ? "识别中…" : "AI 文字提取";
+    extractButton.title = `AI 文字提取 · 将选区发送给 ${capture?.providerName ?? "模型服务"}`;
 
     feedback.hidden = !feedbackState;
     if (feedbackState) {

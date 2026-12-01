@@ -48,6 +48,11 @@ export interface CountdownPreferences {
   minutes: number;
 }
 
+export interface CountdownMinutesRange {
+  min: number;
+  max: number;
+}
+
 export interface UserPreferences {
   assistantToolPermissions: ToolPermissions;
   assistantSystemPrompt: string | null;
@@ -104,6 +109,7 @@ export interface BootstrapPayload {
   petWindowDimensions: Dimensions;
   petPosition: Point;
   countdown: CountdownSnapshot;
+  countdownMinutesRange: CountdownMinutesRange;
   screenshotDirectory: string;
   screenshotShortcutStatus: ScreenshotShortcutStatus;
   cliInstallationState: CliInstallationState;

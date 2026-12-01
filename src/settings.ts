@@ -5,6 +5,7 @@ import type {
   ActivityLevel,
   BootstrapPayload,
   CliInstallationState,
+  CountdownMinutesRange,
   CountdownPreferences,
   Dimensions,
   PetSize,
@@ -20,8 +21,6 @@ import type {
   SessionPermissionGrant,
 } from "./types";
 
-const timerMinMinutes = 1;
-const timerMaxMinutes = 180;
 type PreferencesPatch = Omit<Partial<UserPreferences>, "screenshot" | "assistantToolPermissions"> & {
   screenshot?: Partial<ScreenshotPreferences>;
   assistantToolPermissions?: Partial<ToolPermissions>;
@@ -68,6 +67,8 @@ class SettingsController {
   private shortcutFeedback: string | null = null;
   private assistantKeyConfigured: boolean | null = null;
   private assistantKeyBusy = false;
+  private assistantProviderName = "模型服务";
+  private readonly assistantKeyLabel = element("label", "field-label");
   private readonly assistantKeyInput = element("input", "settings-assistant-key-input");
   private readonly assistantKeyStatus = element("span", "cli-tool-state");
   private readonly assistantKeyFeedback = element("p", "cli-tool-feedback");
@@ -201,7 +202,7 @@ class SettingsController {
     );
     controls.append(fields);
 
-    const countdownPanel = this.countdownPanel(settings.countdown);
+    const countdownPanel = this.countdownPanel(settings.countdown, this.bootstrap.countdownMinutesRange);
     const screenshotPanel = this.screenshotPanel();
     const cliToolPanel = this.cliToolPanel(this.bootstrap.cliInstallationState);
 
@@ -281,15 +282,16 @@ class SettingsController {
     return field;
   }
 
-  private countdownPanel(countdown: CountdownPreferences): HTMLElement {
+  private countdownPanel(countdown: CountdownPreferences, range: CountdownMinutesRange): HTMLElement {
     const panel = element("section", "settings-panel countdown-panel");
     const header = element("div", "panel-header");
     header.append(element("h2", "", "倒计时"));
 
+    const label = "倒计时时长";
     const fields = element("div", "settings-fields");
     fields.append(
-      this.numberField("倒计时时长", countdown.minutes, (minutes) => {
-        const error = validateTimerMinutes(minutes, "倒计时时长");
+      this.numberField(label, countdown.minutes, range, (minutes) => {
+        const error = validateTimerMinutes(minutes, range, label);
         if (error) {
           this.setStatus(error, "error");
           return;
@@ -413,7 +415,7 @@ class SettingsController {
     header.append(heading, this.assistantKeyStatus);
 
     const form = element("form", "settings-assistant-form");
-    const label = element("label", "field-label", "DeepSeek API Key");
+    const label = this.assistantKeyLabel;
     label.htmlFor = "settings-assistant-key";
     this.assistantKeyInput.id = label.htmlFor;
     this.assistantKeyInput.type = "password";
@@ -761,9 +763,12 @@ class SettingsController {
     this.assistantKeyBusy = true;
     this.renderAssistantKeyState();
     try {
-      this.assistantKeyConfigured = await invoke<boolean>("assistant_key_status");
-    } catch {
-      this.setAssistantKeyFeedback("无法读取 DeepSeek API Key 状态。请检查 macOS 钥匙串后重试。", "error");
+      const status = await invoke<{ configured: boolean; providerName: string }>("assistant_key_status");
+      this.assistantKeyConfigured = status.configured;
+      this.assistantProviderName = status.providerName;
+    } catch (error) {
+      this.assistantKeyConfigured = null;
+      this.setAssistantKeyFeedback(String(error), "error");
     } finally {
       this.assistantKeyBusy = false;
       this.renderAssistantKeyState();
@@ -784,9 +789,9 @@ class SettingsController {
       }
       this.assistantKeyConfigured = save;
       this.assistantKeyInput.value = "";
-      this.setAssistantKeyFeedback(save ? "DeepSeek API Key 已保存。" : "DeepSeek API Key 已清除。", "success");
-    } catch {
-      this.setAssistantKeyFeedback(save ? "无法保存 DeepSeek API Key。请检查 Key 和 macOS 钥匙串后重试。" : "无法清除 DeepSeek API Key。请检查 macOS 钥匙串后重试。", "error");
+      this.setAssistantKeyFeedback(`${this.assistantProviderName} API Key 已${save ? "保存" : "清除"}。`, "success");
+    } catch (error) {
+      this.setAssistantKeyFeedback(String(error), "error");
     } finally {
       this.assistantKeyBusy = false;
       this.renderAssistantKeyState();
@@ -795,6 +800,7 @@ class SettingsController {
 
   private renderAssistantKeyState(): void {
     const configured = this.assistantKeyConfigured;
+    this.assistantKeyLabel.textContent = `${this.assistantProviderName} API Key`;
     this.assistantKeyStatus.textContent = configured === null
       ? (this.assistantKeyBusy ? "正在读取…" : "状态未知")
       : configured ? "已配置" : "未配置";
@@ -875,16 +881,18 @@ class SettingsController {
   private numberField(
     label: string,
     value: number,
+    range: CountdownMinutesRange,
     onChange: (value: number) => void,
   ): HTMLElement {
     const field = element("div", "field-row timer-field-row");
-    field.append(element("span", "field-label", label), this.numberInput(value, label, onChange));
+    field.append(element("span", "field-label", label), this.numberInput(value, label, range, onChange));
     return field;
   }
 
   private numberInput(
     value: number,
     label: string,
+    range: CountdownMinutesRange,
     onChange: (value: number) => void,
   ): HTMLElement {
     const wrap = element("div", "timer-number-wrap");
@@ -919,7 +927,7 @@ class SettingsController {
       return /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
     };
     const clampMinutes = (minutes: number): number =>
-      Math.min(timerMaxMinutes, Math.max(timerMinMinutes, minutes));
+      Math.min(range.max, Math.max(range.min, minutes));
     let stepping = false;
     const commitInput = (): void => {
       if (stepping) {
@@ -1344,9 +1352,9 @@ function cliInstallationAction(state: CliInstallationState): string {
   }[state];
 }
 
-function validateTimerMinutes(value: number, label: string): string | null {
-  if (!Number.isInteger(value) || value < timerMinMinutes || value > timerMaxMinutes) {
-    return `${label}需要在 ${timerMinMinutes}-${timerMaxMinutes} 分钟之间`;
+function validateTimerMinutes(value: number, { min, max }: CountdownMinutesRange, label: string): string | null {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    return `${label}需要在 ${min}-${max} 分钟之间`;
   }
   return null;
 }

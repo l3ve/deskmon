@@ -1,3 +1,6 @@
+pub(crate) mod desktop;
+pub(crate) mod shortcut;
+
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Local;
 use image::{
@@ -5,6 +8,7 @@ use image::{
     ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageResult,
 };
 use rand::random;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::{Cursor, ErrorKind, Write},
@@ -19,9 +23,25 @@ const CACHE_PREFIX: &str = "deskmon-screenshot-session-";
 const LEGACY_CACHE_PREFIX: &str = ".deskmon-screenshot-session-";
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_ENCODED_PNG_BYTES: usize = 192 * 1024 * 1024;
-// DeepSeek's limit for a single inline image.
-const MAX_RECOGNITION_IMAGE_SIDE: u32 = 8192;
-const MAX_RECOGNITION_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScreenshotPreferences {
+    #[serde(default)]
+    pub(crate) save_directory: Option<String>,
+    #[serde(default)]
+    pub(crate) shortcut: Option<String>,
+}
+
+impl ScreenshotPreferences {
+    pub(crate) fn normalized(mut self) -> Self {
+        self.save_directory = self
+            .save_directory
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        self
+    }
+}
 
 #[derive(Debug, Default)]
 struct ScreenshotTaskState {
@@ -243,17 +263,29 @@ impl CapturedPng {
         format!("data:image/png;base64,{}", STANDARD.encode(&self.bytes))
     }
 
-    pub(crate) fn recognition_data_url(&self) -> Result<String, String> {
-        if self.pixel_width.max(self.pixel_height) > MAX_RECOGNITION_IMAGE_SIDE {
-            return Err("截图尺寸超过 DeepSeek 限制，请缩小选区后重试".into());
+    pub(crate) fn recognition_data_url(
+        &self,
+        max_side: u32,
+        max_bytes: usize,
+        allow_webp: bool,
+        provider_name: &str,
+    ) -> Result<String, String> {
+        if self.pixel_width.max(self.pixel_height) > max_side {
+            return Err(format!(
+                "截图尺寸超过 {provider_name} 限制，请缩小选区后重试"
+            ));
         }
-        let webp = lossless_webp(&self.bytes).ok().flatten();
+        let webp = allow_webp
+            .then(|| lossless_webp(&self.bytes).ok().flatten())
+            .flatten();
         let (mime, bytes) = match webp.as_deref() {
             Some(bytes) if bytes.len() < self.bytes.len() => ("image/webp", bytes),
             _ => ("image/png", self.bytes.as_slice()),
         };
-        if bytes.len() > MAX_RECOGNITION_IMAGE_BYTES {
-            return Err("截图文件超过 DeepSeek 限制，请缩小选区后重试".into());
+        if bytes.len() > max_bytes {
+            return Err(format!(
+                "截图文件超过 {provider_name} 限制，请缩小选区后重试"
+            ));
         }
         Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
     }
@@ -281,26 +313,6 @@ fn lossless_webp(png: &[u8]) -> ImageResult<Option<Vec<u8>>> {
         image.color().into(),
     )?;
     Ok(Some(webp))
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn write_recognized_text(
-    board: &objc2_app_kit::NSPasteboard,
-    text: &str,
-) -> Result<(), String> {
-    use objc2_app_kit::NSPasteboardTypeString;
-    use objc2_foundation::{NSArray, NSString};
-
-    let string = NSString::from_str(text);
-    let text_type = unsafe { NSPasteboardTypeString };
-    let types = NSArray::from_slice(&[text_type]);
-    // Prepare the value before assuming ownership. A failed setString means another owner won.
-    unsafe { board.declareTypes_owner(&types, None) };
-    if board.setString_forType(&string, text_type) {
-        Ok(())
-    } else {
-        Err("剪贴板已被其他应用更新，请重试".into())
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -587,21 +599,6 @@ mod tests {
         current.commit(|| Ok(())).unwrap();
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn writes_plain_text_with_whitespace_to_a_private_pasteboard() {
-        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-
-        let board = NSPasteboard::pasteboardWithUniqueName();
-        let text = "  第一行\n    第二行\n";
-        write_recognized_text(&board, text).unwrap();
-        let actual = board
-            .stringForType(unsafe { NSPasteboardTypeString })
-            .map(|s| s.to_string());
-        board.clearContents();
-        assert_eq!(actual.as_deref(), Some(text));
-    }
-
     #[test]
     fn upload_uses_smaller_lossless_webp_and_falls_back_to_png() {
         use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder, ImageFormat};
@@ -630,7 +627,9 @@ mod tests {
                 pixel_height: height,
                 captured_at: String::new(),
             };
-            let url = capture.recognition_data_url().unwrap();
+            let url = capture
+                .recognition_data_url(128, capture.bytes.len(), true, "测试模型")
+                .unwrap();
             let (prefix, data) = url.split_once(',').unwrap();
             let encoded = STANDARD.decode(data).unwrap();
             assert_eq!(
@@ -645,6 +644,27 @@ mod tests {
                 assert!(encoded.len() < capture.bytes.len());
             }
         }
+    }
+
+    #[test]
+    fn recognition_respects_the_selected_models_image_limits_and_formats() {
+        let capture = CapturedPng {
+            id: "recognition-fixture".into(),
+            bytes: tiny_png(12, 8),
+            pixel_width: 12,
+            pixel_height: 8,
+            captured_at: String::new(),
+        };
+        let png = capture.recognition_data_url(12, capture.bytes.len(), false, "测试模型");
+        assert_eq!(png.unwrap(), capture.data_url());
+        assert_eq!(
+            capture.recognition_data_url(11, capture.bytes.len(), false, "测试模型"),
+            Err("截图尺寸超过 测试模型 限制，请缩小选区后重试".into()),
+        );
+        assert_eq!(
+            capture.recognition_data_url(12, capture.bytes.len() - 1, false, "测试模型"),
+            Err("截图文件超过 测试模型 限制，请缩小选区后重试".into()),
+        );
     }
 
     #[test]

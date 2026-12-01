@@ -1,20 +1,8 @@
+use crate::platform::{paste_shortcut, registration_shortcut};
 use serde::Serialize;
-use std::sync::{
-    atomic::{AtomicU32, Ordering},
-    Mutex,
-};
+use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-
-// Carbon events can outlive unregister. Every native registration gets a unique
-// ID so an old event can never resolve to a newly registered handler.
-pub(crate) fn registration_shortcut(mut shortcut: Shortcut) -> Result<Shortcut, String> {
-    static NEXT_ID: AtomicU32 = AtomicU32::new(1);
-    shortcut.id = NEXT_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .map_err(|_| "全局快捷键注册次数已达上限，请重启 Deskmon")?;
-    Ok(shortcut)
-}
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,7 +157,7 @@ pub(crate) fn validate_screenshot_shortcut(
     {
         return Err("请包含 ⌘、⌃ 或 ⌥ 修饰键".into());
     }
-    if shortcut == "Super+KeyV".parse::<Shortcut>().unwrap() {
+    if shortcut == paste_shortcut() {
         return Err("⌘V 已保留给记忆链，请选择其他组合".into());
     }
     let code = shortcut.key.to_string();
@@ -191,8 +179,8 @@ pub(crate) fn validate_screenshot_shortcut(
     Ok(Some(shortcut))
 }
 
-pub(crate) struct GlobalShortcuts(Mutex<Option<Binding>>);
-impl Default for GlobalShortcuts {
+pub(crate) struct ScreenshotShortcut(Mutex<Option<Binding>>);
+impl Default for ScreenshotShortcut {
     fn default() -> Self {
         Self(Mutex::new(Some(Binding::default())))
     }
@@ -213,7 +201,7 @@ impl Registry for TauriRegistry<'_> {
                 // No application locks survive either path.
                 let _ = handle.run_on_main_thread(move || {
                     let allowed = app
-                        .state::<GlobalShortcuts>()
+                        .state::<ScreenshotShortcut>()
                         .0
                         .lock()
                         .ok()
@@ -224,7 +212,7 @@ impl Registry for TauriRegistry<'_> {
                         })
                         .unwrap_or(false);
                     if allowed {
-                        crate::start_region_screenshot(&app, &app.state::<crate::AppState>());
+                        super::desktop::start_region_screenshot(&app);
                     }
                 });
             })
@@ -244,7 +232,7 @@ fn with_binding<T>(
     app: &AppHandle,
     f: impl FnOnce(&mut Binding, &mut TauriRegistry<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let state = app.state::<GlobalShortcuts>();
+    let state = app.state::<ScreenshotShortcut>();
     let mut binding = state
         .0
         .lock()
@@ -257,7 +245,7 @@ fn with_binding<T>(
 }
 
 pub(crate) fn screenshot_shortcut_status(app: &AppHandle) -> ScreenshotShortcutStatus {
-    app.state::<GlobalShortcuts>()
+    app.state::<ScreenshotShortcut>()
         .0
         .lock()
         .ok()
@@ -308,20 +296,6 @@ pub(crate) fn set_screenshot_shortcut_recording(
 ) -> Result<ScreenshotShortcutStatus, String> {
     with_binding(app, |binding, registry| binding.record(recording, registry))?;
     Ok(screenshot_shortcut_status(app))
-}
-
-pub(crate) async fn on_main_thread<T: Send + 'static>(
-    app: AppHandle,
-    f: impl FnOnce(AppHandle) -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    let (tx, mut rx) = tauri::async_runtime::channel(1);
-    let handle = app.clone();
-    handle
-        .run_on_main_thread(move || {
-            let _ = tx.try_send(f(app));
-        })
-        .map_err(|e| e.to_string())?;
-    rx.recv().await.ok_or("主线程任务已取消")?
 }
 
 #[cfg(test)]

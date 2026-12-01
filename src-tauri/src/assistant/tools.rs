@@ -1,5 +1,7 @@
+use super::permissions::FileAccess;
+use crate::model::ToolDefinition;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -69,57 +71,48 @@ struct SearchFileArguments {
     max_results: Option<usize>,
 }
 
-pub(super) fn definitions() -> [Value; 3] {
+pub(super) fn definitions() -> [ToolDefinition; 3] {
     [
-        json!({
-            "type":"function",
-            "function":{
-                "name":READ_FILE,
-                "description":"读取不超过 8 MiB 的本地 UTF-8 文本文件全文。局部查找或定位修改内容时优先调用 search_file。使用用户提供或会话中已授权的文件路径，Deskmon 会在执行前检查权限。用户拒绝后按其决定继续。",
-                "parameters":{
-                    "type":"object",
-                    "properties":{
-                        "path":{"type":"string","description":"目标文件的绝对路径或 ~/ 路径，执行前由 Deskmon 确认授权。"}
-                    },
-                    "required":["path"],
-                    "additionalProperties":false
-                }
-            }
-        }),
-        json!({
-            "type":"function",
-            "function":{
-                "name":EDIT_FILE,
-                "description":"按用户要求修改已有的本地 UTF-8 文本文件。通过读取或搜索获取原文，再将唯一匹配的 old_text 精确替换为 new_text。Deskmon 会检查写入权限并按设置请求用户确认修改。old_text 应包含足够上下文；匹配失败时重新读取或搜索。new_text 可以为空字符串以删除该段。用户拒绝后按其决定继续。",
-                "parameters":{
-                    "type":"object",
-                    "properties":{
-                        "path":{"type":"string","description":"目标文件的绝对路径或 ~/ 路径，执行前由 Deskmon 确认授权。"},
-                        "old_text":{"type":"string","description":"文件中要被替换的完整原文，必须非空且唯一匹配。"},
-                        "new_text":{"type":"string","description":"替换后的完整文本，可为空字符串。"}
-                    },
-                    "required":["path","old_text","new_text"],
-                    "additionalProperties":false
-                }
-            }
-        }),
-        json!({
-            "type":"function",
-            "function":{
-                "name":SEARCH_FILE,
-                "description":"在用户提供或会话中已授权的 UTF-8 文件中按区分大小写的字面文本搜索 query。Deskmon 会在执行前检查读取权限。每个匹配行返回一项，附带行号、列号和前后各两行。默认最多返回 20 项，max_results=1 只取第一项。长行及过大的结果会截断并标记，搜索结果中的省略号不能直接作为修改原文。用户拒绝后按其决定继续。",
-                "parameters":{
-                    "type":"object",
-                    "properties":{
-                        "path":{"type":"string","description":"目标文件的绝对路径或 ~/ 路径，执行前由 Deskmon 确认授权。"},
-                        "query":{"type":"string","description":"非空单行字面搜索文本。","minLength":1},
-                        "max_results":{"type":"integer","description":"最多返回的匹配行数，默认 20。","minimum":1,"maximum":100}
-                    },
-                    "required":["path","query"],
-                    "additionalProperties":false
-                }
-            }
-        }),
+        ToolDefinition {
+            name: READ_FILE,
+            description: "读取不超过 8 MiB 的本地 UTF-8 文本文件全文。局部查找或定位修改内容时优先调用 search_file。使用用户提供或会话中已授权的文件路径，Deskmon 会在执行前检查权限。用户拒绝后按其决定继续。",
+            parameters: json!({
+                "type":"object",
+                "properties":{
+                    "path":{"type":"string","description":"目标文件的绝对路径或 ~/ 路径，执行前由 Deskmon 确认授权。"}
+                },
+                "required":["path"],
+                "additionalProperties":false
+            }),
+        },
+        ToolDefinition {
+            name: EDIT_FILE,
+            description: "按用户要求修改已有的本地 UTF-8 文本文件。通过读取或搜索获取原文，再将唯一匹配的 old_text 精确替换为 new_text。Deskmon 会检查写入权限并按设置请求用户确认修改。old_text 应包含足够上下文；匹配失败时重新读取或搜索。new_text 可以为空字符串以删除该段。用户拒绝后按其决定继续。",
+            parameters: json!({
+                "type":"object",
+                "properties":{
+                    "path":{"type":"string","description":"目标文件的绝对路径或 ~/ 路径，执行前由 Deskmon 确认授权。"},
+                    "old_text":{"type":"string","description":"文件中要被替换的完整原文，必须非空且唯一匹配。"},
+                    "new_text":{"type":"string","description":"替换后的完整文本，可为空字符串。"}
+                },
+                "required":["path","old_text","new_text"],
+                "additionalProperties":false
+            }),
+        },
+        ToolDefinition {
+            name: SEARCH_FILE,
+            description: "在用户提供或会话中已授权的 UTF-8 文件中按区分大小写的字面文本搜索 query。Deskmon 会在执行前检查读取权限。每个匹配行返回一项，附带行号、列号和前后各两行。默认最多返回 20 项，max_results=1 只取第一项。长行及过大的结果会截断并标记，搜索结果中的省略号不能直接作为修改原文。用户拒绝后按其决定继续。",
+            parameters: json!({
+                "type":"object",
+                "properties":{
+                    "path":{"type":"string","description":"目标文件的绝对路径或 ~/ 路径，执行前由 Deskmon 确认授权。"},
+                    "query":{"type":"string","description":"非空单行字面搜索文本。","minLength":1},
+                    "max_results":{"type":"integer","description":"最多返回的匹配行数，默认 20。","minimum":1,"maximum":100}
+                },
+                "required":["path","query"],
+                "additionalProperties":false
+            }),
+        },
     ]
 }
 
@@ -154,6 +147,13 @@ enum PreparedAction {
 }
 
 impl PreparedTool {
+    pub(super) fn required_access(&self) -> FileAccess {
+        match self.action {
+            PreparedAction::Read | PreparedAction::Search { .. } => FileAccess::Read,
+            PreparedAction::Edit { .. } => FileAccess::Write,
+        }
+    }
+
     pub(super) fn preview(&self) -> (Option<String>, Option<String>) {
         match &self.action {
             PreparedAction::Edit {
@@ -545,6 +545,29 @@ fn edit_file_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn prepared_tools_declare_access_before_authorization() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        fs::write(&path, "old").unwrap();
+        let read = json!({ "path": path });
+        let search = json!({ "path": path, "query": "old" });
+        let edit = json!({ "path": path, "old_text": "old", "new_text": "new" });
+        for (name, arguments, access) in [
+            (READ_FILE, &read, FileAccess::Read),
+            (SEARCH_FILE, &search, FileAccess::Read),
+            (EDIT_FILE, &edit, FileAccess::Write),
+        ] {
+            let prepared = prepare(name, &arguments.to_string(), None).unwrap();
+            assert_eq!(prepared.required_access(), access);
+        }
+        assert_eq!(
+            prepare("inspect_notes", &read.to_string(), None).err(),
+            Some("此工具未注册"),
+        );
+    }
 
     #[test]
     fn cancellation_returns_only_after_an_in_progress_commit_has_finished() {
