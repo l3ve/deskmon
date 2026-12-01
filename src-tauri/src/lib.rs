@@ -27,7 +27,7 @@ use settings::{
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -86,6 +86,7 @@ struct WindowFramePayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScreenshotCapturePayload {
+    capture_id: String,
     data_url: String,
     pixel_width: u32,
     pixel_height: u32,
@@ -355,6 +356,7 @@ fn save_user_preferences_inner(
     state: tauri::State<'_, AppState>,
     preferences: UserPreferencesPatch,
 ) -> Result<PreferencesSavePayload, String> {
+    let tool_permissions_touched = preferences.assistant_tool_permissions.is_some();
     let shortcut_touched = preferences.screenshot.as_ref().is_some_and(|patch| patch.shortcut.is_some());
     let current = state.settings.lock().map_err(|_| "settings lock poisoned")?.clone();
     let mut candidate = apply_preferences_patch(&current, preferences)?;
@@ -381,6 +383,11 @@ fn save_user_preferences_inner(
     if shortcut_touched {
         global_shortcuts::update_screenshot_shortcut(&app, candidate.screenshot.shortcut.as_deref(), persist)?;
     } else { persist()?; }
+    if tool_permissions_touched {
+        if let Err(error) = assistant::tool_permissions_changed(&app) {
+            eprintln!("tool permissions saved; session revocation failed: {error}");
+        }
+    }
 
     if let Some(window) = app.get_webview_window(PET_WINDOW) {
         if let Err(error) = window.set_always_on_top(candidate.always_on_top).and_then(|_| window.set_size(Size::Logical(LogicalSize::new(
@@ -747,8 +754,10 @@ async fn capture_screenshot_selection(
 
     match captured {
         Ok(captured) => {
-            coordinator.mark_captured(&window_label, captured.captured_at.clone())?;
+            let captured = Arc::new(captured);
+            coordinator.mark_captured(&window_label, Arc::clone(&captured))?;
             let payload = ScreenshotCapturePayload {
+                capture_id: captured.id.clone(),
                 data_url: captured.data_url(),
                 pixel_width: captured.pixel_width,
                 pixel_height: captured.pixel_height,
@@ -766,6 +775,75 @@ async fn capture_screenshot_selection(
             }
             Err(error.message)
         }
+    }
+}
+
+#[tauri::command]
+async fn extract_screenshot_text(
+    window: WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    capture_id: String,
+) -> Result<(), String> {
+    let app = window.app_handle().clone();
+    let coordinator = state.screenshot.clone();
+    let recognition = coordinator.begin_recognition(window.label(), &capture_id)?;
+    if app.get_webview_window(window.label()).is_none() {
+        return Err("截图选区已失效".into());
+    }
+    let capture = Arc::clone(&recognition.capture);
+    let text = tokio::select! {
+        biased;
+        _ = recognition.cancellation().cancelled() => return Err("已取消文字提取".into()),
+        result = async {
+            let image_url = tauri::async_runtime::spawn_blocking(move || capture.recognition_data_url())
+                .await
+                .map_err(|_| "无法处理截图，请重试")??;
+            assistant::extract_screenshot_text(&app, image_url).await
+        } => result?,
+    }
+    .ok_or("未识别到文字，可重试或丢弃后重新框选")?;
+
+    let (sender, result) = tokio::sync::oneshot::channel();
+    let copy_app = app.clone();
+    app.run_on_main_thread(move || {
+        let result = recognition.commit(|| {
+            #[cfg(target_os = "macos")]
+            {
+                screenshot::write_recognized_text(
+                    &objc2_app_kit::NSPasteboard::generalPasteboard(),
+                    &text,
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                arboard::Clipboard::new()
+                    .and_then(|mut clipboard| clipboard.set_text(text.as_str()))
+                    .map_err(|_| "无法写入系统剪贴板，请重试".into())
+            }
+        });
+        if result.is_ok() {
+            #[cfg(target_os = "macos")]
+            memory_chain_paste::cancel(None);
+            finish_screenshot_task(&copy_app, &coordinator);
+            let _ = dispatch_pet_notification(
+                &copy_app,
+                Some("文字已复制".into()),
+                screenshot_success_message(&text),
+                PetNotificationTone::Normal,
+            );
+        }
+        drop(recognition);
+        let _ = sender.send(result);
+    })
+    .map_err(|_| "无法写入系统剪贴板，请重试")?;
+    result.await.map_err(|_| "无法写入系统剪贴板，请重试")?
+}
+
+fn screenshot_success_message(text: &str) -> String {
+    const PREVIEW_CHARACTERS: usize = 80;
+    match text.char_indices().nth(PREVIEW_CHARACTERS) {
+        Some((end, _)) => format!("{}…\n按 ⌘V 粘贴", &text[..end]),
+        None => format!("{text}\n按 ⌘V 粘贴"),
     }
 }
 
@@ -1997,6 +2075,20 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label().starts_with(SCREENSHOT_WINDOW_PREFIX)
+                && matches!(
+                    event,
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                )
+            {
+                let state = window.state::<AppState>();
+                if state.screenshot.is_recognizing_owner(window.label()) {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                    }
+                    finish_screenshot_task(window.app_handle(), &state.screenshot);
+                }
+            }
             if window.label() == assistant::WINDOW {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
@@ -2014,6 +2106,10 @@ pub fn run() {
             assistant::assistant_send,
             assistant::assistant_stop_reply,
             assistant::assistant_reset,
+            assistant::assistant_resolve_approval,
+            assistant::assistant_revoke_permissions,
+            assistant::assistant_session_permissions,
+            assistant::assistant_choose_permission_directory,
             assistant::assistant_open_settings,
             assistant::assistant_key_status,
             assistant::assistant_save_key,
@@ -2036,6 +2132,7 @@ pub fn run() {
             screenshot_claim_selection,
             screenshot_release_selection,
             capture_screenshot_selection,
+            extract_screenshot_text,
             save_screenshot_png,
             repair_screenshot_directory,
             cancel_screenshot_task,
@@ -2057,6 +2154,23 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_success_notification_shows_text_and_truncates_after_80_characters() {
+        assert_eq!(
+            screenshot_success_message("第一行\n第二行"),
+            "第一行\n第二行\n按 ⌘V 粘贴"
+        );
+        let preview = "字".repeat(80);
+        assert_eq!(
+            screenshot_success_message(&preview),
+            format!("{preview}\n按 ⌘V 粘贴")
+        );
+        assert_eq!(
+            screenshot_success_message(&format!("{preview}尾")),
+            format!("{preview}…\n按 ⌘V 粘贴")
+        );
+    }
 
     #[test]
     fn timer_status_label_matches_countdown_format() {

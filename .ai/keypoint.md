@@ -22,7 +22,9 @@
 - `src-tauri/src/settings.rs`: 用户偏好类型、默认值、逻辑尺寸映射和 settings.json 读写。
 - `src-tauri/src/global_shortcuts.rs`: Tauri 全局热键、唯一原生注册 ID、截图绑定事务和录入暂停/恢复。
 - `src-tauri/src/assistant/mod.rs`: AI 对话会话、最近完整轮次、流式状态和 Tauri 命令。
-- `src-tauri/src/assistant/deepseek.rs` 和 `credential.rs`: DeepSeek 文字流式响应、macOS 钥匙串。
+- `src-tauri/src/assistant/deepseek.rs` 和 `credential.rs`: DeepSeek 文本与工具调用流式响应、macOS 钥匙串。
+- `src-tauri/src/assistant/tools.rs`: AI 工具定义、操作准备、固定文件句柄、读取/搜索/精确替换和取消提交门闩。
+- `src-tauri/src/assistant/permissions.rs`: 权限等级、目录规则、文件/目录会话授权、审批卡片与逐条撤销。
 - `src-tauri/src/assistant/trace.rs`: 本地 AI 对话 JSONL 日志，负责事件关联、凭据脱敏和私有目录写入。
 - `src/assistant.ts`: AI 对话窗口、输入和流式回复呈现。
 - `src-tauri/vendor/global-hotkey/README.deskmon.md`: global-hotkey 0.8 的 macOS 独占注册上游修复来源及升级移除条件。
@@ -42,9 +44,11 @@
 - `docs/prds/010-cursor-chase-interaction.md`: 鼠标追逐互动 PRD，覆盖快速移动触发、点击安全圈、短追逐、观察冷却和状态优先级边界。
 - `docs/prds/011-unified-pet-dialog-notifications.md`: 当前提醒、消息队列、通知路由与单次倒计时的权威 PRD，已实现并合并。
 - `docs/prds/012-memory-chain.md`: 「回忆」与记忆链的顺序粘贴、退场规则和验收条件。
+- `docs/prds/013-ai-file-tool-permissions.md`: AI 文件工具权限等级、作用范围、审批与撤销的需求和验收条件。
+- `docs/prds/014-screenshot-ai-text-extraction.md`: 截图文字识别、无损上传、完整原文复制、通知预览和取消规则。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
-- `.ai/logs/README.md`: 按日期汇总工程里程碑；历史日志保持原貌。
+- `.ai/logs/`: 按日期保存工程日志；历史日志保持原貌。
 - `docs/designs/remember-variable-library.svg`: “记忆力”变量库窗口设计图源文件。
 - `docs/designs/remember-variable-library.png`: “记忆力”变量库窗口设计图预览。
 - `docs/designs/remember-variable-library-ui-flow.svg`: “记忆力”变量库完整交互状态总览图。
@@ -113,13 +117,14 @@
 - PRD 008 原地标注会用透明无边框覆盖层替换 macOS 原生框选器；固定输出 PNG、不包含鼠标，框选、保存和通知全程无声音。
 - 截图期间不隐藏、暂停、移动或修改宠物与倒计时状态；用户框选到 Deskmon 时允许它出现在图片中。
 - 截图默认保存到系统桌面，可在设置中选择自定义目录或恢复默认；目录不存在时自动创建，文件名使用 `Deskmon_YYYY-MM-DD_HH-mm-ss.png` 并以序号规避覆盖。
-- 截图不写剪贴板、不进入“记忆力”、不做预览或历史；成功通知文件名，取消保持安静，权限或保存失败走原生提示/系统通知。
+- 常规截图不把图片写入剪贴板、记忆力或截图历史；保存成功通知文件名，取消保持安静，权限或保存失败走原生提示/系统通知。
+- 主动点击「AI 文字提取」时，将未标注的选区以原始分辨率发送给 DeepSeek Flash，上传选择较小的无损 WebP 或原 PNG。成功才复制纯文本，单独请求，不进入 AI 对话历史或对话日志。
 - `/usr/sbin/screencapture -i -s -t png` 只适用于已实现的基础截图；原地标注需要选区坐标和原位置编辑，不能继续依赖该命令。
 - 截图自定义目录用可选字符串持久化；`None` 始终表示动态解析系统桌面，不能把当前用户桌面绝对路径写成默认值。
-- 截图任务锁是 `ScreenshotCoordinator` 的运行期 Mutex 状态，贯穿框选、编辑和保存；成功、取消和失败都显式 `finish`，重复请求静默忽略。
+- 截图任务锁由 `ScreenshotCoordinator` 管理。保存或提取成功时结束任务，保存或提取失败时保留编辑会话。AI 提取绑定捕获 ID，取消后迟到的请求和回复无法作用于新选区。
 - 区域截图标注 V1 会覆盖 007 的原生框选、立即保存和截图声音规则：松开后在原位置冻结选区，只有点击保存才生成 PNG。
 - 原地标注通过按显示器建立的透明覆盖层实现；选区限制在鼠标按下的显示器内，覆盖层 UI 必须排除在截图外，但宠物和其他 Deskmon 窗口不能被排除。
-- 编辑工具栏跟随选区，固定提供矩形、箭头、文字、撤销、丢弃和保存；不打开普通编辑窗口，不提供快捷键、样式设置、对象编辑或重做。
+- 编辑工具栏跟随选区，提供矩形、箭头、文字、撤销、AI 文字提取、丢弃和保存；不打开普通编辑窗口，不提供样式设置、对象编辑或重做。
 - 编辑期间选区保持正常亮度，选区外延续框选阶段的轻度灰色遮罩并保持实时变化；其他显示器整屏变暗，点击仍由覆盖层拦截，保存成功或丢弃后才移除遮罩并恢复底层交互。
 - 小于 `10 × 10 px` 的选区视为误操作并继续框选；有效选区固定后不能移动、缩放或二次裁剪。
 - 保存成功关闭覆盖层并发送无声音系统通知；保存失败保留截图与标注，目录修复后必须由用户再次点击保存。
@@ -130,7 +135,22 @@
 - 截图覆盖层中的 `[hidden]` 需要专用 CSS 强制 `display: none`，避免工具栏的 `display: grid` 覆盖 HTML 隐藏属性。
 - 截图工具栏初始隐藏；有效选区完成后按下方优先、上方兜底定位，正常选区与工具栏之间保持 8px 间距。
 - MCP 试验优先作为开发期本地 stdio server，暴露 repo 状态、日志、PRD 和 QA 动作；不要把 AI 对话/长期记忆直接并入 V1 产品体验，涉及剪贴板或笔记本内容时默认只读或显式确认。
-- AI 对话直连 DeepSeek API，每轮发送纯文本上下文。见 `docs/superpowers/specs/2026-11-30-deepseek-assistant-design.md`。
+- AI 对话直连 DeepSeek API，每次模型请求发送完整工具定义。工具调用和结果作为对话轮次的一部分保存，并按调用 ID 成对回传。
+- System Prompt 在 AI 偏好设置编辑并保存到 settings.json，保存后下一轮生效。本轮发送时固定提示词供全部工具往返使用。缺失字段及恢复默认使用 settings.rs 中的统一默认值。
+- AI 回复结束后显示本轮各次模型请求的 total_tokens 合计。缓存命中包含在输入 token 内。统计缺失或中断时显示用量未返回。
+- 文件工具的 path 为绝对路径或 ~/ 路径。执行权限以规范化后的实际文件授权为准，取代本轮消息文字匹配。读取与搜索共享单文件会话授权。
+- 文件权限等级：0 全部询问（默认）、1 自动读取搜索、2 自动读写删除；仅提供 read/search/edit，本轮不新增创建或删除工具。持久设置为 defaultLevel + directories，旧 ask/allow/deny 配置迁移为默认 0。
+- 会话文件/目录规则严格覆盖持久设置，包括低等级覆盖高等级；同层文件优先于目录、最深目录优先。规则按路径分量匹配，目录包含子目录。
+- 停止回复取消待审批；新对话/退出清除会话授权；修改设置保留会话规则但停止当前回复。授权列表支持单条/全部撤销，撤销后按剩余规则重算。审批 ID 和授权 ID 单调递增，修改审批绑定文件句柄与原始正文。
+- 持久目录只在新增时规范化到真实路径，保留项不能再次 canonicalize，防止目录被替换为符号链接后无关保存把授权迁移到其他目标。缺失目录仍可移除。
+- 异常持久权限字段单独回退至默认 0，不重置无关设置；命令 patch 严格校验等级、新目录和重复路径。目录新增同时固定路径与等级，保存其他规则保留新增草稿。
+- 会话授权事件带递增 revision，设置页忽略过期快照；会话授权卡片只允许选择列出的真实上级目录。
+- 取消与最终文件提交共用 COMMIT_LOCK，停止/撤销返回后旧任务无法再提交。已经完成的提交保留。
+- `read_file` 本地上限为 8 MiB；模型上下文按 token 计量，文件正文和对话历史共用额度。字节上限不能保证模型上下文一定容纳。
+- `edit_file(path, old_text, new_text)` 精确替换唯一且非空的原文，空 new_text 删除该段。临时文件同目录原子替换，保留 POSIX 权限、所有权、macOS ACL 和扩展属性。
+- 文件编辑在进程内串行，提交前重读目标检测变化。工具参数流式累积上限为 128 KiB。
+- `search_file(path, query, max_results?)` 区分大小写字面搜索，每个匹配行一项，默认 20 项、最多 100 项。返回行列号及前后两行，长行预览和 64 KiB 返回预算均有截断标记。
+- AI 对话通过 Tauri 原生拖放事件把绝对路径逐行追加到草稿，给含空格的路径加引号。拖放只修改输入框。
 - AI 对话日志由用户在偏好设置主动开启，默认关闭。每个会话独立写入本地 JSONL，记录实际请求及 SSE，API Key 和认证头排除。见 `docs/assistant-trace.md`。
 - AI 对话日志文件名使用 `ai-log-年月日时分-会话标识.jsonl`，取会话首次写日志时的本地时间并固定到会话结束。
 - `deskmon notify` 只公开 macOS 本地 CLI；应用未运行时静默成功，不自动启动应用。

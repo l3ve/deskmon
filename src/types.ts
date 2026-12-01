@@ -14,6 +14,8 @@ export interface Dimensions {
 export interface Rect extends Point, Dimensions {}
 
 export interface Settings {
+  assistantToolPermissions: ToolPermissions;
+  assistantSystemPrompt: string;
   petSize: PetSize;
   activityLevel: ActivityLevel;
   alwaysOnTop: boolean;
@@ -47,12 +49,34 @@ export interface CountdownPreferences {
 }
 
 export interface UserPreferences {
+  assistantToolPermissions: ToolPermissions;
+  assistantSystemPrompt: string | null;
   petSize: PetSize;
   activityLevel: ActivityLevel;
   alwaysOnTop: boolean;
   countdown: CountdownPreferences;
   screenshot: ScreenshotPreferences;
   customActivityArea: Rect | null;
+}
+
+export type PermissionLevel = 0 | 1 | 2;
+export interface DirectoryPermissionRule {
+  path: string;
+  level: PermissionLevel;
+}
+export interface ToolPermissions {
+  defaultLevel: PermissionLevel;
+  directories: DirectoryPermissionRule[];
+}
+export interface SessionPermissionGrant {
+  id: number;
+  path: string;
+  kind: "file" | "directory";
+  level: PermissionLevel;
+}
+export interface PermissionSnapshot {
+  revision: number;
+  grants: SessionPermissionGrant[];
 }
 
 export interface MonitorPayload {

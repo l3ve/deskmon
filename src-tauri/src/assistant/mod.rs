@@ -1,10 +1,14 @@
 mod credential;
 mod deepseek;
+mod permissions;
+mod tools;
 mod trace;
+use permissions::{ApprovalCard, ApprovalDecision, Check, Permissions, SessionGrant};
+pub(crate) use permissions::{ToolPermissions, ToolPermissionsPatch};
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::sync::Mutex;
+use std::{path::PathBuf, sync::Mutex};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tokio_util::sync::CancellationToken;
 pub(crate) use trace::TraceStatus;
@@ -14,8 +18,7 @@ pub(crate) const WINDOW: &str = "assistant";
 const STATE_EVENT: &str = "deskmon-assistant-state";
 const MAX_CONTEXT_TURNS: usize = 12;
 const MAX_MESSAGE_BYTES: usize = 24_000;
-const SYSTEM_PROMPT: &str =
-    "你是 Deskmon 桌面助手，用用户的语言回复。你只能进行文字对话，无法访问或操作用户设备上的文件。";
+const MAX_TOOL_ROUNDS: u64 = 3;
 
 #[derive(Default)]
 pub(crate) struct Assistant {
@@ -31,15 +34,24 @@ struct Session {
     next_id: u64,
     key_configured: Option<bool>,
     messages: Vec<Message>,
-    history: Vec<[Value; 2]>,
+    history: Vec<Vec<Value>>,
+    permissions: Permissions,
     reply: Option<Reply>,
     error: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Message {
     role: &'static str,
     text: String,
+    total_tokens: Option<u64>,
+    completed: bool,
+}
+
+struct TurnResult {
+    messages: Vec<Value>,
+    total_tokens: Option<u64>,
 }
 
 struct Reply {
@@ -52,6 +64,7 @@ struct TurnContext {
     id: u64,
     trace: TraceContext,
     text: String,
+    system_prompt: String,
     history: Vec<Value>,
     cancel: CancellationToken,
 }
@@ -65,6 +78,22 @@ pub(crate) struct Snapshot {
     messages: Vec<Message>,
     reply_running: bool,
     error: Option<String>,
+    approval: Option<ApprovalCard>,
+    session_grants: Vec<SessionGrant>,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct PermissionSnapshot {
+    revision: u64,
+    grants: Vec<SessionGrant>,
+}
+impl Session {
+    fn permission_snapshot(&self) -> PermissionSnapshot {
+        PermissionSnapshot {
+            revision: self.permissions.grants_revision(),
+            grants: self.permissions.grants(),
+        }
+    }
 }
 
 impl Session {
@@ -80,20 +109,27 @@ impl Session {
             messages: self.messages.clone(),
             reply_running: self.reply.is_some(),
             error: self.error.clone(),
+            approval: self.permissions.snapshot(),
+            session_grants: self.permissions.grants(),
         }
     }
 
     fn cancel_reply(&mut self) {
+        self.permissions.cancel_pending();
         if let Some(reply) = self.reply.take() {
+            if let Some(index) = reply.display_index {
+                self.messages[index].completed = true;
+            }
             self.trace_scope()
                 .turn(reply.id)
                 .record("cancel_requested", || json!({}));
-            reply.cancel.cancel();
+            tools::cancel_tool_execution(&reply.cancel);
         }
     }
 
     fn reset_chat(&mut self) {
         self.cancel_reply();
+        self.permissions.clear();
         if !self.messages.is_empty() {
             self.trace_scope().record("session_ended", || json!({}));
         }
@@ -103,7 +139,7 @@ impl Session {
         self.error = None;
     }
 
-    fn begin_reply(&mut self, text: String) -> Result<TurnContext, String> {
+    fn begin_reply(&mut self, text: String, system_prompt: String) -> Result<TurnContext, String> {
         if self.reply.is_some() {
             return Err("请先停止当前回复".into());
         }
@@ -116,6 +152,8 @@ impl Session {
         self.messages.push(Message {
             role: "user",
             text: text.clone(),
+            total_tokens: None,
+            completed: false,
         });
         self.error = None;
         self.reply = Some(Reply {
@@ -127,6 +165,7 @@ impl Session {
             id,
             trace,
             text,
+            system_prompt,
             history: self.history.iter().flatten().cloned().collect(),
             cancel,
         })
@@ -148,11 +187,85 @@ impl Session {
             self.messages.push(Message {
                 role: "assistant",
                 text: text.into(),
+                total_tokens: None,
+                completed: false,
             });
             self.active_reply(id)?.display_index = Some(index);
         }
         Ok(())
     }
+}
+
+pub(crate) fn tool_permissions_changed(app: &AppHandle) -> Result<(), String> {
+    update(app, |state| {
+        state.cancel_reply();
+        state.permissions.invalidate();
+        Ok(())
+    })
+}
+
+fn require_permission_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != WINDOW && window.label() != super::SETTINGS_WINDOW {
+        return Err("此窗口无法管理文件授权".into());
+    }
+    Ok(())
+}
+#[tauri::command]
+pub(crate) fn assistant_session_permissions(
+    window: WebviewWindow,
+) -> Result<PermissionSnapshot, String> {
+    require_permission_window(&window)?;
+    with_state(window.app_handle(), |state| state.permission_snapshot())
+}
+#[tauri::command]
+pub(crate) fn assistant_revoke_permissions(
+    window: WebviewWindow,
+    grant_id: Option<u64>,
+) -> Result<(), String> {
+    require_permission_window(&window)?;
+    update(window.app_handle(), |state| {
+        state.permissions.revoke(grant_id)?;
+        state.cancel_reply();
+        Ok(())
+    })
+}
+#[tauri::command]
+pub(crate) async fn assistant_choose_permission_directory(
+    window: WebviewWindow,
+) -> Result<Option<PathBuf>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    require_window(&window, super::SETTINGS_WINDOW)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("选择文件工具授权目录")
+            .blocking_pick_folder()
+            .map(|path| path.into_path().map_err(|error| error.to_string()))
+            .transpose()
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) fn assistant_resolve_approval(
+    window: WebviewWindow,
+    approval_id: u64,
+    decision: ApprovalDecision,
+    directory: Option<PathBuf>,
+) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    update(window.app_handle(), |state| {
+        let turn = state
+            .permissions
+            .pending_turn()
+            .ok_or("这条授权请求已失效")?;
+        state.active_reply(turn)?;
+        state
+            .permissions
+            .resolve(approval_id, decision, directory.as_deref())
+    })
 }
 
 fn require_window(window: &WebviewWindow, label: &str) -> Result<(), String> {
@@ -172,13 +285,26 @@ fn update<T>(
     app: &AppHandle,
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let (result, snapshot) = {
+    let (result, snapshot, grants_changed) = {
         let shared = app.state::<Assistant>();
         let mut state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
+        let grants_revision = state.permissions.grants_revision();
         let result = f(&mut state)?;
         state.revision += 1;
-        (result, state.snapshot())
+        (
+            result,
+            state.snapshot(),
+            (grants_revision != state.permissions.grants_revision())
+                .then(|| state.permission_snapshot()),
+        )
     };
+    if let Some(permissions) = grants_changed {
+        let _ = app.emit_to(
+            super::SETTINGS_WINDOW,
+            "deskmon-assistant-permissions",
+            permissions,
+        );
+    }
     let _ = app.emit_to(WINDOW, STATE_EVENT, snapshot);
     Ok(result)
 }
@@ -360,7 +486,14 @@ pub(crate) fn assistant_send(window: WebviewWindow, text: String) -> Result<(), 
         return Err("请输入消息，或缩短后再发送".into());
     }
     let app = window.app_handle().clone();
-    let context = update(&app, |state| state.begin_reply(text.into()))?;
+    let system_prompt = app
+        .state::<super::AppState>()
+        .settings
+        .lock()
+        .map_err(|_| "无法读取 AI 对话设置")?
+        .assistant_system_prompt
+        .clone();
+    let context = update(&app, |state| state.begin_reply(text.into(), system_prompt))?;
     tauri::async_runtime::spawn(run_reply(app, context));
     Ok(())
 }
@@ -378,11 +511,17 @@ async fn run_reply(app: AppHandle, context: TurnContext) {
         }
     }
     let _ = update(&app, |state| {
-        state.active_reply(id)?;
+        let display_index = state.active_reply(id)?.display_index;
         state.reply = None;
+        if let Some(index) = display_index {
+            state.messages[index].completed = true;
+        }
         match result {
-            Ok(messages) => {
-                state.history.push(messages);
+            Ok(turn) => {
+                if let Some(index) = display_index {
+                    state.messages[index].total_tokens = turn.total_tokens;
+                }
+                state.history.push(turn.messages);
                 if state.history.len() > MAX_CONTEXT_TURNS {
                     state.history.remove(0);
                 }
@@ -394,9 +533,9 @@ async fn run_reply(app: AppHandle, context: TurnContext) {
     });
 }
 
-async fn run_with_key(app: &AppHandle, context: TurnContext) -> Result<[Value; 2], String> {
+async fn read_required_key(app: &AppHandle) -> Result<String, String> {
     let key_app = app.clone();
-    let key = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         with_key_access(&key_app, || {
             let key = credential::get()?;
             set_configured(&key_app, key.is_some())?;
@@ -404,8 +543,21 @@ async fn run_with_key(app: &AppHandle, context: TurnContext) -> Result<[Value; 2
         })
     })
     .await
-    .map_err(|_| "暂时无法读取钥匙串".to_string())
-    .and_then(|key| key);
+    .map_err(|_| "暂时无法读取钥匙串".to_string())?
+}
+
+pub(crate) async fn extract_screenshot_text(
+    app: &AppHandle,
+    image_url: String,
+) -> Result<Option<String>, String> {
+    let key = read_required_key(app).await?;
+    deepseek::Client::new()?
+        .extract_screenshot_text(&key, image_url)
+        .await
+}
+
+async fn run_with_key(app: &AppHandle, context: TurnContext) -> Result<TurnResult, String> {
+    let key = read_required_key(app).await;
     let trace = key.as_ref().map_or_else(
         |_| context.trace.clone(),
         |key| context.trace.with_secret(key),
@@ -417,28 +569,208 @@ async fn run_with_key(app: &AppHandle, context: TurnContext) -> Result<[Value; 2
     let key = key?;
     let client = deepseek::Client::new()?;
     let id = context.id;
-    complete_turn(&client, &key, context, |text| {
-        let _ = update(app, |state| state.append_reply(id, text));
-    })
+    complete_turn(
+        &client,
+        &key,
+        context,
+        app.path().home_dir().ok(),
+        |text| {
+            let _ = update(app, |state| state.append_reply(id, text));
+        },
+        |calls, home, cancel| execute_tools(app.clone(), id, calls, home, cancel),
+    )
     .await
 }
 
-async fn complete_turn(
+async fn complete_turn<F, Fut>(
     client: &deepseek::Client,
     key: &str,
     context: TurnContext,
-    on_text: impl FnMut(&str) + Send,
-) -> Result<[Value; 2], String> {
-    let user_message = json!({"role":"user", "content":context.text});
-    let mut messages = vec![json!({"role":"system", "content":SYSTEM_PROMPT})];
+    home_directory: Option<PathBuf>,
+    mut on_text: impl FnMut(&str) + Send,
+    mut run_tools: F,
+) -> Result<TurnResult, String>
+where
+    F: FnMut(Vec<deepseek::ToolCall>, Option<PathBuf>, CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
+{
+    let mut messages = vec![json!({"role":"system", "content":context.system_prompt})];
     messages.extend(context.history);
-    messages.push(user_message.clone());
+    let turn_start = messages.len();
+    messages.push(json!({"role":"user", "content":context.text}));
 
-    let request = context.trace.request(1);
-    let content = client
-        .complete(key, &messages, &context.cancel, Some(&request), on_text)
-        .await?;
-    Ok([user_message, json!({"role":"assistant", "content":content})])
+    let mut call_ids = std::collections::HashSet::new();
+    let mut total_tokens = Some(0_u64);
+    for request_id in 1..=MAX_TOOL_ROUNDS + 1 {
+        let request = context.trace.request(request_id);
+        let completion = client
+            .complete(
+                key,
+                &messages,
+                &context.cancel,
+                Some(&request),
+                &mut on_text,
+            )
+            .await?;
+        messages.push(completion.message());
+        total_tokens = total_tokens
+            .zip(completion.total_tokens())
+            .and_then(|(total, tokens)| total.checked_add(tokens));
+        match completion {
+            deepseek::Completion::Text { .. } => {
+                on_text("");
+                return Ok(TurnResult {
+                    messages: messages.split_off(turn_start),
+                    total_tokens,
+                });
+            }
+            deepseek::Completion::ToolCalls { calls, .. } => {
+                if request_id > MAX_TOOL_ROUNDS {
+                    break;
+                }
+                if !calls.iter().all(|call| call_ids.insert(call.id.clone())) {
+                    return Err("DeepSeek 返回了重复的工具调用".into());
+                }
+                messages.extend(
+                    run_tools(calls, home_directory.clone(), context.cancel.clone()).await?,
+                );
+            }
+        }
+    }
+    Err("这轮对话的工具调用次数已达到上限".into())
+}
+
+#[cfg(test)]
+async fn execute_unchecked_tools(
+    calls: Vec<deepseek::ToolCall>,
+    home_directory: Option<PathBuf>,
+    cancel: &CancellationToken,
+) -> Result<Vec<Value>, String> {
+    let worker_cancel = cancel.clone();
+    let worker = tauri::async_runtime::spawn_blocking(move || {
+        calls
+            .into_iter()
+            .map(|call| {
+                if worker_cancel.is_cancelled() {
+                    return Err(deepseek::CANCELLED.into());
+                }
+                let content = tools::execute(
+                    &call.function.name,
+                    &call.function.arguments,
+                    home_directory.as_deref(),
+                )
+                .unwrap_or_else(|error| json!({"error":error}).to_string());
+                Ok(json!({"role":"tool","tool_call_id":call.id,"content":content}))
+            })
+            .collect()
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(deepseek::CANCELLED.into()),
+        result = worker => result.map_err(|_| "暂时无法执行工具")?,
+    }
+}
+
+async fn authorize_tool(
+    app: &AppHandle,
+    turn: u64,
+    prepared: &tools::PreparedTool,
+) -> Result<CancellationToken, String> {
+    let (pending, revision_cancel) = {
+        let shared = app.state::<super::AppState>();
+        let settings = shared.settings.lock().map_err(|_| "无法读取工具权限")?;
+        let policy = &settings.assistant_tool_permissions;
+        update(app, |state| {
+            state.active_reply(turn)?;
+            let revision = state.permissions.revision_cancel();
+            match state
+                .permissions
+                .check(turn, prepared.name, &prepared.path, policy)
+            {
+                Check::Deny => Err("本轮已拒绝该文件操作，请按用户决定继续".into()),
+                Check::Allow => Ok((None, revision)),
+                Check::Ask => {
+                    let (old, new) = prepared.preview();
+                    let receiver = state.permissions.request(
+                        turn,
+                        prepared.name,
+                        prepared.path.clone(),
+                        old,
+                        new,
+                    );
+                    Ok((Some(receiver), revision))
+                }
+            }
+        })?
+    };
+    if let Some(receiver) = pending {
+        let allowed = receiver.await.map_err(|_| "这条授权请求已失效")?;
+        if !allowed {
+            return Err("用户拒绝了这次文件操作，请按用户决定继续".into());
+        }
+    }
+    if revision_cancel.is_cancelled() {
+        return Err("文件授权已撤销".into());
+    }
+    Ok(revision_cancel)
+}
+
+async fn execute_tools(
+    app: AppHandle,
+    turn: u64,
+    calls: Vec<deepseek::ToolCall>,
+    home: Option<PathBuf>,
+    cancel: CancellationToken,
+) -> Result<Vec<Value>, String> {
+    let mut messages = Vec::new();
+    for call in calls {
+        if cancel.is_cancelled() {
+            return Err(deepseek::CANCELLED.into());
+        }
+        let result = execute_tool(&app, turn, &call, home.clone(), &cancel).await;
+        if cancel.is_cancelled() {
+            return Err(deepseek::CANCELLED.into());
+        }
+        let content = result.unwrap_or_else(|error| json!({"error":error}).to_string());
+        messages.push(json!({"role":"tool","tool_call_id":call.id,"content":content}));
+    }
+    Ok(messages)
+}
+
+async fn execute_tool(
+    app: &AppHandle,
+    turn: u64,
+    call: &deepseek::ToolCall,
+    home: Option<PathBuf>,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    let name = call.function.name.clone();
+    let arguments = call.function.arguments.clone();
+    let worker = tauri::async_runtime::spawn_blocking(move || {
+        tools::prepare(&name, &arguments, home.as_deref())
+    });
+    let prepared = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(deepseek::CANCELLED.into()),
+        result = worker => result.map_err(|_| "无法准备文件操作")??,
+    };
+    let permission_cancel = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(deepseek::CANCELLED.into()),
+        result = authorize_tool(app, turn, &prepared) => result?,
+    };
+    let execution_cancel = cancel.child_token();
+    let worker_cancel = execution_cancel.clone();
+    let worker_permission_cancel = permission_cancel.clone();
+    let worker = tauri::async_runtime::spawn_blocking(move || {
+        prepared.execute(&worker_cancel, &worker_permission_cancel)
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => { execution_cancel.cancel(); Err(deepseek::CANCELLED.into()) }
+        _ = permission_cancel.cancelled() => { execution_cancel.cancel(); Err("文件授权已撤销".into()) }
+        result = worker => result.map_err(|_| "无法执行文件操作")?.map_err(str::to_owned),
+    }
 }
 
 #[cfg(test)]
@@ -451,10 +783,140 @@ mod tests {
         time::Duration,
     };
 
+    async fn complete_turn(
+        client: &deepseek::Client,
+        key: &str,
+        context: TurnContext,
+        home: Option<PathBuf>,
+        on_text: impl FnMut(&str) + Send,
+    ) -> Result<TurnResult, String> {
+        super::complete_turn(
+            client,
+            key,
+            context,
+            home,
+            on_text,
+            |calls, home, cancel| async move {
+                execute_unchecked_tools(calls, home, &cancel).await
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_model_turn_waits_for_file_approval_before_reading_and_continuing() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        std::fs::write(&path, "approved body").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let arguments = json!({"path":path}).to_string();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        let server = thread::spawn(move || {
+            let (socket, _) = recv_request(&listener);
+            counted.fetch_add(1, Ordering::SeqCst);
+            reply(
+                socket,
+                json!({"tool_calls":[{
+                    "index":0,"id":"call_read","type":"function",
+                    "function":{"name":"read_file","arguments":arguments}
+                }]}),
+                "tool_calls",
+            );
+            let (socket, body) = recv_request(&listener);
+            counted.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(body["messages"][3]["content"], "approved body");
+            reply(socket, json!({"content":"已读取。"}), "stop");
+        });
+        let permissions = Arc::new(Mutex::new(Permissions::default()));
+        let executor_permissions = permissions.clone();
+        let (requested, card) = tokio::sync::oneshot::channel();
+        let mut requested = Some(requested);
+        let mut state = Session::default();
+        let context = state
+            .begin_reply(
+                "读取文件".into(),
+                crate::settings::DEFAULT_SYSTEM_PROMPT.into(),
+            )
+            .unwrap();
+        let turn_id = context.id;
+        let client = deepseek::Client::for_test(endpoint).unwrap();
+        let conversation = super::complete_turn(
+            &client,
+            "sk-test",
+            context,
+            None,
+            |_| {},
+            move |calls, home, cancel| {
+                let permissions = executor_permissions.clone();
+                let requested = requested.take().unwrap();
+                async move {
+                    let call = calls.into_iter().next().unwrap();
+                    let prepared = tools::prepare(
+                        &call.function.name,
+                        &call.function.arguments,
+                        home.as_deref(),
+                    )
+                    .unwrap();
+                    let (receiver, id) = {
+                        let mut permissions = permissions.lock().unwrap();
+                        assert_eq!(
+                            permissions.check(
+                                turn_id,
+                                prepared.name,
+                                &prepared.path,
+                                &ToolPermissions::default()
+                            ),
+                            Check::Ask
+                        );
+                        let receiver = permissions.request(
+                            turn_id,
+                            prepared.name,
+                            prepared.path.clone(),
+                            None,
+                            None,
+                        );
+                        (receiver, permissions.snapshot().unwrap().id)
+                    };
+                    requested.send(id).unwrap();
+                    assert!(receiver.await.unwrap());
+                    let content = prepared.execute(&cancel, &cancel).unwrap();
+                    Ok(vec![
+                        json!({"role":"tool","tool_call_id":call.id,"content":content}),
+                    ])
+                }
+            },
+        );
+        let approval = async {
+            let id = card.await.unwrap();
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            permissions
+                .lock()
+                .unwrap()
+                .resolve(id, ApprovalDecision::Once, None)
+                .unwrap();
+        };
+        let (result, _) = tokio::join!(conversation, approval);
+        server.join().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            result.unwrap().messages.last().unwrap()["content"],
+            "已读取。"
+        );
+    }
+
     #[test]
     fn a_reset_invalidates_old_reply_events() {
         let mut state = Session::default();
-        let first = state.begin_reply("你好".into()).unwrap();
+        let first = state
+            .begin_reply("你好".into(), crate::settings::DEFAULT_SYSTEM_PROMPT.into())
+            .unwrap();
         state.reset_chat();
         assert!(first.cancel.is_cancelled());
         assert!(state.append_reply(first.id, "过期回复").is_err());
@@ -499,10 +961,128 @@ mod tests {
         (reader, serde_json::from_slice(&body).unwrap())
     }
 
-    fn reply(mut socket: BufReader<TcpStream>, delta: Value, finish: &str) {
+    fn reply(socket: BufReader<TcpStream>, delta: Value, finish: &str) {
         let event = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
-        let payload = format!("data: {event}\n\ndata: [DONE]\n\n");
+        reply_events(socket, &[event]);
+    }
+
+    fn reply_events(mut socket: BufReader<TcpStream>, events: &[Value]) {
+        let mut payload = String::new();
+        for event in events {
+            payload.push_str(&format!("data: {event}\n\n"));
+        }
+        payload.push_str("data: [DONE]\n\n");
         write!(socket.get_mut(), "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{payload}", payload.len()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sends_search_results_back_to_the_model_with_all_tools() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        std::fs::write(&path, "unrelated\na\nb\nneedle\nc\nd\nmore unrelated").unwrap();
+        let user_text = format!("在 `{}` 中搜索 needle", path.display());
+        let arguments = json!({"path":path,"query":"needle"}).to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (socket, first) = recv_request(&listener);
+            assert_eq!(first["tools"][2]["function"]["name"], "search_file");
+            reply(
+                socket,
+                json!({"tool_calls":[{
+                    "index":0,"id":"call_search","type":"function",
+                    "function":{"name":"search_file","arguments":arguments}
+                }]}),
+                "tool_calls",
+            );
+            let (socket, second) = recv_request(&listener);
+            assert_eq!(first["tools"], second["tools"]);
+            let result = &second["messages"][3];
+            assert_eq!(result["tool_call_id"], "call_search");
+            let result: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+            assert_eq!(result["matches"][0]["line_number"], 4);
+            assert_eq!(result["matches"][0]["context"], "a\nb\nneedle\nc\nd");
+            reply(socket, json!({"content":"在第 4 行找到了。"}), "stop");
+        });
+        let mut state = Session::default();
+        let context = state
+            .begin_reply(user_text, crate::settings::DEFAULT_SYSTEM_PROMPT.into())
+            .unwrap();
+        let client = deepseek::Client::for_test(endpoint).unwrap();
+        let turn = complete_turn(&client, "sk-test", context, None, |_| {})
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            turn.messages.last().unwrap()["content"],
+            "在第 4 行找到了。"
+        );
+    }
+
+    #[tokio::test]
+    async fn completes_a_read_then_edit_tool_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        std::fs::write(&path, "before\nold\nafter").unwrap();
+        let path_string = path.to_str().unwrap().to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let replacement = "修改后的正文".repeat(500);
+        let expected = replacement.clone();
+        let server = thread::spawn(move || {
+            let (socket, first) = recv_request(&listener);
+            assert_eq!(first["tools"][1]["function"]["name"], "edit_file");
+            reply(
+                socket,
+                json!({"tool_calls":[{
+                    "index":0,"id":"call_read","type":"function",
+                    "function":{"name":"read_file","arguments":json!({"path":path_string}).to_string()}
+                }]}),
+                "tool_calls",
+            );
+            let (socket, second) = recv_request(&listener);
+            assert_eq!(second["tools"], first["tools"]);
+            assert_eq!(second["messages"][3]["content"], "before\nold\nafter");
+            let arguments =
+                json!({"path":path_string,"old_text":"old","new_text":replacement}).to_string();
+            assert!(arguments.len() > 4096);
+            reply(
+                socket,
+                json!({"tool_calls":[{
+                    "index":0,"id":"call_edit","type":"function",
+                    "function":{"name":"edit_file","arguments":arguments}
+                }]}),
+                "tool_calls",
+            );
+            let (socket, third) = recv_request(&listener);
+            assert_eq!(third["tools"], first["tools"]);
+            let result = &third["messages"][5];
+            assert_eq!(result["role"], "tool");
+            assert_eq!(result["tool_call_id"], "call_edit");
+            let result: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+            assert_eq!(result["changed"], true);
+            assert_eq!(result["replacements"], 1);
+            reply(socket, json!({"content":"文件已修改。"}), "stop");
+        });
+        let mut state = Session::default();
+        let context = state
+            .begin_reply(
+                format!("修改 `{}` 中的 old", path.display()),
+                crate::settings::DEFAULT_SYSTEM_PROMPT.into(),
+            )
+            .unwrap();
+        let client = deepseek::Client::for_test(endpoint).unwrap();
+        let result = complete_turn(&client, "sk-test", context, None, |_| {})
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(result.messages.last().unwrap()["content"], "文件已修改。");
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            format!("before\n{expected}\nafter")
+        );
     }
 
     #[tokio::test]
@@ -513,11 +1093,16 @@ mod tests {
         let text = "帮我整理下载文件夹";
         let server = thread::spawn(move || {
             let (socket, body) = recv_request(&listener);
-            assert!(body.get("tools").is_none());
+            assert_eq!(body["tools"].as_array().unwrap().len(), 3);
+            assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+            assert_eq!(
+                body["tools"][0]["function"]["parameters"]["required"],
+                json!(["path"])
+            );
             assert_eq!(
                 body["messages"],
                 json!([
-                    {"role":"system", "content":SYSTEM_PROMPT},
+                    {"role":"system", "content":crate::settings::DEFAULT_SYSTEM_PROMPT},
                     {"role":"user", "content":"你好"},
                     {"role":"assistant", "content":"有什么可以帮你？"},
                     {"role":"user", "content":text},
@@ -527,22 +1112,112 @@ mod tests {
         });
 
         let mut state = Session::default();
-        state.history.push([
+        state.history.push(vec![
             json!({"role":"user", "content":"你好"}),
             json!({"role":"assistant", "content":"有什么可以帮你？"}),
         ]);
-        let context = state.begin_reply(text.into()).unwrap();
+        let context = state
+            .begin_reply(text.into(), crate::settings::DEFAULT_SYSTEM_PROMPT.into())
+            .unwrap();
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].text, text);
         let id = context.id;
         let client = deepseek::Client::for_test(endpoint).unwrap();
-        let messages = complete_turn(&client, "sk-test", context, |chunk| {
+        let messages = complete_turn(&client, "sk-test", context, None, |chunk| {
             state.append_reply(id, chunk).unwrap();
         })
         .await
         .unwrap();
         server.join().unwrap();
         assert_eq!(state.messages[1].text, "我可以提供整理建议。");
-        assert_eq!(messages[1]["content"], state.messages[1].text);
+        assert_eq!(messages.messages[1]["content"], state.messages[1].text);
+        assert!(messages.total_tokens.is_none());
+    }
+
+    #[tokio::test]
+    async fn reads_the_user_path_after_a_fragmented_tool_call_and_preserves_the_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("我的 笔记.txt");
+        let user_path = "~/我的 笔记.txt";
+        let mut state = Session::default();
+        let file_text = "这是最新的文件正文。\n第二行。";
+        std::fs::write(path, file_text).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let result = json!({"role":"tool","tool_call_id":"call_read","content":file_text});
+        let expected = result.clone();
+        let server = thread::spawn(move || {
+            let (socket, body) = recv_request(&listener);
+            let definitions = &body["tools"];
+            assert_eq!(definitions, &json!(tools::definitions()));
+            assert_eq!(body["messages"][0]["content"], "这是自定义提示词");
+            assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+            assert_eq!(
+                body["messages"][1]["content"],
+                format!("总结 `{user_path}`。")
+            );
+            let arguments = json!({"path":user_path}).to_string();
+            let (first_fragment, second_fragment) =
+                arguments.split_at(arguments.find(':').unwrap() + 1);
+            reply_events(
+                socket,
+                &[
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                        "index":0,"id":"call_read","type":"function",
+                        "function":{"name":"read_file","arguments":first_fragment}
+                    }]}}]}),
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                        "index":0,"function":{"arguments":second_fragment}
+                    }]}}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+                        "usage":{"total_tokens":120}}),
+                ],
+            );
+            let (socket, body) = recv_request(&listener);
+            assert_eq!(body["tools"], *definitions);
+            assert_eq!(body["messages"][0]["content"], "这是自定义提示词");
+            assert_eq!(
+                body["messages"][2]["tool_calls"][0]["function"]["arguments"],
+                arguments
+            );
+            assert_eq!(body["messages"][3], expected);
+            reply_events(
+                socket,
+                &[json!({
+                    "choices":[{"index":0,"delta":{"content":"文件有两行。"},"finish_reason":"stop"}],
+                    "usage":{"total_tokens":300}
+                })],
+            );
+        });
+        let context = state
+            .begin_reply(format!("总结 `{user_path}`。"), "这是自定义提示词".into())
+            .unwrap();
+        let id = context.id;
+        let client = deepseek::Client::for_test(endpoint).unwrap();
+        let turn = complete_turn(
+            &client,
+            "sk-test",
+            context,
+            Some(directory.path().to_path_buf()),
+            |chunk| state.append_reply(id, chunk).unwrap(),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(state.messages[1].text, "文件有两行。");
+        state.reply = None;
+        assert_eq!(turn.total_tokens, Some(420));
+        assert!(turn
+            .messages
+            .iter()
+            .all(|message| message.get("totalTokens").is_none()));
+        state.history.push(turn.messages);
+        let follow_up = state
+            .begin_reply("第二行是什么？".into(), "这是下一轮提示词".into())
+            .unwrap();
+        assert_eq!(follow_up.system_prompt, "这是下一轮提示词");
+        assert_eq!(follow_up.history[2], result);
     }
 }

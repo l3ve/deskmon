@@ -13,7 +13,7 @@
 | `sequence` | 在应用进程中的写入顺序 |
 | `sessionId` | 对话标识，也用于日志文件名 |
 | `turnId` | Deskmon 分配的对话轮次，会话级事件为 `null` |
-| `requestId` | 本轮内的请求序号。普通对话每轮一次模型请求，编号为 `1`。本地事件为 `null` |
+| `requestId` | 本轮内的请求序号，从 `1` 开始。工具执行后发出的后续请求递增此编号。本地事件为 `null` |
 | `type`、`data` | 事件类型和对应数据 |
 
 普通对话通常包含 `turn_started`、`user_message`、`llm_request`、`llm_http_response`、若干 `llm_stream`、`llm_response` 和 `turn_completed`。每条 `llm_stream.data.event` 对应一条 SSE 的 `data` 事件。拼接后的消息写在 `llm_response.data.message`。失败和取消分别使用 `llm_error`、`llm_cancelled` 等事件。
@@ -24,7 +24,7 @@
 jq -c 'select(.type == "llm_request") | {turnId, requestId, body: .data.body}' /path/to/conversation.jsonl
 ```
 
-开启后，对话内容、模型请求和流式回复会保存在本机。应用读取的 DeepSeek API Key 与 HTTP 认证头会从日志数据中排除。
+开启后，对话内容、模型请求和流式回复会保存在本机。模型调用 `read_file` 后，回传的文件正文会出现在下一条 `llm_request` 的 `role: "tool"` 消息中。应用读取的 DeepSeek API Key 与 HTTP 认证头会从日志数据中排除。
 
 ## 旧版文件夹整理日志
 

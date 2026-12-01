@@ -1,0 +1,538 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(try_from = "u8", into = "u8")]
+pub(crate) enum PermissionLevel {
+    #[default]
+    Ask = 0,
+    Read = 1,
+    Write = 2,
+}
+impl TryFrom<u8> for PermissionLevel {
+    type Error = &'static str;
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Ask),
+            1 => Ok(Self::Read),
+            2 => Ok(Self::Write),
+            _ => Err("文件权限等级必须为 0、1 或 2"),
+        }
+    }
+}
+impl From<PermissionLevel> for u8 {
+    fn from(value: PermissionLevel) -> Self {
+        value as u8
+    }
+}
+fn required_level(tool: &str) -> Option<PermissionLevel> {
+    match tool {
+        "read_file" | "search_file" => Some(PermissionLevel::Read),
+        "edit_file" => Some(PermissionLevel::Write),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DirectoryRule {
+    pub(crate) path: PathBuf,
+    pub(crate) level: PermissionLevel,
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct ToolPermissions {
+    pub(crate) default_level: PermissionLevel,
+    pub(crate) directories: Vec<DirectoryRule>,
+}
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ToolPermissionsPatch {
+    default_level: Option<PermissionLevel>,
+    directories: Option<Vec<DirectoryRule>>,
+}
+impl ToolPermissionsPatch {
+    pub(crate) fn apply(self, current: &mut ToolPermissions) -> Result<(), String> {
+        if let Some(value) = self.default_level {
+            current.default_level = value;
+        }
+        if let Some(mut rules) = self.directories {
+            let existing: HashSet<_> = current
+                .directories
+                .iter()
+                .map(|rule| rule.path.clone())
+                .collect();
+            let mut seen = HashSet::new();
+            for rule in &mut rules {
+                // Saved canonical scopes stay bound to their stored path, even after
+                // the directory disappears or is replaced by a symlink.
+                if existing.contains(&rule.path) {
+                    if !seen.insert(rule.path.clone()) {
+                        return Err("同一个目录不能重复配置权限".into());
+                    }
+                    continue;
+                }
+                let expanded = if let Ok(rest) = rule.path.strip_prefix("~/") {
+                    std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .ok_or("无法确定用户目录")?
+                        .join(rest)
+                } else {
+                    rule.path.clone()
+                };
+                if !expanded.is_absolute() {
+                    return Err("授权目录需要绝对路径或 ~/ 路径".into());
+                }
+                rule.path = expanded
+                    .canonicalize()
+                    .map_err(|_| format!("授权目录不存在或无法访问：{}", rule.path.display()))?;
+                if !rule.path.is_dir() {
+                    return Err("授权范围必须是目录".into());
+                }
+                if !seen.insert(rule.path.clone()) {
+                    return Err("同一个目录不能重复配置权限".into());
+                }
+            }
+            current.directories = rules;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ScopeKind {
+    File,
+    Directory,
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionGrant {
+    pub(crate) id: u64,
+    pub(crate) path: PathBuf,
+    pub(crate) kind: ScopeKind,
+    pub(crate) level: PermissionLevel,
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ApprovalCard {
+    pub(super) id: u64,
+    pub(super) tool_name: String,
+    pub(super) path: PathBuf,
+    pub(super) old_text: Option<String>,
+    pub(super) new_text: Option<String>,
+    pub(super) required_level: PermissionLevel,
+    pub(super) directories: Vec<PathBuf>,
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ApprovalDecision {
+    Once,
+    SessionFile,
+    SessionDirectory,
+    Deny,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Check {
+    Allow,
+    Ask,
+    Deny,
+}
+struct PendingApproval {
+    card: ApprovalCard,
+    turn_id: u64,
+    sender: oneshot::Sender<bool>,
+}
+#[derive(Default)]
+pub(super) struct Permissions {
+    next_id: u64,
+    next_grant_id: u64,
+    grants_revision: u64,
+    pending: Option<PendingApproval>,
+    grants: Vec<SessionGrant>,
+    denied: HashSet<(u64, bool, PathBuf)>,
+    revision_cancel: CancellationToken,
+}
+impl Permissions {
+    pub(super) fn check(
+        &self,
+        turn: u64,
+        tool: &str,
+        path: &Path,
+        settings: &ToolPermissions,
+    ) -> Check {
+        let Some(required) = required_level(tool) else {
+            return Check::Deny;
+        };
+        if self
+            .denied
+            .contains(&(turn, required == PermissionLevel::Write, path.to_owned()))
+        {
+            return Check::Deny;
+        }
+        let session = self
+            .grants
+            .iter()
+            .filter(|rule| match rule.kind {
+                ScopeKind::File => rule.path == path,
+                ScopeKind::Directory => path.starts_with(&rule.path),
+            })
+            .max_by_key(|rule| (rule.kind == ScopeKind::File, rule.path.components().count()));
+        let level = session.map(|rule| rule.level).unwrap_or_else(|| {
+            settings
+                .directories
+                .iter()
+                .filter(|rule| path.starts_with(&rule.path))
+                .max_by_key(|rule| rule.path.components().count())
+                .map(|rule| rule.level)
+                .unwrap_or(settings.default_level)
+        });
+        if level >= required {
+            Check::Allow
+        } else {
+            Check::Ask
+        }
+    }
+    pub(super) fn grants(&self) -> Vec<SessionGrant> {
+        self.grants.clone()
+    }
+    pub(super) fn grants_revision(&self) -> u64 {
+        self.grants_revision
+    }
+    pub(super) fn snapshot(&self) -> Option<ApprovalCard> {
+        self.pending.as_ref().map(|p| p.card.clone())
+    }
+    pub(super) fn cancel_pending(&mut self) {
+        self.pending = None;
+    }
+    pub(super) fn invalidate(&mut self) {
+        self.cancel_pending();
+        self.denied.clear();
+        super::tools::cancel_tool_execution(&self.revision_cancel);
+        self.revision_cancel = CancellationToken::new();
+    }
+    pub(super) fn clear(&mut self) {
+        self.grants.clear();
+        self.grants_revision += 1;
+        self.invalidate();
+    }
+    pub(super) fn revoke(&mut self, id: Option<u64>) -> Result<(), String> {
+        if let Some(id) = id {
+            let index = self
+                .grants
+                .iter()
+                .position(|grant| grant.id == id)
+                .ok_or("这条会话授权已失效")?;
+            self.grants.remove(index);
+        } else {
+            self.grants.clear();
+        }
+        self.grants_revision += 1;
+        self.invalidate();
+        Ok(())
+    }
+    pub(super) fn revision_cancel(&self) -> CancellationToken {
+        self.revision_cancel.clone()
+    }
+    pub(super) fn pending_turn(&self) -> Option<u64> {
+        self.pending.as_ref().map(|p| p.turn_id)
+    }
+    pub(super) fn request(
+        &mut self,
+        turn_id: u64,
+        tool: &str,
+        path: PathBuf,
+        old_text: Option<String>,
+        new_text: Option<String>,
+    ) -> oneshot::Receiver<bool> {
+        self.next_id += 1;
+        let directories = path.ancestors().skip(1).map(Path::to_path_buf).collect();
+        let (sender, receiver) = oneshot::channel();
+        self.pending = Some(PendingApproval {
+            card: ApprovalCard {
+                id: self.next_id,
+                tool_name: tool.into(),
+                path,
+                old_text,
+                new_text,
+                required_level: required_level(tool).unwrap_or(PermissionLevel::Write),
+                directories,
+            },
+            turn_id,
+            sender,
+        });
+        receiver
+    }
+    pub(super) fn resolve(
+        &mut self,
+        id: u64,
+        decision: ApprovalDecision,
+        directory: Option<&Path>,
+    ) -> Result<(), String> {
+        let pending = self
+            .pending
+            .as_ref()
+            .filter(|p| p.card.id == id)
+            .ok_or("这条授权请求已失效")?;
+        let grant = match decision {
+            ApprovalDecision::SessionFile => Some((pending.card.path.clone(), ScopeKind::File)),
+            ApprovalDecision::SessionDirectory => {
+                let directory = directory
+                    .filter(|path| {
+                        pending
+                            .card
+                            .directories
+                            .iter()
+                            .any(|candidate| candidate == path)
+                    })
+                    .ok_or("请选择授权卡片中列出的文件所在目录")?;
+                Some((directory.to_owned(), ScopeKind::Directory))
+            }
+            _ => None,
+        };
+        let pending = self.pending.take().ok_or("这条授权请求已失效")?;
+        pending
+            .sender
+            .send(!matches!(decision, ApprovalDecision::Deny))
+            .map_err(|_| "这条授权请求已失效")?;
+        if matches!(decision, ApprovalDecision::Deny) {
+            self.denied.insert((
+                pending.turn_id,
+                pending.card.required_level == PermissionLevel::Write,
+                pending.card.path,
+            ));
+        }
+        if let Some((path, kind)) = grant {
+            if let Some(existing) = self
+                .grants
+                .iter_mut()
+                .find(|rule| rule.path == path && rule.kind == kind)
+            {
+                existing.level = pending.card.required_level;
+            } else {
+                self.next_grant_id += 1;
+                self.grants.push(SessionGrant {
+                    id: self.next_grant_id,
+                    path,
+                    kind,
+                    level: pending.card.required_level,
+                });
+            }
+            self.grants_revision += 1;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn policy(level: u8, directories: &[(&str, u8)]) -> ToolPermissions {
+        serde_json::from_value(serde_json::json!({
+            "defaultLevel":level,
+            "directories":directories.iter().map(|(path,level)|serde_json::json!({"path":path,"level":level})).collect::<Vec<_>>()
+        })).unwrap()
+    }
+    fn grant(state: &mut Permissions, tool: &str, path: &str, directory: Option<&str>) {
+        let receiver = state.request(1, tool, path.into(), None, None);
+        let id = state.snapshot().unwrap().id;
+        state
+            .resolve(
+                id,
+                if directory.is_some() {
+                    ApprovalDecision::SessionDirectory
+                } else {
+                    ApprovalDecision::SessionFile
+                },
+                directory.map(Path::new),
+            )
+            .unwrap();
+        assert!(receiver.blocking_recv().unwrap());
+    }
+    #[test]
+    fn defaults_and_legacy_settings_require_approval_and_invalid_levels_are_rejected() {
+        let state = Permissions::default();
+        for settings in [
+            ToolPermissions::default(),
+            serde_json::from_str(r#"{"readFile":"allow","editFile":"deny"}"#).unwrap(),
+        ] {
+            assert_eq!(
+                state.check(1, "read_file", Path::new("/project/a"), &settings),
+                Check::Ask
+            );
+        }
+        assert!(serde_json::from_str::<ToolPermissions>(r#"{"defaultLevel":3}"#).is_err());
+    }
+    #[test]
+    fn directory_rules_use_the_deepest_component_boundary_and_global_fallback() {
+        let state = Permissions::default();
+        let settings = policy(1, &[("/project", 2), ("/project/data", 0)]);
+        assert_eq!(
+            state.check(1, "edit_file", Path::new("/project/a"), &settings),
+            Check::Allow
+        );
+        assert_eq!(
+            state.check(1, "read_file", Path::new("/project/data/a"), &settings),
+            Check::Ask
+        );
+        assert_eq!(
+            state.check(1, "edit_file", Path::new("/project-other/a"), &settings),
+            Check::Ask
+        );
+        assert_eq!(
+            state.check(1, "search_file", Path::new("/other/a"), &settings),
+            Check::Allow
+        );
+        assert_eq!(
+            state.check(1, "unknown", Path::new("/project/a"), &settings),
+            Check::Deny
+        );
+    }
+    #[test]
+    fn session_rules_strictly_override_settings_even_when_lower_and_file_beats_directory() {
+        let mut state = Permissions::default();
+        grant(&mut state, "edit_file", "/project/a", Some("/project"));
+        grant(
+            &mut state,
+            "read_file",
+            "/project/data/a",
+            Some("/project/data"),
+        );
+        grant(&mut state, "edit_file", "/project/data/special", None);
+        assert_eq!(
+            state.check(2, "edit_file", Path::new("/project/a"), &policy(0, &[])),
+            Check::Allow
+        );
+        assert_eq!(
+            state.check(
+                2,
+                "edit_file",
+                Path::new("/project/data/a"),
+                &policy(2, &[])
+            ),
+            Check::Ask
+        );
+        assert_eq!(
+            state.check(
+                2,
+                "read_file",
+                Path::new("/project/data/a"),
+                &policy(0, &[])
+            ),
+            Check::Allow
+        );
+        assert_eq!(
+            state.check(
+                2,
+                "edit_file",
+                Path::new("/project/data/special"),
+                &policy(0, &[])
+            ),
+            Check::Allow
+        );
+        assert_eq!(
+            state.check(
+                2,
+                "read_file",
+                Path::new("/project-other/a"),
+                &policy(0, &[])
+            ),
+            Check::Ask
+        );
+    }
+    #[test]
+    fn rejection_blocks_both_read_tools_only_for_this_turn_and_once_does_not_grant() {
+        let mut state = Permissions::default();
+        let rx = state.request(3, "read_file", "/project/a".into(), None, None);
+        state
+            .resolve(state.snapshot().unwrap().id, ApprovalDecision::Deny, None)
+            .unwrap();
+        assert!(!rx.blocking_recv().unwrap());
+        assert_eq!(
+            state.check(3, "search_file", Path::new("/project/a"), &policy(2, &[])),
+            Check::Deny
+        );
+        assert_eq!(
+            state.check(4, "search_file", Path::new("/project/a"), &policy(2, &[])),
+            Check::Allow
+        );
+        let rx = state.request(4, "edit_file", "/project/a".into(), None, None);
+        state
+            .resolve(state.snapshot().unwrap().id, ApprovalDecision::Once, None)
+            .unwrap();
+        assert!(rx.blocking_recv().unwrap());
+        assert!(state.grants().is_empty());
+    }
+    #[test]
+    fn revoking_one_rule_preserves_others_and_invalidates_workers_and_pending_cards() {
+        let mut state = Permissions::default();
+        grant(&mut state, "read_file", "/project/a", None);
+        grant(&mut state, "edit_file", "/project/b", None);
+        let removed = state.grants()[0].id;
+        let token = state.revision_cancel();
+        let rx = state.request(2, "read_file", "/project/c".into(), None, None);
+        let card = state.snapshot().unwrap().id;
+        state.revoke(Some(removed)).unwrap();
+        assert!(token.is_cancelled());
+        assert!(rx.blocking_recv().is_err());
+        assert!(state.resolve(card, ApprovalDecision::Once, None).is_err());
+        assert_eq!(state.grants().len(), 1);
+        assert_eq!(
+            state.check(3, "read_file", Path::new("/project/a"), &policy(0, &[])),
+            Check::Ask
+        );
+        assert_eq!(
+            state.check(3, "edit_file", Path::new("/project/b"), &policy(0, &[])),
+            Check::Allow
+        );
+        state.clear();
+        assert!(state.grants().is_empty());
+        grant(&mut state, "read_file", "/project/a", None);
+        assert_ne!(state.grants()[0].id, removed);
+    }
+    #[test]
+    fn settings_change_invalidates_operations_but_preserves_session_levels() {
+        let mut state = Permissions::default();
+        grant(&mut state, "read_file", "/project/a", None);
+        let token = state.revision_cancel();
+        state.invalidate();
+        assert!(token.is_cancelled());
+        assert_eq!(
+            state.check(2, "edit_file", Path::new("/project/a"), &policy(2, &[])),
+            Check::Ask
+        );
+    }
+    #[test]
+    fn directory_approval_must_select_an_actual_ancestor_from_the_card() {
+        let mut state = Permissions::default();
+        let rx = state.request(
+            1,
+            "edit_file",
+            "/project/a".into(),
+            Some("old".into()),
+            Some("new".into()),
+        );
+        let card = state.snapshot().unwrap();
+        assert!(state
+            .resolve(
+                card.id,
+                ApprovalDecision::SessionDirectory,
+                Some(Path::new("/other"))
+            )
+            .is_err());
+        state
+            .resolve(
+                card.id,
+                ApprovalDecision::SessionDirectory,
+                Some(Path::new("/project")),
+            )
+            .unwrap();
+        assert!(rx.blocking_recv().unwrap());
+        assert_eq!(state.grants().len(), 1);
+    }
+}

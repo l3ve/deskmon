@@ -1,10 +1,24 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import "./assistant.css";
+import type { PermissionLevel, SessionPermissionGrant } from "./types";
+
+const PATH_QUOTES = [
+  ['"', '"'],
+  ["`", "`"],
+  ["'", "'"],
+  ["“", "”"],
+  ["‘", "’"],
+  ["「", "」"],
+  ["『", "』"],
+] as const;
 
 interface Message {
   role: "user" | "assistant";
   text: string;
+  totalTokens?: number | null;
+  completed?: boolean;
 }
 
 interface Snapshot {
@@ -14,11 +28,38 @@ interface Snapshot {
   messages: Message[];
   replyRunning: boolean;
   error: string | null;
+  approval?: ApprovalCard | null;
+  sessionGrants?: SessionPermissionGrant[];
+}
+
+interface ApprovalCard {
+  id: number;
+  toolName: string;
+  path: string;
+  oldText: string | null;
+  newText: string | null;
+  requiredLevel: PermissionLevel;
+  directories: string[];
 }
 
 export function mountAssistant(root: HTMLElement): void {
   const controller = new AssistantController(root);
   void controller.start();
+}
+
+export function appendDroppedFilePaths(draft: string, paths: readonly string[]): string {
+  if (paths.length === 0) return draft;
+
+  const lines = paths.map(path => {
+    if (/\p{Cc}/u.test(path)) throw new Error("文件路径包含无法插入的字符");
+    if (!/\s/u.test(path)) return path;
+
+    const quotes = PATH_QUOTES.find(([, closing]) => !path.includes(closing));
+    if (!quotes) throw new Error("文件路径包含无法插入的字符");
+    return `${quotes[0]}${path}${quotes[1]}`;
+  });
+  const separator = draft && !draft.endsWith("\n") ? "\n" : "";
+  return `${draft}${separator}${lines.join("\n")}`;
 }
 
 class AssistantController {
@@ -27,11 +68,17 @@ class AssistantController {
   private feedback: string | null = null;
   private composing = false;
   private draftVersion = 0;
+  private approvalId: number | null = null;
+  private grantsKey = "";
 
+  private readonly sessionPermissions = element("details", "assistant-session-permissions");
+  private readonly sessionSummary = element("summary", "", "本会话授权 (0)");
+  private readonly sessionList = element("div", "assistant-session-list");
   private readonly stream = element("div", "assistant-stream");
   private readonly error = element("p", "assistant-error");
   private readonly keyPrompt = element("section", "assistant-key-prompt");
   private readonly messages = element("section", "assistant-messages");
+  private readonly approval = element("section", "assistant-approval");
   private readonly emptyState = element("p", "assistant-empty");
   private readonly replyStatus = element("p", "assistant-reply-status");
   private readonly input = element("textarea", "assistant-input");
@@ -60,14 +107,17 @@ class AssistantController {
     this.stream.setAttribute("role", "region");
     this.stream.setAttribute("aria-label", "对话内容");
     this.stream.tabIndex = 0;
-    this.stream.append(this.emptyState, this.messages, this.replyStatus);
+    this.approval.hidden = true;
+    this.approval.setAttribute("aria-label", "文件操作授权");
+    this.stream.append(this.emptyState, this.messages, this.approval, this.replyStatus);
     const workspace = element("section", "assistant-workspace");
-    workspace.append(this.keyPrompt, this.stream);
+    this.sessionPermissions.append(this.sessionSummary, this.sessionList);
+    workspace.append(this.keyPrompt, this.sessionPermissions, this.stream);
 
     const composer = element("form", "assistant-composer");
     this.input.rows = 3;
     this.input.spellcheck = false;
-    this.input.placeholder = "输入消息";
+    this.input.placeholder = "输入消息，或拖入文件插入路径";
     this.input.setAttribute("aria-label", "消息");
     this.input.setAttribute("aria-describedby", "assistant-input-hint");
     this.send.type = "submit";
@@ -106,13 +156,33 @@ class AssistantController {
 
   async start(): Promise<void> {
     try {
-      await listen<Snapshot>("deskmon-assistant-state", ({ payload }) => this.accept(payload));
+      await Promise.all([
+        listen<Snapshot>("deskmon-assistant-state", ({ payload }) => this.accept(payload)),
+        getCurrentWebview().onDragDropEvent(({ payload }) => {
+          if (payload.type === "drop") this.appendDroppedPaths(payload.paths);
+        }),
+      ]);
     } catch (error) {
       this.feedback = String(error);
       this.renderError();
     }
     await this.refresh();
     window.addEventListener("focus", () => void this.refresh());
+  }
+
+  private appendDroppedPaths(paths: string[]): void {
+    try {
+      const draft = appendDroppedFilePaths(this.input.value, paths);
+      if (draft === this.input.value) return;
+      this.input.value = draft;
+      this.input.dispatchEvent(new Event("input"));
+      this.input.focus();
+      this.input.setSelectionRange(draft.length, draft.length);
+      this.feedback = null;
+    } catch (error) {
+      this.feedback = error instanceof Error ? error.message : String(error);
+    }
+    this.renderError();
   }
 
   private async refresh(): Promise<void> {
@@ -140,12 +210,16 @@ class AssistantController {
     }
 
     const messagesChanged = snapshot.messages.length !== previous?.messages.length ||
-      snapshot.messages.some((message, index) => message.text !== previous?.messages[index]?.text);
+      snapshot.messages.some((message, index) => {
+        const old = previous?.messages[index];
+        return message.text !== old?.text || message.completed !== old?.completed ||
+          message.totalTokens !== old?.totalTokens;
+      });
     this.render();
     if (scopeChanged) {
       this.stream.scrollTop = 0;
-    } else if (messagesChanged && (atEnd || followingReply)) {
-      this.replyStatus.scrollIntoView({ block: "nearest" });
+    } else if ((messagesChanged || snapshot.approval?.id !== previous?.approval?.id) && (atEnd || followingReply)) {
+      (snapshot.approval ? this.approval : this.replyStatus).scrollIntoView({ block: "nearest" });
     }
   }
 
@@ -185,11 +259,100 @@ class AssistantController {
     this.keyPrompt.hidden = !snapshot || snapshot.keyConfigured;
     this.emptyState.hidden = Boolean(snapshot && (!snapshot.keyConfigured || snapshot.messages.length));
     setText(this.emptyState, snapshot ? "输入消息开始对话。" : "正在读取对话…");
-    setText(this.replyStatus, snapshot?.replyRunning ? "正在回复…" : "");
+    setText(this.replyStatus, snapshot?.replyRunning
+      ? (snapshot.approval ? "等待文件授权…" : "正在回复…") : "");
     this.replyStatus.classList.toggle("is-responding", Boolean(snapshot?.replyRunning));
     this.renderMessages(snapshot?.messages ?? []);
+    this.renderApproval(snapshot?.approval ?? null);
+    this.renderSessionPermissions(snapshot?.sessionGrants ?? []);
     this.renderControls();
     this.renderError();
+  }
+
+  private renderApproval(card: ApprovalCard | null): void {
+    this.approval.hidden = !card;
+    if (!card) {
+      this.approvalId = null;
+      this.approval.replaceChildren();
+      return;
+    }
+    if (this.approvalId === card.id) return;
+    this.approvalId = card.id;
+    const editing = card.toolName === "edit_file";
+    const title = editing ? "文件修改授权" : "文件读取授权";
+    this.approval.replaceChildren(
+      element("h2", "", title),
+      element("p", "assistant-approval-tool", card.toolName),
+      element("p", "assistant-approval-path", card.path),
+    );
+    if (editing) {
+      const diff = element("div", "assistant-approval-diff");
+      diff.append(
+        element("p", "", "修改前"), element("pre", "assistant-diff-before", card.oldText ?? ""),
+        element("p", "", "修改后"), element("pre", "assistant-diff-after", card.newText ?? ""),
+      );
+      this.approval.append(diff);
+    } else {
+      this.approval.append(element("p", "", "读取结果会发送给 DeepSeek。"));
+    }
+    const capability = card.requiredLevel === 2 ? "读写" : "读取";
+    this.approval.append(element("p", "assistant-approval-tool",
+      `本会话授权为 ${card.requiredLevel} 级，覆盖匹配范围的持久设置。${card.requiredLevel === 2 ? "读写包含覆盖、清空内容及删除文件。" : "读取包含搜索文件。"}`));
+    const actions = element("div", "assistant-actions");
+    for (const [decision, label] of [
+      ["deny", "拒绝"], ["once", "允许本次"], ["sessionFile", `本会话允许${capability}此文件`],
+    ]) {
+      const button = action(label);
+      button.addEventListener("click", () => void this.run(
+        "assistant_resolve_approval", { approvalId: card.id, decision },
+      ));
+      actions.append(button);
+    }
+    this.approval.append(actions);
+    if (card.directories.length) {
+      const directoryRow = element("div", "assistant-directory-approval");
+      const label = element("label", "", "目录授权范围（包含子目录）");
+      const directory = element("select", "assistant-permission-select");
+      directory.id = "approval-directory-scope";
+      label.htmlFor = directory.id;
+      for (const path of card.directories) {
+        const option = element("option", "", path);
+        option.value = path;
+        directory.append(option);
+      }
+      const allow = action(`本会话允许${capability}所选目录`);
+      allow.addEventListener("click", () => void this.run("assistant_resolve_approval", {
+        approvalId: card.id, decision: "sessionDirectory", directory: directory.value,
+      }));
+      directoryRow.append(label, directory, allow);
+      this.approval.append(directoryRow);
+    }
+  }
+
+  private renderSessionPermissions(grants: SessionPermissionGrant[]): void {
+    const key = JSON.stringify(grants);
+    if (this.grantsKey === key) return;
+    this.grantsKey = key;
+    this.sessionSummary.textContent = `本会话授权 (${grants.length})`;
+    this.sessionList.replaceChildren();
+    if (!grants.length) {
+      this.sessionList.append(element("p", "assistant-hint", "暂无会话授权。"));
+      return;
+    }
+    this.sessionList.append(element("p", "assistant-hint", "会话规则覆盖持久设置；撤销授权会停止当前回复。"));
+    for (const grant of grants) {
+      const row = element("div", "assistant-session-rule");
+      const copy = element("div", "");
+      copy.append(element("p", "assistant-approval-path", grant.path),
+        element("small", "assistant-hint", `${grant.kind === "file" ? "文件" : "目录及子目录"} · ${grant.level} 级 · 覆盖持久设置`));
+      const revoke = action("撤销");
+      revoke.addEventListener("click", () => void this.run("assistant_revoke_permissions", { grantId: grant.id }));
+      row.append(copy, revoke);
+      this.sessionList.append(row);
+    }
+    const revokeAll = action("撤销全部会话授权");
+    revokeAll.addEventListener("click", () => void this.run("assistant_revoke_permissions"));
+    this.sessionList.append(revokeAll);
   }
 
   private renderMessages(messages: Message[]): void {
@@ -199,13 +362,23 @@ class AssistantController {
       let article = this.messages.children[index];
       if (!article) {
         article = element("article", "assistant-message");
-        article.append(element("p", "assistant-message-author"), element("p", "assistant-message-text"));
+        article.append(
+          element("p", "assistant-message-author"),
+          element("p", "assistant-message-text"),
+          element("p", "assistant-message-usage"),
+        );
         this.messages.append(article);
       }
       article.classList.toggle("assistant-message-user", message.role === "user");
       setText(article.children[0], message.role === "user" ? "你" : "DeepSeek");
       setText(article.children[1], message.text);
-      (article as HTMLElement).hidden = !message.text;
+      const showUsage = message.role === "assistant" && Boolean(message.completed);
+      const usage = article.children[2] as HTMLElement;
+      setText(usage, message.totalTokens == null
+        ? "本次 token 用量未返回"
+        : `本次消耗 ${message.totalTokens.toLocaleString("en-US")} tokens`);
+      usage.hidden = !showUsage;
+      (article as HTMLElement).hidden = !message.text && !showUsage;
     });
   }
 
@@ -223,6 +396,8 @@ class AssistantController {
     this.stopReply.disabled = busy;
     this.reset.disabled = !snapshot || busy;
     this.openSettings.disabled = busy;
+    this.approval.querySelectorAll("button, select").forEach(control => { (control as HTMLButtonElement | HTMLSelectElement).disabled = busy; });
+    this.sessionPermissions.querySelectorAll("button").forEach(button => { button.disabled = busy; });
   }
 }
 

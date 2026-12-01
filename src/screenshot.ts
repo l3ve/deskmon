@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   createElement as createLucideElement,
   Save,
+  ScanText,
   Square,
   Type,
   Undo2,
@@ -31,6 +32,7 @@ import {
 } from "./screenshot/visualState";
 
 interface ScreenshotCapturePayload {
+  captureId: string;
   dataUrl: string;
   pixelWidth: number;
   pixelHeight: number;
@@ -167,6 +169,14 @@ export const mountScreenshot = (root: HTMLElement) => {
   const toolDivider = createDiv("screenshot-toolbar-divider");
   const undoButton = createIconButton("撤销", Undo2);
   const commandDivider = createDiv("screenshot-toolbar-divider");
+  const extractButton = createIconButton(
+    "AI 文字提取",
+    ScanText,
+    "screenshot-ai-button",
+  );
+  extractButton.title = "AI 文字提取 · 将选区发送给 DeepSeek";
+  const extractLabel = document.createElement("span");
+  extractButton.append(extractLabel);
   const discardButton = createIconButton(
     "丢弃截图",
     X,
@@ -187,11 +197,13 @@ export const mountScreenshot = (root: HTMLElement) => {
     toolDivider,
     undoButton,
     commandDivider,
+    extractButton,
     discardButton,
     saveButton,
   );
 
   const feedback = createDiv("screenshot-save-feedback");
+  feedback.setAttribute("role", "status");
   feedback.hidden = true;
   const feedbackMessage = document.createElement("p");
   const feedbackActions = createDiv("screenshot-save-feedback-actions");
@@ -226,6 +238,7 @@ export const mountScreenshot = (root: HTMLElement) => {
   let drawingPointerId: number | null = null;
   let textDraft: TextDraft | null = null;
   let saving = false;
+  let extracting = false;
   let repairingDirectory = false;
   let feedbackState: FeedbackState | null = null;
 
@@ -273,8 +286,9 @@ export const mountScreenshot = (root: HTMLElement) => {
   };
 
   const render = () => {
+    const busy = saving || extracting;
     overlay.dataset.mode = mode;
-    overlay.classList.toggle("is-saving", saving);
+    overlay.classList.toggle("is-busy", busy);
     const shadeState = screenshotShadeState(mode, Boolean(selection));
     fullMask.hidden = !shadeState.showFullMask;
     editingMask.hidden = !shadeState.showSelectionMask;
@@ -301,13 +315,17 @@ export const mountScreenshot = (root: HTMLElement) => {
       const active = activeTool === tool;
       button.classList.toggle("is-active", active);
       button.setAttribute("aria-pressed", String(active));
-      button.disabled = saving;
+      button.disabled = busy;
     });
-    undoButton.disabled = saving || (!draft && !textDraft && annotations.length === 0);
+    undoButton.disabled =
+      busy || (!draft && !textDraft && annotations.length === 0);
     discardButton.disabled = saving;
-    saveButton.disabled = saving;
+    saveButton.disabled = busy || repairingDirectory;
     saveButton.setAttribute("aria-busy", String(saving));
     saveLabel.textContent = saving ? "保存中" : "保存";
+    extractButton.disabled = busy || repairingDirectory;
+    extractButton.setAttribute("aria-busy", String(extracting));
+    extractLabel.textContent = extracting ? "识别中…" : "AI 文字提取";
 
     feedback.hidden = !feedbackState;
     if (feedbackState) {
@@ -316,8 +334,8 @@ export const mountScreenshot = (root: HTMLElement) => {
       feedbackActions.hidden =
         !feedbackState.directoryUnavailable || feedbackState.repaired;
     }
-    chooseDirectoryButton.disabled = repairingDirectory || saving;
-    restoreDesktopButton.disabled = repairingDirectory || saving;
+    chooseDirectoryButton.disabled = repairingDirectory || busy;
+    restoreDesktopButton.disabled = repairingDirectory || busy;
 
     if (!toolbarStack.hidden) {
       requestAnimationFrame(updateToolbarPosition);
@@ -459,7 +477,13 @@ export const mountScreenshot = (root: HTMLElement) => {
   };
 
   const beginAnnotation = (event: PointerEvent) => {
-    if (mode !== "editing" || saving || !activeTool || event.button !== 0) {
+    if (
+      mode !== "editing" ||
+      saving ||
+      extracting ||
+      !activeTool ||
+      event.button !== 0
+    ) {
       return;
     }
     event.preventDefault();
@@ -510,7 +534,7 @@ export const mountScreenshot = (root: HTMLElement) => {
   };
 
   const selectTool = (tool: ScreenshotTool) => {
-    if (saving) {
+    if (saving || extracting) {
       return;
     }
     commitText();
@@ -521,7 +545,7 @@ export const mountScreenshot = (root: HTMLElement) => {
   };
 
   const undo = () => {
-    if (saving) {
+    if (saving || extracting) {
       return;
     }
     if (textDraft) {
@@ -537,7 +561,14 @@ export const mountScreenshot = (root: HTMLElement) => {
   };
 
   const save = async () => {
-    if (saving || mode !== "editing" || !capture || !selection) {
+    if (
+      saving ||
+      extracting ||
+      repairingDirectory ||
+      mode !== "editing" ||
+      !capture ||
+      !selection
+    ) {
       return;
     }
     commitText();
@@ -566,8 +597,35 @@ export const mountScreenshot = (root: HTMLElement) => {
     }
   };
 
+  const extractText = async () => {
+    if (
+      saving ||
+      extracting ||
+      repairingDirectory ||
+      mode !== "editing" ||
+      !capture
+    ) {
+      return;
+    }
+    commitText();
+    feedbackState = null;
+    extracting = true;
+    render();
+    try {
+      await invoke("extract_screenshot_text", { captureId: capture.captureId });
+    } catch (error) {
+      const message =
+        typeof error === "string" && error
+          ? error
+          : "AI 文字提取失败，请重试";
+      feedbackState = { message, directoryUnavailable: false, repaired: false };
+      extracting = false;
+      render();
+    }
+  };
+
   const repairDirectory = async (action: "choose" | "desktop") => {
-    if (repairingDirectory || saving) {
+    if (repairingDirectory || saving || extracting) {
       return;
     }
     repairingDirectory = true;
@@ -643,6 +701,7 @@ export const mountScreenshot = (root: HTMLElement) => {
       void invoke("cancel_screenshot_task");
     }
   });
+  extractButton.addEventListener("click", () => void extractText());
   saveButton.addEventListener("click", () => void save());
   chooseDirectoryButton.addEventListener("click", () =>
     void repairDirectory("choose"),
@@ -652,7 +711,10 @@ export const mountScreenshot = (root: HTMLElement) => {
   );
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && (mode === "selecting" || mode === "dragging")) {
+    if (
+      event.key === "Escape" &&
+      (extracting || mode === "selecting" || mode === "dragging")
+    ) {
       event.preventDefault();
       void invoke("cancel_screenshot_task");
     }

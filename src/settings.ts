@@ -14,11 +14,18 @@ import type {
   PreferencesSavePayload,
   ScreenshotShortcutStatus,
   UserPreferences,
+  ToolPermissions,
+  PermissionLevel,
+  PermissionSnapshot,
+  SessionPermissionGrant,
 } from "./types";
 
 const timerMinMinutes = 1;
 const timerMaxMinutes = 180;
-type PreferencesPatch = Omit<Partial<UserPreferences>, "screenshot"> & { screenshot?: Partial<ScreenshotPreferences> };
+type PreferencesPatch = Omit<Partial<UserPreferences>, "screenshot" | "assistantToolPermissions"> & {
+  screenshot?: Partial<ScreenshotPreferences>;
+  assistantToolPermissions?: Partial<ToolPermissions>;
+};
 type AssistantLogOperation = "reading" | "saving" | "opening";
 
 interface AssistantLogStatus {
@@ -72,6 +79,22 @@ class SettingsController {
   private readonly assistantLogState = element("span", "cli-tool-state");
   private readonly assistantLogFeedback = element("p", "cli-tool-feedback error");
   private readonly assistantLogOpen = element("button", "ghost-button", "打开日志目录");
+  private assistantPromptLoaded = false;
+  private assistantPromptBusy = false;
+  private readonly assistantPromptInput = element("textarea", "settings-assistant-prompt-input");
+  private readonly assistantPromptFeedback = element("p", "cli-tool-feedback");
+  private readonly assistantPromptSave = element("button", "ghost-button", "保存");
+  private readonly assistantPromptReset = element("button", "ghost-button", "恢复默认");
+  private readonly permissionDefault = element("select", "settings-tool-permission");
+  private readonly permissionDirectories = element("div", "settings-permission-list");
+  private readonly permissionDirectoryForm = element("form", "settings-permission-add");
+  private readonly permissionDirectoryPath = element("input", "settings-permission-path-input");
+  private readonly permissionDirectoryLevel = element("select", "settings-tool-permission");
+  private readonly permissionRevoke = element("button", "ghost-button", "撤销全部会话授权");
+  private readonly permissionFeedback = element("p", "cli-tool-feedback");
+  private readonly permissionSessionList = element("div", "settings-permission-list");
+  private permissionSnapshot: PermissionSnapshot | null = null;
+  private permissionBusy = false;
   private readonly assistantPanel = this.buildAssistantPanel();
   private readonly shortcutRecorder = new ShortcutRecorder(async (recording) => {
     // Wait for earlier preference saves before temporarily changing registration.
@@ -96,6 +119,10 @@ class SettingsController {
     }).catch(() => {
       // The initial window route can still open the credential panel.
     });
+    await listen<PermissionSnapshot>("deskmon-assistant-permissions", ({ payload }) => this.acceptPermissionSnapshot(payload))
+      .catch(() => { /* Refresh on focus still recovers the current grants. */ });
+    void this.refreshPermissionSnapshot();
+    window.addEventListener("focus", () => void this.refreshPermissionSnapshot());
     this.bootstrap = await invoke<BootstrapPayload>("get_desktop_snapshot");
     this.customArea = this.bootstrap.settings.customActivityArea;
     this.render();
@@ -124,6 +151,12 @@ class SettingsController {
     const previousScrollTop =
       this.root.querySelector<HTMLElement>(".settings-content")?.scrollTop ?? 0;
     const settings = this.bootstrap.settings;
+    this.renderToolPermissions();
+    if (!this.assistantPromptLoaded) {
+      this.assistantPromptInput.value = settings.assistantSystemPrompt;
+      this.assistantPromptLoaded = true;
+    }
+    this.renderAssistantPromptState();
     this.root.replaceChildren();
 
     const shell = element("section", "settings-shell");
@@ -397,7 +430,10 @@ class SettingsController {
     form.append(label, this.assistantKeyInput, storage, actions);
     this.assistantKeyFeedback.setAttribute("role", "status");
     this.assistantKeyFeedback.hidden = true;
-    panel.append(header, form, this.assistantKeyFeedback, this.buildAssistantLogSettings());
+    panel.append(
+      header, form, this.assistantKeyFeedback,
+      this.buildAssistantPromptSettings(), this.buildToolPermissionSettings(), this.buildAssistantLogSettings(),
+    );
 
     this.assistantKeyInput.addEventListener("input", () => this.renderAssistantKeyState());
     form.addEventListener("submit", (event) => {
@@ -407,6 +443,212 @@ class SettingsController {
     this.assistantKeyClear.addEventListener("click", () => void this.updateAssistantKey(false));
     this.renderAssistantKeyState();
     return panel;
+  }
+
+  private buildAssistantPromptSettings(): HTMLElement {
+    const form = element("form", "settings-assistant-form");
+    const label = element("label", "field-label", "System Prompt");
+    label.htmlFor = "settings-assistant-prompt";
+    this.assistantPromptInput.id = label.htmlFor;
+    this.assistantPromptInput.rows = 6;
+    this.assistantPromptInput.spellcheck = false;
+    const description = element("p", "cli-tool-description", "保存后从下一轮对话生效。");
+    description.id = "settings-assistant-prompt-description";
+    this.assistantPromptInput.setAttribute("aria-describedby", description.id);
+    const actions = element("div", "screenshot-directory-actions settings-assistant-actions");
+    this.assistantPromptSave.type = "submit";
+    this.assistantPromptReset.type = "button";
+    actions.append(this.assistantPromptReset, this.assistantPromptSave);
+    this.assistantPromptFeedback.setAttribute("role", "status");
+    this.assistantPromptFeedback.hidden = true;
+    form.append(label, this.assistantPromptInput, description, actions, this.assistantPromptFeedback);
+    this.assistantPromptInput.addEventListener("input", () => {
+      this.assistantPromptFeedback.hidden = true;
+      this.renderAssistantPromptState();
+    });
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      void this.saveAssistantPrompt(false);
+    });
+    this.assistantPromptReset.addEventListener("click", () => void this.saveAssistantPrompt(true));
+    return form;
+  }
+
+  private fillPermissionLevels(select: HTMLSelectElement): void {
+    for (const [value, label] of [[0, "0 级 · 询问"], [1, "1 级 · 读取与搜索"], [2, "2 级 · 读写与删除"]] as const) {
+      const option = element("option", "", label);
+      option.value = String(value);
+      select.append(option);
+    }
+  }
+
+  private buildToolPermissionSettings(): HTMLElement {
+    const section = element("section", "settings-assistant-form");
+    section.append(element("h3", "field-label", "文件工具权限"),
+      element("p", "cli-tool-description", "等级以内自动执行，超出等级询问。2 级包含覆盖、清空内容及删除文件；目前提供读取、搜索和修改工具。"));
+    const row = element("div", "settings-tool-permission-row");
+    const label = element("label", "field-label", "全局默认等级");
+    this.permissionDefault.id = "permission-default-level";
+    label.htmlFor = this.permissionDefault.id;
+    this.fillPermissionLevels(this.permissionDefault);
+    this.permissionDefault.addEventListener("change", () => {
+      this.save({ assistantToolPermissions: { defaultLevel: Number(this.permissionDefault.value) as PermissionLevel } });
+    });
+    row.append(label, this.permissionDefault);
+    section.append(row, element("h4", "field-label", "目录规则"),
+      element("p", "cli-tool-description", "包含子目录，子目录规则优先于父目录。使用规范化后的真实路径匹配。"), this.permissionDirectories);
+    const form = this.permissionDirectoryForm;
+    this.permissionDirectoryPath.placeholder = "绝对目录路径或 ~/ 路径";
+    this.permissionDirectoryPath.setAttribute("aria-label", "授权目录路径");
+    this.fillPermissionLevels(this.permissionDirectoryLevel);
+    this.permissionDirectoryLevel.value = "1";
+    this.permissionDirectoryLevel.setAttribute("aria-label", "新增目录权限等级");
+    const choose = element("button", "ghost-button", "选择目录");
+    choose.type = "button";
+    choose.addEventListener("click", async () => {
+      choose.disabled = true;
+      try {
+        const path = await invoke<string | null>("assistant_choose_permission_directory");
+        if (path) this.permissionDirectoryPath.value = path;
+      } catch (error) { this.permissionFeedback.textContent = String(error); }
+      finally { choose.disabled = false; }
+    });
+    const add = element("button", "ghost-button", "添加规则");
+    add.type = "submit";
+    form.append(this.permissionDirectoryPath, choose, this.permissionDirectoryLevel, add);
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const path = this.permissionDirectoryPath.value.trim();
+      if (!path) { this.permissionFeedback.textContent = "请先选择或输入授权目录。"; return; }
+      const level = Number(this.permissionDirectoryLevel.value) as PermissionLevel;
+      void this.changePermissionDirectories(rules => [...rules, { path, level }], path);
+    });
+    this.permissionRevoke.type = "button";
+    this.permissionRevoke.addEventListener("click", () => void this.revokePermission());
+    this.permissionFeedback.setAttribute("role", "status");
+    section.append(form, element("h4", "field-label", "本会话授权"),
+      element("p", "cli-tool-description", "匹配的会话规则会覆盖持久设置，包括以较低等级覆盖。修改设置保留会话授权；新建对话或退出后清除。保存权限或撤销授权会停止当前回复。"),
+      this.permissionSessionList, this.permissionRevoke, this.permissionFeedback);
+    return section;
+  }
+
+  private async changePermissionDirectories(change: (rules: ToolPermissions["directories"]) => ToolPermissions["directories"], addedDraft?: string): Promise<void> {
+    if (this.permissionBusy) return;
+    this.permissionBusy = true;
+    this.renderToolPermissions();
+    try {
+      await this.saveQueue;
+      if (!this.bootstrap) return;
+      this.save({ assistantToolPermissions: { directories: change(this.bootstrap.settings.assistantToolPermissions.directories) } });
+      const saved = await this.saveQueue;
+      this.permissionFeedback.textContent = saved ? "目录规则已保存，会话授权保持有效。" : "目录规则保存失败，请检查路径。";
+      if (saved && addedDraft !== undefined && this.permissionDirectoryPath.value.trim() === addedDraft) {
+        this.permissionDirectoryPath.value = "";
+      }
+    } finally {
+      this.permissionBusy = false;
+      this.renderToolPermissions();
+    }
+  }
+
+  private renderToolPermissions(): void {
+    if (!this.bootstrap) return;
+    const rules = this.bootstrap.settings.assistantToolPermissions;
+    this.permissionDefault.value = String(rules.defaultLevel);
+    this.permissionDefault.disabled = this.permissionBusy;
+    this.permissionDirectoryForm.querySelectorAll("input, select, button").forEach(control => {
+      (control as HTMLInputElement | HTMLSelectElement | HTMLButtonElement).disabled = this.permissionBusy;
+    });
+    this.permissionDirectories.replaceChildren();
+    if (!rules.directories.length) this.permissionDirectories.append(element("p", "cli-tool-description", "未配置目录规则，使用全局默认等级。"));
+    for (const rule of rules.directories) {
+      const row = element("div", "settings-permission-rule");
+      const path = element("span", "settings-permission-path", rule.path);
+      const level = element("select", "settings-tool-permission");
+      this.fillPermissionLevels(level);
+      level.value = String(rule.level);
+      level.setAttribute("aria-label", `${rule.path} 权限等级`);
+      level.disabled = this.permissionBusy;
+      level.addEventListener("change", () => {
+        const selected = Number(level.value) as PermissionLevel;
+        void this.changePermissionDirectories(rules => rules.map(item => item.path === rule.path ? { ...item, level: selected } : item));
+      });
+      const remove = element("button", "ghost-button", "移除");
+      remove.type = "button";
+      remove.disabled = this.permissionBusy;
+      remove.addEventListener("click", () => void this.changePermissionDirectories(rules => rules.filter(item => item.path !== rule.path)));
+      row.append(path, level, remove);
+      this.permissionDirectories.append(row);
+    }
+    this.renderSessionPermissions();
+  }
+
+  private acceptPermissionSnapshot(snapshot: PermissionSnapshot): void {
+    if (this.permissionSnapshot && snapshot.revision <= this.permissionSnapshot.revision) return;
+    this.permissionSnapshot = snapshot;
+    this.renderSessionPermissions();
+  }
+
+  private async refreshPermissionSnapshot(): Promise<void> {
+    try { this.acceptPermissionSnapshot(await invoke<PermissionSnapshot>("assistant_session_permissions")); }
+    catch (error) { this.permissionFeedback.textContent = String(error); }
+  }
+
+  private renderSessionPermissions(): void {
+    const grants = this.permissionSnapshot?.grants ?? [];
+    this.permissionSessionList.replaceChildren();
+    if (!grants.length) this.permissionSessionList.append(element("p", "cli-tool-description", "暂无会话授权。"));
+    for (const grant of grants) {
+      const row = element("div", "settings-permission-rule");
+      row.append(element("span", "settings-permission-path", `${grant.kind === "file" ? "文件" : "目录"} · ${grant.path}`),
+        element("span", "cli-tool-description", `${grant.level} 级 · 覆盖持久设置`));
+      const remove = element("button", "ghost-button", "撤销");
+      remove.type = "button";
+      remove.disabled = this.permissionBusy;
+      remove.addEventListener("click", () => void this.revokePermission(grant));
+      row.append(remove);
+      this.permissionSessionList.append(row);
+    }
+    this.permissionRevoke.disabled = !grants.length || this.permissionBusy;
+  }
+
+  private async revokePermission(grant?: SessionPermissionGrant): Promise<void> {
+    if (this.permissionBusy) return;
+    this.permissionBusy = true;
+    this.renderToolPermissions();
+    try {
+      await this.saveQueue;
+      await invoke("assistant_revoke_permissions", { grantId: grant?.id ?? null });
+      await this.refreshPermissionSnapshot();
+      this.permissionFeedback.textContent = grant ? "该会话授权已撤销，重新按其余规则判断。" : "全部会话授权已撤销。";
+    } catch (error) { this.permissionFeedback.textContent = String(error); }
+    finally { this.permissionBusy = false; this.renderToolPermissions(); }
+  }
+
+  private renderAssistantPromptState(): void {
+    this.assistantPromptInput.disabled = this.assistantPromptBusy;
+    this.assistantPromptSave.disabled = !this.bootstrap || this.assistantPromptBusy ||
+      this.assistantPromptInput.value === this.bootstrap.settings.assistantSystemPrompt;
+    this.assistantPromptReset.disabled = !this.bootstrap || this.assistantPromptBusy;
+    this.assistantPromptSave.textContent = this.assistantPromptBusy ? "保存中…" : "保存";
+  }
+
+  private async saveAssistantPrompt(reset: boolean): Promise<void> {
+    if (!this.bootstrap || this.assistantPromptBusy) return;
+    this.assistantPromptBusy = true;
+    this.renderAssistantPromptState();
+    this.save({ assistantSystemPrompt: reset ? null : this.assistantPromptInput.value });
+    const saved = await this.saveQueue;
+    this.assistantPromptBusy = false;
+    if (saved) {
+      this.assistantPromptInput.value = saved.settings.assistantSystemPrompt;
+    }
+    this.assistantPromptFeedback.textContent = saved
+      ? (reset ? "已恢复默认，下一轮对话生效。" : "已保存，下一轮对话生效。")
+      : "保存失败，请重试。";
+    this.assistantPromptFeedback.classList.toggle("error", !saved);
+    this.assistantPromptFeedback.hidden = false;
+    this.renderAssistantPromptState();
   }
 
   private buildAssistantLogSettings(): HTMLElement {

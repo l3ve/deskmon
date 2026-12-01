@@ -1,25 +1,34 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Local;
+use image::{
+    codecs::{png::PngDecoder, webp::WebPEncoder},
+    ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageResult,
+};
 use rand::random;
 use std::{
     fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{Cursor, ErrorKind, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
 };
+use tokio_util::sync::CancellationToken;
 
 const SCREENSHOT_PREFIX: &str = "Deskmon";
 const CACHE_PREFIX: &str = "deskmon-screenshot-session-";
 const LEGACY_CACHE_PREFIX: &str = ".deskmon-screenshot-session-";
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_ENCODED_PNG_BYTES: usize = 192 * 1024 * 1024;
+// DeepSeek's limit for a single inline image.
+const MAX_RECOGNITION_IMAGE_SIDE: u32 = 8192;
+const MAX_RECOGNITION_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct ScreenshotTaskState {
     active: bool,
     owner_label: Option<String>,
-    captured_at: Option<String>,
+    capture: Option<Arc<CapturedPng>>,
+    recognition: Option<CancellationToken>,
 }
 
 #[derive(Clone, Default)]
@@ -35,11 +44,7 @@ impl ScreenshotCoordinator {
         if state.active {
             return false;
         }
-        *state = ScreenshotTaskState {
-            active: true,
-            owner_label: None,
-            captured_at: None,
-        };
+        state.active = true;
         true
     }
 
@@ -47,7 +52,7 @@ impl ScreenshotCoordinator {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        if !state.active || state.captured_at.is_some() {
+        if !state.active || state.capture.is_some() {
             return false;
         }
         match state.owner_label.as_deref() {
@@ -63,10 +68,7 @@ impl ScreenshotCoordinator {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if state.active
-            && state.captured_at.is_none()
-            && state.owner_label.as_deref() == Some(label)
-        {
+        if state.active && state.capture.is_none() && state.owner_label.as_deref() == Some(label) {
             state.owner_label = None;
         }
     }
@@ -78,7 +80,11 @@ impl ScreenshotCoordinator {
             .unwrap_or(false)
     }
 
-    pub(crate) fn mark_captured(&self, label: &str, captured_at: String) -> Result<(), String> {
+    pub(crate) fn mark_captured(
+        &self,
+        label: &str,
+        capture: Arc<CapturedPng>,
+    ) -> Result<(), String> {
         let mut state = self
             .state
             .lock()
@@ -86,7 +92,7 @@ impl ScreenshotCoordinator {
         if !state.active || state.owner_label.as_deref() != Some(label) {
             return Err("截图任务已结束".into());
         }
-        state.captured_at = Some(captured_at);
+        state.capture = Some(capture);
         Ok(())
     }
 
@@ -95,7 +101,47 @@ impl ScreenshotCoordinator {
             .lock()
             .ok()
             .filter(|state| state.active)
-            .and_then(|state| state.captured_at.clone())
+            .and_then(|state| {
+                state
+                    .capture
+                    .as_ref()
+                    .map(|capture| capture.captured_at.clone())
+            })
+    }
+
+    pub(crate) fn begin_recognition(
+        &self,
+        label: &str,
+        capture_id: &str,
+    ) -> Result<ScreenshotRecognition, String> {
+        let mut state = self.state.lock().map_err(|_| "无法读取截图会话")?;
+        let capture = state
+            .capture
+            .as_ref()
+            .filter(|capture| {
+                state.active
+                    && state.owner_label.as_deref() == Some(label)
+                    && capture.id == capture_id
+            })
+            .cloned()
+            .ok_or("截图选区已失效")?;
+        if state.recognition.is_some() {
+            return Err("正在提取截图文字".into());
+        }
+        let cancel = CancellationToken::new();
+        state.recognition = Some(cancel.clone());
+        Ok(ScreenshotRecognition {
+            coordinator: self.clone(),
+            capture,
+            cancel,
+        })
+    }
+
+    pub(crate) fn is_recognizing_owner(&self, label: &str) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.recognition.is_some() && state.owner_label.as_deref() == Some(label))
+            .unwrap_or(false)
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -104,7 +150,44 @@ impl ScreenshotCoordinator {
 
     pub(crate) fn finish(&self) {
         if let Ok(mut state) = self.state.lock() {
+            if let Some(cancel) = state.recognition.take() {
+                cancel.cancel();
+            }
             *state = ScreenshotTaskState::default();
+        }
+    }
+}
+
+pub(crate) struct ScreenshotRecognition {
+    coordinator: ScreenshotCoordinator,
+    pub(crate) capture: Arc<CapturedPng>,
+    cancel: CancellationToken,
+}
+
+impl ScreenshotRecognition {
+    pub(crate) fn cancellation(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    pub(crate) fn commit(&self, copy: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let _state = self
+            .coordinator
+            .state
+            .lock()
+            .map_err(|_| "无法读取截图会话")?;
+        if self.cancel.is_cancelled() {
+            return Err("截图选区已失效".into());
+        }
+        copy()
+    }
+}
+
+impl Drop for ScreenshotRecognition {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.coordinator.state.lock() {
+            if !self.cancel.is_cancelled() {
+                state.recognition = None;
+            }
         }
     }
 }
@@ -148,6 +231,7 @@ pub(crate) fn logical_capture_region(
 
 #[derive(Debug)]
 pub(crate) struct CapturedPng {
+    pub(crate) id: String,
     pub(crate) bytes: Vec<u8>,
     pub(crate) pixel_width: u32,
     pub(crate) pixel_height: u32,
@@ -157,6 +241,65 @@ pub(crate) struct CapturedPng {
 impl CapturedPng {
     pub(crate) fn data_url(&self) -> String {
         format!("data:image/png;base64,{}", STANDARD.encode(&self.bytes))
+    }
+
+    pub(crate) fn recognition_data_url(&self) -> Result<String, String> {
+        if self.pixel_width.max(self.pixel_height) > MAX_RECOGNITION_IMAGE_SIDE {
+            return Err("截图尺寸超过 DeepSeek 限制，请缩小选区后重试".into());
+        }
+        let webp = lossless_webp(&self.bytes).ok().flatten();
+        let (mime, bytes) = match webp.as_deref() {
+            Some(bytes) if bytes.len() < self.bytes.len() => ("image/webp", bytes),
+            _ => ("image/png", self.bytes.as_slice()),
+        };
+        if bytes.len() > MAX_RECOGNITION_IMAGE_BYTES {
+            return Err("截图文件超过 DeepSeek 限制，请缩小选区后重试".into());
+        }
+        Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+    }
+}
+
+fn lossless_webp(png: &[u8]) -> ImageResult<Option<Vec<u8>>> {
+    let mut decoder = PngDecoder::new(Cursor::new(png))?;
+    if !matches!(decoder.color_type(), ColorType::Rgb8 | ColorType::Rgba8) {
+        return Ok(None);
+    }
+
+    let profile = decoder.icc_profile()?;
+    let image = DynamicImage::from_decoder(decoder)?;
+    let mut webp = Vec::new();
+    let mut encoder = WebPEncoder::new_lossless(&mut webp);
+    if let Some(profile) = profile {
+        encoder
+            .set_icc_profile(profile)
+            .map_err(image::ImageError::Unsupported)?;
+    }
+    encoder.write_image(
+        image.as_bytes(),
+        image.width(),
+        image.height(),
+        image.color().into(),
+    )?;
+    Ok(Some(webp))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn write_recognized_text(
+    board: &objc2_app_kit::NSPasteboard,
+    text: &str,
+) -> Result<(), String> {
+    use objc2_app_kit::NSPasteboardTypeString;
+    use objc2_foundation::{NSArray, NSString};
+
+    let string = NSString::from_str(text);
+    let text_type = unsafe { NSPasteboardTypeString };
+    let types = NSArray::from_slice(&[text_type]);
+    // Prepare the value before assuming ownership. A failed setString means another owner won.
+    unsafe { board.declareTypes_owner(&types, None) };
+    if board.setString_forType(&string, text_type) {
+        Ok(())
+    } else {
+        Err("剪贴板已被其他应用更新，请重试".into())
     }
 }
 
@@ -205,6 +348,7 @@ pub(crate) fn capture_region(
             match fs::read(&cache_path) {
                 Ok(bytes) => png_dimensions(&bytes)
                     .map(|(pixel_width, pixel_height)| CapturedPng {
+                        id: format!("{:032x}", random::<u128>()),
                         bytes,
                         pixel_width,
                         pixel_height,
@@ -383,7 +527,16 @@ mod tests {
         coordinator.release_selection("screenshot-0");
         assert!(coordinator.claim_selection("screenshot-1"));
         coordinator
-            .mark_captured("screenshot-1", "2026-07-15_12-34-56".into())
+            .mark_captured(
+                "screenshot-1",
+                Arc::new(CapturedPng {
+                    id: "captured-selection".into(),
+                    bytes: tiny_png(10, 10),
+                    pixel_width: 10,
+                    pixel_height: 10,
+                    captured_at: "2026-07-15_12-34-56".into(),
+                }),
+            )
             .expect("owner should mark capture");
         assert_eq!(
             coordinator.captured_at().as_deref(),
@@ -392,6 +545,106 @@ mod tests {
         coordinator.finish();
         assert!(!coordinator.is_active());
         assert!(coordinator.try_begin());
+    }
+
+    #[test]
+    fn cancelled_recognition_cannot_copy_into_a_new_selection_with_the_same_window_label() {
+        let coordinator = ScreenshotCoordinator::default();
+        let label = "screenshot-0";
+        let begin = |id: &str| {
+            assert!(coordinator.try_begin());
+            assert!(coordinator.claim_selection(label));
+            coordinator
+                .mark_captured(
+                    label,
+                    Arc::new(CapturedPng {
+                        id: id.into(),
+                        bytes: tiny_png(10, 10),
+                        pixel_width: 10,
+                        pixel_height: 10,
+                        captured_at: "2026-12-01_10-00-00".into(),
+                    }),
+                )
+                .unwrap();
+        };
+        begin("first");
+        assert!(!coordinator.is_recognizing_owner(label));
+        let stale = coordinator.begin_recognition(label, "first").unwrap();
+        assert!(coordinator.is_recognizing_owner(label));
+        assert!(!coordinator.is_recognizing_owner("screenshot-1"));
+        assert!(coordinator.begin_recognition(label, "first").is_err());
+        coordinator.finish();
+        assert!(!coordinator.is_recognizing_owner(label));
+        begin("second");
+        assert!(coordinator.begin_recognition(label, "first").is_err());
+        let current = coordinator.begin_recognition(label, "second").unwrap();
+        assert!(stale.cancellation().is_cancelled());
+        assert!(stale
+            .commit(|| panic!("a discarded selection must not write"))
+            .is_err());
+        drop(stale);
+        assert!(coordinator.begin_recognition(label, "second").is_err());
+        current.commit(|| Ok(())).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn writes_plain_text_with_whitespace_to_a_private_pasteboard() {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        let text = "  第一行\n    第二行\n";
+        write_recognized_text(&board, text).unwrap();
+        let actual = board
+            .stringForType(unsafe { NSPasteboardTypeString })
+            .map(|s| s.to_string());
+        board.clearContents();
+        assert_eq!(actual.as_deref(), Some(text));
+    }
+
+    #[test]
+    fn upload_uses_smaller_lossless_webp_and_falls_back_to_png() {
+        use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder, ImageFormat};
+
+        for (color, pixels, expected_format) in [
+            (
+                ExtendedColorType::Rgb8,
+                [30, 60, 90].repeat(128 * 64),
+                ImageFormat::WebP,
+            ),
+            (
+                ExtendedColorType::L16,
+                1234_u16.to_ne_bytes().repeat(128 * 64),
+                ImageFormat::Png,
+            ),
+        ] {
+            let (width, height) = (128, 64);
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png)
+                .write_image(&pixels, width, height, color)
+                .unwrap();
+            let capture = CapturedPng {
+                id: "encoding-fixture".into(),
+                bytes: png,
+                pixel_width: width,
+                pixel_height: height,
+                captured_at: String::new(),
+            };
+            let url = capture.recognition_data_url().unwrap();
+            let (prefix, data) = url.split_once(',').unwrap();
+            let encoded = STANDARD.decode(data).unwrap();
+            assert_eq!(
+                prefix,
+                format!("data:{};base64", expected_format.to_mime_type())
+            );
+            assert_eq!(image::guess_format(&encoded).unwrap(), expected_format);
+            let decoded = image::load_from_memory(&encoded).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (width, height));
+            assert_eq!(decoded.as_bytes(), pixels);
+            if expected_format == ImageFormat::WebP {
+                assert!(encoded.len() < capture.bytes.len());
+            }
+        }
     }
 
     #[test]

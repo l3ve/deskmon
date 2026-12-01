@@ -1,5 +1,7 @@
 # Deskmon AI 对话
 
+文件工具权限、审批和撤销规则见 [PRD 013](../../prds/013-ai-file-tool-permissions.md)。
+
 ## 目标
 
 在 Deskmon 内用中文与 DeepSeek 进行多轮对话。
