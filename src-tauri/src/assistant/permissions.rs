@@ -152,17 +152,35 @@ pub(crate) struct SessionGrant {
     pub(crate) kind: ScopeKind,
     pub(crate) level: PermissionLevel,
 }
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ApprovalCard {
-    pub(super) id: u64,
+// The authorization contract contains capabilities and resources only.
+// New resource categories extend this enum without changing authorize_tool.
+#[derive(Clone, Debug)]
+pub(super) enum PermissionRequirement {
+    File { path: PathBuf, access: FileAccess },
+}
+impl PermissionRequirement {
+    pub(super) fn session_directories(&self) -> Vec<PathBuf> {
+        match self {
+            Self::File { path, .. } => path.ancestors().skip(1).map(Path::to_path_buf).collect(),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub(super) struct PermissionRequest<R = PermissionRequirement> {
+    pub(super) invocation_id: String,
     pub(super) tool_name: String,
-    pub(super) path: PathBuf,
-    pub(super) old_text: Option<String>,
-    pub(super) new_text: Option<String>,
-    #[serde(rename = "requiredLevel")]
-    required_access: FileAccess,
-    pub(super) directories: Vec<PathBuf>,
+    pub(super) requirement: R,
+}
+#[derive(Clone, Debug)]
+pub(super) struct PendingAuthorization {
+    pub(super) id: u64,
+    pub(super) turn_id: u64,
+    pub(super) request: PermissionRequest,
+}
+// The policy result is independent of tool execution and approval presentation.
+pub(super) struct Authorization {
+    pub(super) validity: CancellationToken,
+    pub(super) decision: Option<oneshot::Receiver<bool>>,
 }
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -179,8 +197,7 @@ pub(super) enum Check {
     Deny,
 }
 struct PendingApproval {
-    card: ApprovalCard,
-    turn_id: u64,
+    authorization: PendingAuthorization,
     sender: oneshot::Sender<bool>,
 }
 #[derive(Default)]
@@ -194,7 +211,35 @@ pub(super) struct Permissions {
     revision_cancel: CancellationToken,
 }
 impl Permissions {
+    pub(super) fn authorize(
+        &mut self,
+        turn: u64,
+        request: PermissionRequest,
+        settings: &ToolPermissions,
+    ) -> Result<Authorization, String> {
+        let decision = match self.check(turn, &request.requirement, settings) {
+            Check::Deny => return Err("本轮已拒绝该工具操作，请按用户决定继续".into()),
+            Check::Allow => None,
+            Check::Ask => Some(self.request(turn, request)),
+        };
+        Ok(Authorization {
+            validity: self.revision_cancel(),
+            decision,
+        })
+    }
     pub(super) fn check(
+        &self,
+        turn: u64,
+        requirement: &PermissionRequirement,
+        settings: &ToolPermissions,
+    ) -> Check {
+        match requirement {
+            PermissionRequirement::File { path, access } => {
+                self.check_file(turn, *access, path, settings)
+            }
+        }
+    }
+    fn check_file(
         &self,
         turn: u64,
         access: FileAccess,
@@ -233,8 +278,8 @@ impl Permissions {
     pub(super) fn grants_revision(&self) -> u64 {
         self.grants_revision
     }
-    pub(super) fn snapshot(&self) -> Option<ApprovalCard> {
-        self.pending.as_ref().map(|p| p.card.clone())
+    pub(super) fn pending(&self) -> Option<PendingAuthorization> {
+        self.pending.as_ref().map(|p| p.authorization.clone())
     }
     pub(super) fn cancel_pending(&mut self) {
         self.pending = None;
@@ -269,31 +314,21 @@ impl Permissions {
         self.revision_cancel.clone()
     }
     pub(super) fn pending_turn(&self) -> Option<u64> {
-        self.pending.as_ref().map(|p| p.turn_id)
+        self.pending.as_ref().map(|p| p.authorization.turn_id)
     }
     pub(super) fn request(
         &mut self,
         turn_id: u64,
-        access: FileAccess,
-        tool_name: &str,
-        path: PathBuf,
-        old_text: Option<String>,
-        new_text: Option<String>,
+        request: PermissionRequest,
     ) -> oneshot::Receiver<bool> {
         self.next_id += 1;
-        let directories = path.ancestors().skip(1).map(Path::to_path_buf).collect();
         let (sender, receiver) = oneshot::channel();
         self.pending = Some(PendingApproval {
-            card: ApprovalCard {
+            authorization: PendingAuthorization {
                 id: self.next_id,
-                tool_name: tool_name.into(),
-                path,
-                old_text,
-                new_text,
-                required_access: access,
-                directories,
+                turn_id,
+                request,
             },
-            turn_id,
             sender,
         });
         receiver
@@ -307,20 +342,26 @@ impl Permissions {
         let pending = self
             .pending
             .as_ref()
-            .filter(|p| p.card.id == id)
+            .filter(|p| p.authorization.id == id)
             .ok_or("这条授权请求已失效")?;
+        let PermissionRequirement::File { path, access } =
+            &pending.authorization.request.requirement;
+        let access = *access;
+        let path = path.clone();
         let grant = match decision {
-            ApprovalDecision::SessionFile => Some((pending.card.path.clone(), ScopeKind::File)),
+            ApprovalDecision::SessionFile => Some((path.clone(), ScopeKind::File)),
             ApprovalDecision::SessionDirectory => {
                 let directory = directory
-                    .filter(|path| {
+                    .filter(|candidate| {
                         pending
-                            .card
-                            .directories
+                            .authorization
+                            .request
+                            .requirement
+                            .session_directories()
                             .iter()
-                            .any(|candidate| candidate == path)
+                            .any(|ancestor| ancestor == *candidate)
                     })
-                    .ok_or("请选择授权卡片中列出的文件所在目录")?;
+                    .ok_or("请选择文件所在的上级目录")?;
                 Some((directory.to_owned(), ScopeKind::Directory))
             }
             _ => None,
@@ -331,14 +372,11 @@ impl Permissions {
             .send(!matches!(decision, ApprovalDecision::Deny))
             .map_err(|_| "这条授权请求已失效")?;
         if matches!(decision, ApprovalDecision::Deny) {
-            self.denied.insert((
-                pending.turn_id,
-                pending.card.required_access,
-                pending.card.path,
-            ));
+            self.denied
+                .insert((pending.authorization.turn_id, access, path));
         }
         if let Some((path, kind)) = grant {
-            let level = PermissionLevel::from(pending.card.required_access);
+            let level = PermissionLevel::from(access);
             if let Some(existing) = self
                 .grants
                 .iter_mut()
@@ -366,6 +404,16 @@ mod tests {
         FileAccess::{Read, Write},
         *,
     };
+    fn file_request(access: FileAccess, path: &str) -> PermissionRequest {
+        PermissionRequest {
+            invocation_id: "call_test".into(),
+            tool_name: "file operation".into(),
+            requirement: PermissionRequirement::File {
+                path: path.into(),
+                access,
+            },
+        }
+    }
     fn policy(level: u8, directories: &[(&str, u8)]) -> ToolPermissions {
         serde_json::from_value(serde_json::json!({
             "defaultLevel":level,
@@ -373,8 +421,8 @@ mod tests {
         })).unwrap()
     }
     fn grant(state: &mut Permissions, access: FileAccess, path: &str, directory: Option<&str>) {
-        let receiver = state.request(1, access, "file operation", path.into(), None, None);
-        let id = state.snapshot().unwrap().id;
+        let receiver = state.request(1, file_request(access, path));
+        let id = state.pending().unwrap().id;
         state
             .resolve(
                 id,
@@ -390,6 +438,27 @@ mod tests {
     }
 
     #[test]
+    fn authorization_provides_allow_ask_and_deny_without_execution_or_ui_dependencies() {
+        let mut state = Permissions::default();
+        let allowed = state
+            .authorize(1, file_request(Read, "/project/a"), &policy(1, &[]))
+            .unwrap();
+        assert!(allowed.decision.is_none());
+        assert!(!allowed.validity.is_cancelled());
+        let pending = state
+            .authorize(2, file_request(Write, "/project/a"), &policy(0, &[]))
+            .unwrap();
+        let id = state.pending().unwrap().id;
+        state.resolve(id, ApprovalDecision::Deny, None).unwrap();
+        assert!(!pending.decision.unwrap().blocking_recv().unwrap());
+        assert!(state
+            .authorize(2, file_request(Write, "/project/a"), &policy(2, &[]))
+            .is_err());
+        state.invalidate();
+        assert!(allowed.validity.is_cancelled());
+    }
+
+    #[test]
     fn approval_and_grant_use_declared_access_regardless_of_display_name() {
         let path = Path::new("/project/a");
         for (access, expected_level, wire_level) in [
@@ -398,20 +467,29 @@ mod tests {
         ] {
             let mut state = Permissions::default();
             let policy = ToolPermissions::default();
-            assert_eq!(state.check(1, access, path, &policy), Check::Ask);
+            assert_eq!(state.check_file(1, access, path, &policy), Check::Ask);
 
-            let receiver = state.request(1, access, "inspect_notes", path.into(), None, None);
-            let card = state.snapshot().unwrap();
-            let payload = serde_json::to_value(&card).unwrap();
-            assert_eq!(payload["toolName"], "inspect_notes");
-            assert_eq!(payload["requiredLevel"], wire_level);
+            let receiver = state.request(
+                1,
+                PermissionRequest {
+                    tool_name: "inspect_notes".into(),
+                    ..file_request(access, path.to_str().unwrap())
+                },
+            );
+            let card = state.pending().unwrap();
+            assert_eq!(card.request.tool_name, "inspect_notes");
+            assert_eq!(u8::from(PermissionLevel::from(access)), wire_level);
+            assert_eq!(
+                state.check(1, &card.request.requirement, &policy),
+                Check::Ask
+            );
             state
                 .resolve(card.id, ApprovalDecision::SessionFile, None)
                 .unwrap();
 
             assert!(receiver.blocking_recv().unwrap());
             assert_eq!(state.grants()[0].level, expected_level);
-            assert_eq!(state.check(2, access, path, &policy), Check::Allow);
+            assert_eq!(state.check_file(2, access, path, &policy), Check::Allow);
         }
     }
     #[test]
@@ -422,7 +500,7 @@ mod tests {
             serde_json::from_str(r#"{"readFile":"allow","editFile":"deny"}"#).unwrap(),
         ] {
             assert_eq!(
-                state.check(1, Read, Path::new("/project/a"), &settings),
+                state.check_file(1, Read, Path::new("/project/a"), &settings),
                 Check::Ask
             );
         }
@@ -433,19 +511,19 @@ mod tests {
         let state = Permissions::default();
         let settings = policy(1, &[("/project", 2), ("/project/data", 0)]);
         assert_eq!(
-            state.check(1, Write, Path::new("/project/a"), &settings),
+            state.check_file(1, Write, Path::new("/project/a"), &settings),
             Check::Allow
         );
         assert_eq!(
-            state.check(1, Read, Path::new("/project/data/a"), &settings),
+            state.check_file(1, Read, Path::new("/project/data/a"), &settings),
             Check::Ask
         );
         assert_eq!(
-            state.check(1, Write, Path::new("/project-other/a"), &settings),
+            state.check_file(1, Write, Path::new("/project-other/a"), &settings),
             Check::Ask
         );
         assert_eq!(
-            state.check(1, Read, Path::new("/other/a"), &settings),
+            state.check_file(1, Read, Path::new("/other/a"), &settings),
             Check::Allow
         );
     }
@@ -456,19 +534,19 @@ mod tests {
         grant(&mut state, Read, "/project/data/a", Some("/project/data"));
         grant(&mut state, Write, "/project/data/special", None);
         assert_eq!(
-            state.check(2, Write, Path::new("/project/a"), &policy(0, &[])),
+            state.check_file(2, Write, Path::new("/project/a"), &policy(0, &[])),
             Check::Allow
         );
         assert_eq!(
-            state.check(2, Write, Path::new("/project/data/a"), &policy(2, &[])),
+            state.check_file(2, Write, Path::new("/project/data/a"), &policy(2, &[])),
             Check::Ask
         );
         assert_eq!(
-            state.check(2, Read, Path::new("/project/data/a"), &policy(0, &[])),
+            state.check_file(2, Read, Path::new("/project/data/a"), &policy(0, &[])),
             Check::Allow
         );
         assert_eq!(
-            state.check(
+            state.check_file(
                 2,
                 Write,
                 Path::new("/project/data/special"),
@@ -477,37 +555,37 @@ mod tests {
             Check::Allow
         );
         assert_eq!(
-            state.check(2, Read, Path::new("/project-other/a"), &policy(0, &[])),
+            state.check_file(2, Read, Path::new("/project-other/a"), &policy(0, &[])),
             Check::Ask
         );
     }
     #[test]
     fn rejection_is_scoped_to_access_turn_and_path_and_once_does_not_grant() {
         let mut state = Permissions::default();
-        let rx = state.request(3, Read, "file operation", "/project/a".into(), None, None);
+        let rx = state.request(3, file_request(Read, "/project/a"));
         state
-            .resolve(state.snapshot().unwrap().id, ApprovalDecision::Deny, None)
+            .resolve(state.pending().unwrap().id, ApprovalDecision::Deny, None)
             .unwrap();
         assert!(!rx.blocking_recv().unwrap());
         assert_eq!(
-            state.check(3, Read, Path::new("/project/a"), &policy(2, &[])),
+            state.check_file(3, Read, Path::new("/project/a"), &policy(2, &[])),
             Check::Deny
         );
         assert_eq!(
-            state.check(4, Read, Path::new("/project/a"), &policy(2, &[])),
+            state.check_file(4, Read, Path::new("/project/a"), &policy(2, &[])),
             Check::Allow
         );
         assert_eq!(
-            state.check(3, Write, Path::new("/project/a"), &policy(2, &[])),
+            state.check_file(3, Write, Path::new("/project/a"), &policy(2, &[])),
             Check::Allow
         );
         assert_eq!(
-            state.check(3, Read, Path::new("/project/b"), &policy(2, &[])),
+            state.check_file(3, Read, Path::new("/project/b"), &policy(2, &[])),
             Check::Allow
         );
-        let rx = state.request(4, Write, "file operation", "/project/a".into(), None, None);
+        let rx = state.request(4, file_request(Write, "/project/a"));
         state
-            .resolve(state.snapshot().unwrap().id, ApprovalDecision::Once, None)
+            .resolve(state.pending().unwrap().id, ApprovalDecision::Once, None)
             .unwrap();
         assert!(rx.blocking_recv().unwrap());
         assert!(state.grants().is_empty());
@@ -519,19 +597,19 @@ mod tests {
         grant(&mut state, Write, "/project/b", None);
         let removed = state.grants()[0].id;
         let token = state.revision_cancel();
-        let rx = state.request(2, Read, "file operation", "/project/c".into(), None, None);
-        let card = state.snapshot().unwrap().id;
+        let rx = state.request(2, file_request(Read, "/project/c"));
+        let card = state.pending().unwrap().id;
         state.revoke(Some(removed)).unwrap();
         assert!(token.is_cancelled());
         assert!(rx.blocking_recv().is_err());
         assert!(state.resolve(card, ApprovalDecision::Once, None).is_err());
         assert_eq!(state.grants().len(), 1);
         assert_eq!(
-            state.check(3, Read, Path::new("/project/a"), &policy(0, &[])),
+            state.check_file(3, Read, Path::new("/project/a"), &policy(0, &[])),
             Check::Ask
         );
         assert_eq!(
-            state.check(3, Write, Path::new("/project/b"), &policy(0, &[])),
+            state.check_file(3, Write, Path::new("/project/b"), &policy(0, &[])),
             Check::Allow
         );
         state.clear();
@@ -547,22 +625,15 @@ mod tests {
         state.invalidate();
         assert!(token.is_cancelled());
         assert_eq!(
-            state.check(2, Write, Path::new("/project/a"), &policy(2, &[])),
+            state.check_file(2, Write, Path::new("/project/a"), &policy(2, &[])),
             Check::Ask
         );
     }
     #[test]
     fn directory_approval_must_select_an_actual_ancestor_from_the_card() {
         let mut state = Permissions::default();
-        let rx = state.request(
-            1,
-            Write,
-            "file operation",
-            "/project/a".into(),
-            Some("old".into()),
-            Some("new".into()),
-        );
-        let card = state.snapshot().unwrap();
+        let rx = state.request(1, file_request(Write, "/project/a"));
+        let card = state.pending().unwrap();
         assert!(state
             .resolve(
                 card.id,

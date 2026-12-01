@@ -29,8 +29,10 @@
 - `src-tauri/src/model/deepseek.rs`: DeepSeek 专属模型、端点、请求字段、图片限制及旧钥匙串标识。
 - `src-tauri/src/model/chat_transport.rs`: 通用兼容端点适配器及可复用的 HTTP/SSE 编解码。
 - `src-tauri/src/model/credential.rs`: 按适配器提供的条目标识读写 macOS 钥匙串。
-- `src-tauri/src/assistant/tools.rs`: AI 工具定义、操作准备、固定文件句柄、读取/搜索/精确替换和取消提交门闩。
-- `src-tauri/src/assistant/permissions.rs`: 权限等级、目录规则、文件/目录会话授权、审批卡片与逐条撤销。
+- `src-tauri/src/assistant/tools/mod.rs`: Tool/PreparedOperation/Registry 通用接口、权限请求包装、统一授权与异步执行、取消提交门闩。
+- `src-tauri/src/assistant/tools/files.rs`: 文件工具的 schema/参数、File 权限声明、路径与版本准备、授权后的读取/搜索/精确替换。
+- `src-tauri/src/assistant/permissions.rs`: 通用请求、资源规则与状态；authorize 返回 Authorization（有效期和可选审批结果），等级/范围与逐条撤销。
+- `src-tauri/src/assistant/approval.rs`: 审批预览缓存与前端卡片组装，按轮次和工具调用 ID 关联；展示数据不进入权限模块。
 - `src-tauri/src/assistant/trace.rs`: 本地 AI 对话 JSONL 日志，负责事件关联、凭据脱敏和私有目录写入。
 - `src/assistant.ts`: AI 对话窗口、输入和流式回复呈现。
 - `src-tauri/vendor/global-hotkey/README.deskmon.md`: global-hotkey 0.8 的 macOS 独占注册上游修复来源及升级移除条件。
@@ -150,9 +152,13 @@
 - AI 回复结束后显示本轮各次模型请求的 total_tokens 合计。缓存命中包含在输入 token 内。统计缺失或中断时显示用量未返回。
 - 文件工具的 path 为绝对路径或 ~/ 路径。执行权限以规范化后的实际文件授权为准，取代本轮消息文字匹配。读取与搜索共享单文件会话授权。
 - 文件权限等级：0 全部询问（默认）、1 自动读取搜索、2 自动读写删除；仅提供 read/search/edit，本轮不新增创建或删除工具。持久设置为 defaultLevel + directories，旧 ask/allow/deny 配置迁移为默认 0。
-- 文件工具通过 `PreparedAction` 声明 `FileAccess`。权限检查、审批及同轮拒绝使用这一枚举，工具名作为审批卡片的展示数据。
+- complete_turn 的工具回调仅传 calls 与 cancel，不透传 home 等具体工具依赖。文件工具内部仅在 ~/ 路径时调用主目录解析器，使用与 Tauri 相同的 dirs 库；测试在文件实现内注入解析器，不修改进程 HOME。
+- 工具执行用例归 tools/mod.rs：execute_call 必经 authorize_tool；Registry、PreparedInvocation 与具体操作不向对话模块暴露。permissions.rs 解释规则，对话模块仅桥接会话/设置/预览。集成测试也走统一入口。
+- 具体 PreparedOperation 返回自身权限需求 R 与独立预览；通用 PreparedInvocation 只包装 PermissionRequest<R> 的身份和需求，不构造 File。默认 R 为当前生产 PermissionRequirement，已有策略为 File；新增资源类型时补充对应策略与展示。无路径测试工具只用于验证通用链路，不注册到生产。
+- `approval.rs` 按 turn_id + invocation_id 将预览与 PendingAuthorization 组装为卡片；执行结束移除对应预览，停止/重置/撤销/修改设置清理预览。前端旧字段仅由展示层输出。
+- 通用执行器只负责注册查找、准备、授权和执行，不规定具体参数/资源字段。文件实现的 prepare 只解析参数、真实路径及元数据；正文在授权后读取，并校验设备/inode、大小、mtime 与 ctime，提交前复核正文。变更检测精度依赖文件系统。
 - 会话文件/目录规则严格覆盖持久设置，包括低等级覆盖高等级；同层文件优先于目录、最深目录优先。规则按路径分量匹配，目录包含子目录。
-- 停止回复取消待审批；新对话/退出清除会话授权；修改设置保留会话规则但停止当前回复。授权列表支持单条/全部撤销，撤销后按剩余规则重算。审批 ID 和授权 ID 单调递增，修改审批绑定文件句柄与原始正文。
+- 停止回复取消待审批；新对话/退出清除会话授权；修改设置保留会话规则但停止当前回复。授权列表支持单条/全部撤销，撤销后按剩余规则重算。审批 ID 和授权 ID 单调递增，审批绑定实际路径与文件元数据版本；修改正文快照在授权后读取，提交前复核。
 - 持久目录只在新增时规范化到真实路径，保留项不能再次 canonicalize，防止目录被替换为符号链接后无关保存把授权迁移到其他目标。缺失目录仍可移除。
 - 异常持久权限字段单独回退至默认 0，不重置无关设置；命令 patch 严格校验等级、新目录和重复路径。目录新增同时固定路径与等级，保存其他规则保留新增草稿。
 - 会话授权事件带递增 revision，设置页忽略过期快照；会话授权卡片只允许选择列出的真实上级目录。

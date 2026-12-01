@@ -1,12 +1,21 @@
-use super::permissions::FileAccess;
+use super::super::{
+    approval::ApprovalPreview,
+    permissions::{FileAccess, PermissionRequirement},
+};
+#[cfg(test)]
+use super::cancel_tool_execution;
+use super::{
+    with_commit as with_file_commit, ExecutionContext, PreparedOperation, Tool, ToolFuture,
+};
 use crate::model::ToolDefinition;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
+    time::SystemTime,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -28,26 +37,6 @@ const EDIT_ARGUMENTS_REQUIRED: &str = "edit_file 需要 path、old_text 和 new_
 const WRITE_FAILED: &str = "无法保存文件，请检查文件和所在目录的权限以及可用空间";
 const FILE_CHANGED: &str = "文件内容已变化，请重新读取后再修改";
 static EDIT_LOCK: Mutex<()> = Mutex::new(());
-static COMMIT_LOCK: Mutex<()> = Mutex::new(());
-
-pub(super) fn cancel_tool_execution(cancel: &CancellationToken) {
-    let _guard = COMMIT_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cancel.cancel();
-}
-
-fn with_file_commit<T>(
-    cancel: &CancellationToken,
-    permission_cancel: &CancellationToken,
-    commit: impl FnOnce() -> Result<T, &'static str>,
-) -> Result<T, &'static str> {
-    let _guard = COMMIT_LOCK.lock().map_err(|_| "文件提交暂不可用")?;
-    if cancel.is_cancelled() || permission_cancel.is_cancelled() {
-        return Err("工具执行已取消");
-    }
-    commit()
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,7 +60,7 @@ struct SearchFileArguments {
     max_results: Option<usize>,
 }
 
-pub(super) fn definitions() -> [ToolDefinition; 3] {
+fn definitions() -> [ToolDefinition; 3] {
     [
         ToolDefinition {
             name: READ_FILE,
@@ -116,54 +105,76 @@ pub(super) fn definitions() -> [ToolDefinition; 3] {
     ]
 }
 
-#[cfg(test)]
-pub(super) fn execute(
-    name: &str,
-    arguments: &str,
-    home_directory: Option<&Path>,
-) -> Result<String, &'static str> {
-    let cancel = CancellationToken::new();
-    prepare(name, arguments, home_directory)?.execute(&cancel, &cancel)
+struct PreparedFile {
+    path: PathBuf,
+    version: FileVersion,
+    action: PreparedAction,
 }
 
-pub(super) struct PreparedTool {
-    pub(super) name: &'static str,
-    pub(super) path: PathBuf,
-    file: File,
-    action: PreparedAction,
+// Metadata only: preparing an approval must never open or read the file body.
+#[derive(Debug, PartialEq, Eq)]
+struct FileVersion {
+    length: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+impl FileVersion {
+    fn from_metadata(metadata: &Metadata) -> Result<Self, &'static str> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            length: metadata.len(),
+            modified: metadata.modified().map_err(|_| UNAVAILABLE)?,
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+    fn at(path: &Path) -> Result<Self, &'static str> {
+        let metadata = fs::symlink_metadata(path).map_err(|_| UNAVAILABLE)?;
+        if !metadata.is_file() {
+            return Err(REGULAR_FILE_REQUIRED);
+        }
+        Self::from_metadata(&metadata)
+    }
+    fn verify(&self, file: &File) -> Result<(), &'static str> {
+        let current = Self::from_metadata(&file.metadata().map_err(|_| FILE_CHANGED)?)?;
+        if *self != current {
+            return Err("审批后的文件内容已变化，请重新读取后重试");
+        }
+        Ok(())
+    }
 }
 
 enum PreparedAction {
     Read,
-    Search {
-        query: String,
-        max_results: usize,
-    },
-    Edit {
-        old_text: String,
-        new_text: String,
-        original: String,
-    },
+    Search { query: String, max_results: usize },
+    Edit { old_text: String, new_text: String },
 }
 
-impl PreparedTool {
-    pub(super) fn required_access(&self) -> FileAccess {
+impl PreparedFile {
+    fn required_access(&self) -> FileAccess {
         match self.action {
             PreparedAction::Read | PreparedAction::Search { .. } => FileAccess::Read,
             PreparedAction::Edit { .. } => FileAccess::Write,
         }
     }
 
-    pub(super) fn preview(&self) -> (Option<String>, Option<String>) {
+    fn approval_preview(&self) -> ApprovalPreview {
         match &self.action {
-            PreparedAction::Edit {
-                old_text, new_text, ..
-            } => (Some(old_text.clone()), Some(new_text.clone())),
-            _ => (None, None),
+            PreparedAction::Edit { old_text, new_text } => ApprovalPreview::TextReplacement {
+                old_text: old_text.clone(),
+                new_text: new_text.clone(),
+            },
+            _ => ApprovalPreview::None,
         }
     }
 
-    pub(super) fn execute(
+    fn execute_file(
         self,
         cancel: &CancellationToken,
         permission_cancel: &CancellationToken,
@@ -171,24 +182,18 @@ impl PreparedTool {
         if cancel.is_cancelled() || permission_cancel.is_cancelled() {
             return Err("工具执行已取消");
         }
-        let current = open_regular_file(&self.path, false)?;
-        if !same_file(&self.file, &current)? {
-            return Err(FILE_CHANGED);
-        }
+        let file = open_regular_file(&self.path, false)?;
+        self.version.verify(&file)?;
         match self.action {
-            PreparedAction::Read => read_text(&self.file),
+            PreparedAction::Read => read_text(&file),
             PreparedAction::Search { query, max_results } => {
-                search_text(&read_text(&self.file)?, &query, max_results)
+                search_text(&read_text(&file)?, &query, max_results)
             }
-            PreparedAction::Edit {
-                old_text,
-                new_text,
-                original,
-            } => edit_file_checked(
+            PreparedAction::Edit { old_text, new_text } => edit_file_checked(
                 &self.path,
                 &old_text,
                 &new_text,
-                Some((&self.file, &original)),
+                Some(&self.version),
                 cancel,
                 permission_cancel,
             ),
@@ -196,75 +201,166 @@ impl PreparedTool {
     }
 }
 
-pub(super) fn prepare(
+#[derive(Clone, Copy)]
+enum FileToolKind {
+    Read,
+    Edit,
+    Search,
+}
+struct FileTool {
+    definition: ToolDefinition,
+    kind: FileToolKind,
+    home_directory: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+}
+fn file_tools() -> [FileTool; 3] {
+    file_tools_with_home(Arc::new(dirs::home_dir))
+}
+fn file_tools_with_home(
+    home_directory: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+) -> [FileTool; 3] {
+    let [read, edit, search] = definitions();
+    [
+        FileTool {
+            definition: read,
+            kind: FileToolKind::Read,
+            home_directory: home_directory.clone(),
+        },
+        FileTool {
+            definition: edit,
+            kind: FileToolKind::Edit,
+            home_directory: home_directory.clone(),
+        },
+        FileTool {
+            definition: search,
+            kind: FileToolKind::Search,
+            home_directory,
+        },
+    ]
+}
+pub(super) fn tools() -> Vec<Box<dyn Tool<PermissionRequirement>>> {
+    file_tools()
+        .into_iter()
+        .map(|tool| Box::new(tool) as Box<dyn Tool<PermissionRequirement>>)
+        .collect()
+}
+impl Tool<PermissionRequirement> for FileTool {
+    fn definition(&self) -> &ToolDefinition {
+        &self.definition
+    }
+    fn prepare(
+        &self,
+        arguments: &str,
+    ) -> Result<Box<dyn PreparedOperation<PermissionRequirement>>, &'static str> {
+        Ok(Box::new(self.prepare_file(arguments)?))
+    }
+}
+impl PreparedOperation<PermissionRequirement> for PreparedFile {
+    fn permission_requirement(&self) -> PermissionRequirement {
+        PermissionRequirement::File {
+            path: self.path.clone(),
+            access: self.required_access(),
+        }
+    }
+    fn preview(&self) -> ApprovalPreview {
+        self.approval_preview()
+    }
+    fn execute(self: Box<Self>, context: ExecutionContext) -> ToolFuture {
+        Box::pin(async move {
+            tauri::async_runtime::spawn_blocking(move || {
+                self.execute_file(&context.cancel, &context.permission_cancel)
+            })
+            .await
+            .map_err(|_| "无法执行文件工具")?
+            .map_err(str::to_owned)
+        })
+    }
+}
+#[cfg(test)]
+fn prepare(
     name: &str,
     arguments: &str,
     home_directory: Option<&Path>,
-) -> Result<PreparedTool, &'static str> {
-    let (name, raw_path, action) = match name {
-        READ_FILE => {
-            let arguments = serde_json::from_str::<ReadFileArguments>(arguments)
-                .map_err(|_| USER_PATH_REQUIRED)?;
-            (READ_FILE, arguments.path, PreparedAction::Read)
+) -> Result<PreparedFile, &'static str> {
+    let home_directory = home_directory.map(Path::to_path_buf);
+    let tool = file_tools_with_home(Arc::new(move || home_directory.clone()))
+        .into_iter()
+        .find(|tool| tool.definition.name == name)
+        .ok_or("此工具未注册")?;
+    tool.prepare_file(arguments)
+}
+#[cfg(test)]
+pub(super) fn execute(
+    name: &str,
+    arguments: &str,
+    home_directory: Option<&Path>,
+) -> Result<String, &'static str> {
+    let cancel = CancellationToken::new();
+    prepare(name, arguments, home_directory)?.execute_file(&cancel, &cancel)
+}
+
+#[cfg(test)]
+pub(super) fn execute_default(name: &str, arguments: &str) -> Result<String, &'static str> {
+    let tool = file_tools()
+        .into_iter()
+        .find(|tool| tool.definition.name == name)
+        .ok_or("此工具未注册")?;
+    let cancel = CancellationToken::new();
+    tool.prepare_file(arguments)?.execute_file(&cancel, &cancel)
+}
+
+impl FileTool {
+    fn prepare_file(&self, arguments: &str) -> Result<PreparedFile, &'static str> {
+        let (raw_path, action) = match self.kind {
+            FileToolKind::Read => {
+                let arguments = serde_json::from_str::<ReadFileArguments>(arguments)
+                    .map_err(|_| USER_PATH_REQUIRED)?;
+                (arguments.path, PreparedAction::Read)
+            }
+            FileToolKind::Edit => {
+                let arguments = serde_json::from_str::<EditFileArguments>(arguments)
+                    .map_err(|_| EDIT_ARGUMENTS_REQUIRED)?;
+                (
+                    arguments.path,
+                    PreparedAction::Edit {
+                        old_text: arguments.old_text,
+                        new_text: arguments.new_text,
+                    },
+                )
+            }
+            FileToolKind::Search => {
+                let arguments = serde_json::from_str::<SearchFileArguments>(arguments)
+                    .map_err(|_| SEARCH_ARGUMENTS_REQUIRED)?;
+                let max_results = arguments.max_results.unwrap_or(DEFAULT_SEARCH_RESULTS);
+                validate_search(&arguments.query, max_results)?;
+                (
+                    arguments.path,
+                    PreparedAction::Search {
+                        query: arguments.query,
+                        max_results,
+                    },
+                )
+            }
+        };
+        if matches!(&action,PreparedAction::Edit {old_text,..} if old_text.is_empty()) {
+            return Err("old_text 必须非空");
         }
-        EDIT_FILE => {
-            let arguments = serde_json::from_str::<EditFileArguments>(arguments)
-                .map_err(|_| EDIT_ARGUMENTS_REQUIRED)?;
-            (
-                EDIT_FILE,
-                arguments.path,
-                PreparedAction::Edit {
-                    old_text: arguments.old_text,
-                    new_text: arguments.new_text,
-                    original: String::new(),
-                },
-            )
+        let home = if raw_path.starts_with("~/") {
+            (self.home_directory)()
+        } else {
+            None
+        };
+        let resolved = resolve_path(&raw_path, home.as_deref())?;
+        let version = FileVersion::at(&resolved)?;
+        let path = resolved.canonicalize().map_err(|_| UNAVAILABLE)?;
+        if version != FileVersion::at(&path)? || version != FileVersion::at(&resolved)? {
+            return Err(FILE_CHANGED);
         }
-        SEARCH_FILE => {
-            let arguments = serde_json::from_str::<SearchFileArguments>(arguments)
-                .map_err(|_| SEARCH_ARGUMENTS_REQUIRED)?;
-            let max_results = arguments.max_results.unwrap_or(DEFAULT_SEARCH_RESULTS);
-            validate_search(&arguments.query, max_results)?;
-            (
-                SEARCH_FILE,
-                arguments.path,
-                PreparedAction::Search {
-                    query: arguments.query,
-                    max_results,
-                },
-            )
-        }
-        _ => return Err("此工具未注册"),
-    };
-    let resolved = resolve_path(&raw_path, home_directory)?;
-    let file = open_regular_file(&resolved, false)?;
-    let path = resolved.canonicalize().map_err(|_| UNAVAILABLE)?;
-    let current = open_regular_file(&path, false)?;
-    if !same_file(&file, &current)? {
-        return Err(FILE_CHANGED);
+        Ok(PreparedFile {
+            path,
+            version,
+            action,
+        })
     }
-    let action = match action {
-        PreparedAction::Edit {
-            old_text, new_text, ..
-        } => {
-            if old_text.is_empty() {
-                return Err("old_text 必须非空");
-            }
-            let original = read_text(&file)?;
-            PreparedAction::Edit {
-                old_text,
-                new_text,
-                original,
-            }
-        }
-        action => action,
-    };
-    Ok(PreparedTool {
-        name,
-        path,
-        file,
-        action,
-    })
 }
 
 fn resolve_path(path: &str, home_directory: Option<&Path>) -> Result<PathBuf, &'static str> {
@@ -417,25 +513,11 @@ fn edit_file(path: &Path, old_text: &str, new_text: &str) -> Result<String, &'st
     edit_file_checked(path, old_text, new_text, None, &cancel, &cancel)
 }
 
-fn same_file(first: &File, second: &File) -> Result<bool, &'static str> {
-    let first = first.metadata().map_err(|_| FILE_CHANGED)?;
-    let second = second.metadata().map_err(|_| FILE_CHANGED)?;
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok((first.dev(), first.ino()) == (second.dev(), second.ino()))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(first.len() == second.len() && first.modified().ok() == second.modified().ok())
-    }
-}
-
 fn edit_file_checked(
     path: &Path,
     old_text: &str,
     new_text: &str,
-    expected: Option<(&File, &str)>,
+    expected: Option<&FileVersion>,
     cancel: &CancellationToken,
     permission_cancel: &CancellationToken,
 ) -> Result<String, &'static str> {
@@ -451,12 +533,12 @@ fn edit_file_checked(
     let path = parent.join(path.file_name().ok_or(WRITE_FAILED)?);
     let original = open_regular_file(&path, true)?;
     let metadata = original.metadata().map_err(|_| UNAVAILABLE)?;
-    let content = read_text(&original)?;
-    if let Some((file, previewed)) = expected {
-        if !same_file(file, &original)? || content != previewed {
-            return Err("审批后的文件内容已变化，请重新读取并申请修改");
-        }
+    if let Some(version) = expected {
+        version.verify(&original)?;
     }
+    let content = read_text(&original)?;
+    let version = FileVersion::from_metadata(&metadata)?;
+    version.verify(&original)?;
     let start = content
         .find(old_text)
         .ok_or("原文未找到，请重新读取文件后再修改")?;
@@ -524,14 +606,7 @@ fn edit_file_checked(
 
     // Recheck the current target before committing the completed replacement.
     let current = open_regular_file(&path, false)?;
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let latest = current.metadata().map_err(|_| FILE_CHANGED)?;
-        if (latest.dev(), latest.ino()) != (metadata.dev(), metadata.ino()) {
-            return Err(FILE_CHANGED);
-        }
-    }
+    version.verify(&current)?;
     if read_text(&current)? != content {
         return Err(FILE_CHANGED);
     }
@@ -546,6 +621,78 @@ fn edit_file_checked(
 mod tests {
     use super::*;
     use serde_json::Value;
+    #[test]
+    fn file_tool_owns_home_resolution_and_only_uses_it_for_tilde_paths() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        fs::write(&path, "old").unwrap();
+        let queried = Arc::new(AtomicUsize::new(0));
+        let observed = queried.clone();
+        let home = directory.path().to_path_buf();
+        let tools = file_tools_with_home(Arc::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Some(home.clone())
+        }));
+        let tool = &tools[0];
+        let absolute = tool
+            .prepare_file(&json!({"path":path}).to_string())
+            .unwrap();
+        assert_eq!(absolute.path, path.canonicalize().unwrap());
+        assert_eq!(queried.load(Ordering::SeqCst), 0);
+        let relative = tool
+            .prepare_file(&json!({"path":"~/notes.txt"}).to_string())
+            .unwrap();
+        assert_eq!(relative.path, path.canonicalize().unwrap());
+        assert_eq!(queried.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preparing_all_tools_does_not_open_or_read_the_file_body() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.bin");
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        for (name, args) in [
+            (READ_FILE, json!({"path":path})),
+            (SEARCH_FILE, json!({"path":path,"query":"old"})),
+            (
+                EDIT_FILE,
+                json!({"path":path,"old_text":"old","new_text":"new"}),
+            ),
+        ] {
+            assert!(
+                prepare(name, &args.to_string(), None).is_ok(),
+                "{name} touched the body before authorization"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_text_is_only_rejected_when_an_authorized_tool_executes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.bin");
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        let args = json!({"path":path,"old_text":"old","new_text":"new"}).to_string();
+        let prepared = prepare(EDIT_FILE, &args, None).expect("preparation must not read text");
+        assert_eq!(
+            prepared.preview(),
+            ApprovalPreview::TextReplacement {
+                old_text: "old".into(),
+                new_text: "new".into()
+            }
+        );
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            prepared.execute_file(&cancel, &cancel).unwrap_err(),
+            "文件不是 UTF-8 文本"
+        );
+    }
 
     #[test]
     fn prepared_tools_declare_access_before_authorization() {
@@ -608,6 +755,32 @@ mod tests {
         cancelling.join().unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn approval_detects_same_size_edits_even_when_modified_time_is_restored() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        fs::write(&path, "old one").unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let prepared = prepare(
+            EDIT_FILE,
+            &json!({"path":path,"old_text":"old","new_text":"new"}).to_string(),
+            None,
+        )
+        .unwrap();
+        fs::write(&path, "old two").unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        let cancel = CancellationToken::new();
+        assert!(prepared
+            .execute_file(&cancel, &cancel)
+            .unwrap_err()
+            .contains("文件内容已变化"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old two");
+    }
+
     #[test]
     fn approved_edits_are_bound_to_the_previewed_file_contents() {
         let directory = tempfile::tempdir().unwrap();
@@ -615,11 +788,17 @@ mod tests {
         fs::write(&path, "old\nother").unwrap();
         let arguments = json!({"path":path,"old_text":"old","new_text":"new"}).to_string();
         let prepared = prepare(EDIT_FILE, &arguments, None).unwrap();
-        assert_eq!(prepared.preview(), (Some("old".into()), Some("new".into())));
+        assert_eq!(
+            prepared.preview(),
+            ApprovalPreview::TextReplacement {
+                old_text: "old".into(),
+                new_text: "new".into()
+            }
+        );
         fs::write(&path, "old\nchanged outside the preview").unwrap();
         let cancel = CancellationToken::new();
         assert!(prepared
-            .execute(&cancel, &cancel)
+            .execute_file(&cancel, &cancel)
             .unwrap_err()
             .contains("审批后的文件内容已变化"));
         assert_eq!(
@@ -638,13 +817,13 @@ mod tests {
         let cancel = CancellationToken::new();
         let revoked = CancellationToken::new();
         revoked.cancel();
-        assert!(prepared.execute(&cancel, &revoked).is_err());
+        assert!(prepared.execute_file(&cancel, &revoked).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "old");
         let read = prepare(READ_FILE, &json!({"path":path}).to_string(), None).unwrap();
         let next = directory.path().join("next.txt");
         fs::write(&next, "replacement").unwrap();
         fs::rename(next, &path).unwrap();
-        assert!(read.execute(&cancel, &cancel).is_err());
+        assert!(read.execute_file(&cancel, &cancel).is_err());
     }
 
     #[test]

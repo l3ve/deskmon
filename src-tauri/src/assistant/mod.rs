@@ -1,3 +1,4 @@
+mod approval;
 pub(crate) mod desktop;
 mod permissions;
 mod tools;
@@ -10,7 +11,8 @@ use crate::{
     platform::dialogs::pick_folder,
     settings::save_settings,
 };
-use permissions::{ApprovalCard, ApprovalDecision, Check, Permissions, SessionGrant};
+use approval::{ApprovalCard, ApprovalPreviews};
+use permissions::{ApprovalDecision, PermissionRequest, Permissions, SessionGrant};
 pub(crate) use permissions::{ToolPermissions, ToolPermissionsPatch};
 
 use serde::Serialize;
@@ -26,7 +28,7 @@ const STATE_EVENT: &str = "deskmon-assistant-state";
 const MAX_CONTEXT_TURNS: usize = 12;
 const MAX_MESSAGE_BYTES: usize = 24_000;
 const MAX_TOOL_ROUNDS: u64 = 3;
-const CANCELLED: &str = "已停止回复";
+const CANCELLED: &str = tools::CANCELLED;
 
 #[derive(Default)]
 pub(crate) struct Assistant {
@@ -44,6 +46,7 @@ struct Session {
     messages: Vec<Message>,
     history: Vec<Vec<ChatMessage>>,
     permissions: Permissions,
+    approval_previews: ApprovalPreviews,
     reply: Option<Reply>,
     error: Option<String>,
 }
@@ -132,13 +135,17 @@ impl Session {
             messages: self.messages.clone(),
             reply_running: self.reply.is_some(),
             error: self.error.clone(),
-            approval: self.permissions.snapshot(),
+            approval: self
+                .permissions
+                .pending()
+                .map(|pending| self.approval_previews.card(&pending)),
             session_grants: self.permissions.grants(),
         }
     }
 
     fn cancel_reply(&mut self) {
         self.permissions.cancel_pending();
+        self.approval_previews.clear();
         if let Some(reply) = self.reply.take() {
             if let Some(index) = reply.display_index {
                 self.messages[index].completed = true;
@@ -595,11 +602,10 @@ async fn run_with_key(app: &AppHandle, context: TurnContext) -> Result<TurnResul
         &client,
         &key,
         context,
-        app.path().home_dir().ok(),
         |text| {
             let _ = update(app, |state| state.append_reply(id, text));
         },
-        |calls, home, cancel| execute_tools(app.clone(), id, calls, home, cancel),
+        |calls, cancel| execute_tools(app.clone(), id, calls, cancel),
     )
     .await
 }
@@ -608,12 +614,11 @@ async fn complete_turn<F, Fut>(
     client: &ChatClient,
     key: &str,
     context: TurnContext,
-    home_directory: Option<PathBuf>,
     mut on_text: impl FnMut(&str) + Send,
     mut run_tools: F,
 ) -> Result<TurnResult, String>
 where
-    F: FnMut(Vec<ToolCall>, Option<PathBuf>, CancellationToken) -> Fut,
+    F: FnMut(Vec<ToolCall>, CancellationToken) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<ChatMessage>, String>>,
 {
     let mut messages = vec![ChatMessage::System(context.system_prompt)];
@@ -657,9 +662,7 @@ where
                 if !calls.iter().all(|call| call_ids.insert(call.id.clone())) {
                     return Err(format!("{} 返回了重复的工具调用", client.provider().name()));
                 }
-                messages.extend(
-                    run_tools(calls, home_directory.clone(), context.cancel.clone()).await?,
-                );
+                messages.extend(run_tools(calls, context.cancel.clone()).await?);
             }
         }
     }
@@ -669,7 +672,6 @@ where
 #[cfg(test)]
 async fn execute_unchecked_tools(
     calls: Vec<ToolCall>,
-    home_directory: Option<PathBuf>,
     cancel: &CancellationToken,
 ) -> Result<Vec<ChatMessage>, String> {
     let worker_cancel = cancel.clone();
@@ -680,9 +682,8 @@ async fn execute_unchecked_tools(
                 if worker_cancel.is_cancelled() {
                     return Err(CANCELLED.into());
                 }
-                let content =
-                    tools::execute(&call.name, &call.arguments, home_directory.as_deref())
-                        .unwrap_or_else(|error| json!({"error":error}).to_string());
+                let content = tools::execute(&call.name, &call.arguments)
+                    .unwrap_or_else(|error| json!({"error":error}).to_string());
                 Ok(ChatMessage::ToolResult {
                     call_id: call.id,
                     content,
@@ -697,57 +698,10 @@ async fn execute_unchecked_tools(
     }
 }
 
-async fn authorize_tool(
-    app: &AppHandle,
-    turn: u64,
-    prepared: &tools::PreparedTool,
-) -> Result<CancellationToken, String> {
-    let (pending, revision_cancel) = {
-        let shared = app.state::<PreferencesState>();
-        let settings = shared.settings.lock().map_err(|_| "无法读取工具权限")?;
-        let policy = &settings.assistant_tool_permissions;
-        update(app, |state| {
-            state.active_reply(turn)?;
-            let revision = state.permissions.revision_cancel();
-            let access = prepared.required_access();
-            match state
-                .permissions
-                .check(turn, access, &prepared.path, policy)
-            {
-                Check::Deny => Err("本轮已拒绝该文件操作，请按用户决定继续".into()),
-                Check::Allow => Ok((None, revision)),
-                Check::Ask => {
-                    let (old, new) = prepared.preview();
-                    let receiver = state.permissions.request(
-                        turn,
-                        access,
-                        prepared.name,
-                        prepared.path.clone(),
-                        old,
-                        new,
-                    );
-                    Ok((Some(receiver), revision))
-                }
-            }
-        })?
-    };
-    if let Some(receiver) = pending {
-        let allowed = receiver.await.map_err(|_| "这条授权请求已失效")?;
-        if !allowed {
-            return Err("用户拒绝了这次文件操作，请按用户决定继续".into());
-        }
-    }
-    if revision_cancel.is_cancelled() {
-        return Err("文件授权已撤销".into());
-    }
-    Ok(revision_cancel)
-}
-
 async fn execute_tools(
     app: AppHandle,
     turn: u64,
     calls: Vec<ToolCall>,
-    home: Option<PathBuf>,
     cancel: CancellationToken,
 ) -> Result<Vec<ChatMessage>, String> {
     let mut messages = Vec::new();
@@ -755,7 +709,7 @@ async fn execute_tools(
         if cancel.is_cancelled() {
             return Err(CANCELLED.into());
         }
-        let result = execute_tool(&app, turn, &call, home.clone(), &cancel).await;
+        let result = execute_tool(&app, turn, &call, &cancel).await;
         if cancel.is_cancelled() {
             return Err(CANCELLED.into());
         }
@@ -772,41 +726,41 @@ async fn execute_tool(
     app: &AppHandle,
     turn: u64,
     call: &ToolCall,
-    home: Option<PathBuf>,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
-    let name = call.name.clone();
-    let arguments = call.arguments.clone();
-    let worker = tauri::async_runtime::spawn_blocking(move || {
-        tools::prepare(&name, &arguments, home.as_deref())
+    let result = tools::execute_call(
+        call,
+        cancel,
+        |invocation, preview| {
+            update(app, |state| {
+                state.active_reply(turn)?;
+                state.approval_previews.register(turn, invocation, preview);
+                Ok(())
+            })
+        },
+        |request: PermissionRequest| async move {
+            let shared = app.state::<PreferencesState>();
+            let settings = shared.settings.lock().map_err(|_| "无法读取工具权限")?;
+            update(app, |state| {
+                state.active_reply(turn)?;
+                state
+                    .permissions
+                    .authorize(turn, request, &settings.assistant_tool_permissions)
+            })
+        },
+    )
+    .await;
+    let _ = update(app, |state| {
+        state.approval_previews.remove(turn, &call.id);
+        Ok(())
     });
-    let prepared = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(CANCELLED.into()),
-        result = worker => result.map_err(|_| "无法准备文件操作")??,
-    };
-    let permission_cancel = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(CANCELLED.into()),
-        result = authorize_tool(app, turn, &prepared) => result?,
-    };
-    let execution_cancel = cancel.child_token();
-    let worker_cancel = execution_cancel.clone();
-    let worker_permission_cancel = permission_cancel.clone();
-    let worker = tauri::async_runtime::spawn_blocking(move || {
-        prepared.execute(&worker_cancel, &worker_permission_cancel)
-    });
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => { execution_cancel.cancel(); Err(CANCELLED.into()) }
-        _ = permission_cancel.cancelled() => { execution_cancel.cancel(); Err("文件授权已撤销".into()) }
-        result = worker => result.map_err(|_| "无法执行文件操作")?.map_err(str::to_owned),
-    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use approval::ApprovalPreview;
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
@@ -814,24 +768,298 @@ mod tests {
         time::Duration,
     };
 
+    use permissions::Authorization;
+
+    async fn execute_tool_with_callbacks<P, F, Fut>(
+        call: &ToolCall,
+        cancel: &CancellationToken,
+        present: P,
+        authorize: F,
+    ) -> Result<String, String>
+    where
+        P: FnOnce(&str, ApprovalPreview) -> Result<(), String>,
+        F: FnOnce(PermissionRequest) -> Fut,
+        Fut: std::future::Future<Output = Result<CancellationToken, String>>,
+    {
+        tools::execute_call(call, cancel, present, |request| async move {
+            authorize(request).await.map(|validity| Authorization {
+                validity,
+                decision: None,
+            })
+        })
+        .await
+    }
+
+    async fn execute_tool_with_authorizer<F, Fut>(
+        call: &ToolCall,
+        cancel: &CancellationToken,
+        authorize: F,
+    ) -> Result<String, String>
+    where
+        F: FnOnce(PermissionRequest) -> Fut,
+        Fut: std::future::Future<Output = Result<CancellationToken, String>>,
+    {
+        execute_tool_with_callbacks(call, cancel, |_, _| Ok(()), authorize).await
+    }
+
     async fn complete_turn(
         client: &ChatClient,
         key: &str,
         context: TurnContext,
-        home: Option<PathBuf>,
         on_text: impl FnMut(&str) + Send,
     ) -> Result<TurnResult, String> {
-        super::complete_turn(
-            client,
-            key,
-            context,
-            home,
-            on_text,
-            |calls, home, cancel| async move {
-                execute_unchecked_tools(calls, home, &cancel).await
+        super::complete_turn(client, key, context, on_text, |calls, cancel| async move {
+            execute_unchecked_tools(calls, &cancel).await
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn presentation_and_permission_requests_use_separate_channels() {
+        use std::sync::{Arc, Mutex};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        std::fs::write(&path, "old").unwrap();
+        let call = ToolCall {
+            id: "call_edit".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path":path,"old_text":"old","new_text":"new"}).to_string(),
+        };
+        let session = Arc::new(Mutex::new(Session::default()));
+        let turn = session
+            .lock()
+            .unwrap()
+            .begin_reply("edit".into(), "prompt".into())
+            .unwrap()
+            .id;
+        let presented = session.clone();
+        let authorized = session.clone();
+        let result = execute_tool_with_callbacks(
+            &call,
+            &CancellationToken::new(),
+            move |invocation, preview| {
+                assert_eq!(invocation, "call_edit");
+                presented
+                    .lock()
+                    .unwrap()
+                    .approval_previews
+                    .register(turn, invocation, preview);
+                Ok(())
+            },
+            move |request| async move {
+                assert_eq!(request.invocation_id, "call_edit");
+                let (waiting, token) = {
+                    let mut state = authorized.lock().unwrap();
+                    let waiting = state.permissions.request(turn, request);
+                    let card = state.snapshot().approval.unwrap();
+                    let value = serde_json::to_value(&card).unwrap();
+                    assert_eq!(value["oldText"], "old");
+                    assert_eq!(value["newText"], "new");
+                    state
+                        .permissions
+                        .resolve(card.id, ApprovalDecision::Once, None)
+                        .unwrap();
+                    (waiting, state.permissions.revision_cancel())
+                };
+                assert!(waiting.await.unwrap());
+                Ok(token)
             },
         )
         .await
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap()["changed"],
+            true
+        );
+        assert!(session.lock().unwrap().snapshot().approval.is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "new");
+    }
+
+    #[test]
+    fn cancel_clears_pending_authorization_and_its_preview() {
+        let mut state = Session::default();
+        let turn = state
+            .begin_reply("edit".into(), "prompt".into())
+            .unwrap()
+            .id;
+        state.approval_previews.register(
+            turn,
+            "call_edit",
+            ApprovalPreview::TextReplacement {
+                old_text: "private old".into(),
+                new_text: "private new".into(),
+            },
+        );
+        let _waiting = state.permissions.request(
+            turn,
+            PermissionRequest {
+                invocation_id: "call_edit".into(),
+                tool_name: "edit_file".into(),
+                requirement: permissions::PermissionRequirement::File {
+                    path: "/project/a".into(),
+                    access: permissions::FileAccess::Write,
+                },
+            },
+        );
+        assert!(state.snapshot().approval.is_some());
+        state.cancel_reply();
+        assert!(state.snapshot().approval.is_none());
+        assert!(state.approval_previews.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unified_gate_denies_every_tool_before_opening_or_reading_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.bin");
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        for (name, args, access) in [
+            (
+                "read_file",
+                json!({"path":path}),
+                permissions::FileAccess::Read,
+            ),
+            (
+                "search_file",
+                json!({"path":path,"query":"old"}),
+                permissions::FileAccess::Read,
+            ),
+            (
+                "edit_file",
+                json!({"path":path,"old_text":"old","new_text":"new"}),
+                permissions::FileAccess::Write,
+            ),
+        ] {
+            let call = ToolCall {
+                id: "call_test".into(),
+                name: name.into(),
+                arguments: args.to_string(),
+            };
+            let result = execute_tool_with_authorizer(
+                &call,
+                &CancellationToken::new(),
+                |requirements| async move {
+                    assert!(matches!(requirements.requirement,permissions::PermissionRequirement::File {access:declared,..} if declared==access));
+                    assert_eq!(requirements.tool_name, name);
+                    Err("denied by unified gate".into())
+                },
+            )
+            .await;
+            assert_eq!(result.unwrap_err(), "denied by unified gate");
+        }
+    }
+
+    #[tokio::test]
+    async fn unified_gate_waits_for_approval_and_rejects_a_changed_edit_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        std::fs::write(&path, "old").unwrap();
+        let call = ToolCall {
+            id: "call_test".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path":path,"old_text":"old","new_text":"new"}).to_string(),
+        };
+        let (requested, request) = tokio::sync::oneshot::channel();
+        let (approve, approval) = tokio::sync::oneshot::channel();
+        let cancel = CancellationToken::new();
+        let execution = execute_tool_with_authorizer(&call, &cancel, |requirements| async move {
+            requested
+                .send(requirements)
+                .unwrap_or_else(|_| panic!("missing request observer"));
+            approval.await.unwrap()
+        });
+        let decide = async {
+            let requirements = request.await.unwrap();
+            assert_eq!(requirements.invocation_id, "call_test");
+            assert!(matches!(
+                requirements.requirement,
+                permissions::PermissionRequirement::File {
+                    access: permissions::FileAccess::Write,
+                    ..
+                }
+            ));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+            std::fs::write(&path, "outside change").unwrap();
+            approve.send(Ok(CancellationToken::new())).unwrap();
+        };
+        let (result, _) = tokio::join!(execution, decide);
+        assert!(result.unwrap_err().contains("文件内容已变化"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "outside change");
+    }
+
+    #[tokio::test]
+    async fn unified_gate_can_cancel_while_waiting_and_will_not_run_a_revoked_operation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        std::fs::write(&path, "old").unwrap();
+        let call = ToolCall {
+            id: "call_test".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path":path,"old_text":"old","new_text":"new"}).to_string(),
+        };
+        let cancel = CancellationToken::new();
+        let (requested, request) = tokio::sync::oneshot::channel();
+        let execution = execute_tool_with_authorizer(&call, &cancel, |_| async move {
+            requested.send(()).unwrap();
+            std::future::pending::<Result<CancellationToken, String>>().await
+        });
+        let stop = async {
+            request.await.unwrap();
+            tools::cancel_tool_execution(&cancel);
+        };
+        let (result, _) = tokio::join!(execution, stop);
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        let revoked = CancellationToken::new();
+        revoked.cancel();
+        let result = execute_tool_with_authorizer(&call, &CancellationToken::new(), |_| async {
+            Ok(revoked)
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    }
+
+    #[tokio::test]
+    async fn unified_gate_passes_authorized_read_search_and_edit_results_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        std::fs::write(&path, "old").unwrap();
+        for (name, args) in [
+            ("read_file", json!({"path":path})),
+            ("search_file", json!({"path":path,"query":"old"})),
+            (
+                "edit_file",
+                json!({"path":path,"old_text":"old","new_text":"new"}),
+            ),
+        ] {
+            let call = ToolCall {
+                id: "call_test".into(),
+                name: name.into(),
+                arguments: args.to_string(),
+            };
+            let result =
+                execute_tool_with_authorizer(&call, &CancellationToken::new(), |_| async {
+                    Ok(CancellationToken::new())
+                })
+                .await
+                .unwrap();
+            if name == "read_file" {
+                assert_eq!(result, "old");
+            } else if name == "search_file" {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&result).unwrap()["matched_lines"],
+                    1
+                );
+            } else {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&result).unwrap()["changed"],
+                    true
+                );
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
     }
 
     #[cfg(target_os = "macos")]
@@ -854,9 +1082,7 @@ mod tests {
             reply(socket, json!({"content":KEY}), "stop");
         });
         let client = ChatClient::for_test(endpoint).unwrap();
-        complete_turn(&client, KEY, context, None, |_| {})
-            .await
-            .unwrap();
+        complete_turn(&client, KEY, context, |_| {}).await.unwrap();
         server.join().unwrap();
         assert!(state.trace.status().error.is_none());
         let path = std::fs::read_dir(directory)
@@ -938,40 +1164,32 @@ mod tests {
             &client,
             "sk-test",
             context,
-            None,
             |_| {},
-            move |calls, home, cancel| {
+            move |calls, cancel| {
                 let permissions = executor_permissions.clone();
                 let requested = requested.take().unwrap();
                 async move {
                     let call = calls.into_iter().next().unwrap();
-                    let prepared =
-                        tools::prepare(&call.name, &call.arguments, home.as_deref()).unwrap();
-                    let (receiver, id) = {
-                        let mut permissions = permissions.lock().unwrap();
-                        let access = prepared.required_access();
-                        assert_eq!(
-                            permissions.check(
-                                turn_id,
-                                access,
-                                &prepared.path,
-                                &ToolPermissions::default()
-                            ),
-                            Check::Ask
-                        );
-                        let receiver = permissions.request(
-                            turn_id,
-                            access,
-                            prepared.name,
-                            prepared.path.clone(),
-                            None,
-                            None,
-                        );
-                        (receiver, permissions.snapshot().unwrap().id)
-                    };
-                    requested.send(id).unwrap();
-                    assert!(receiver.await.unwrap());
-                    let content = prepared.execute(&cancel, &cancel).unwrap();
+                    let content = tools::execute_call(
+                        &call,
+                        &cancel,
+                        |_, _| Ok(()),
+                        move |request| async move {
+                            let (authorization, id) = {
+                                let mut permissions = permissions.lock().unwrap();
+                                let authorization = permissions.authorize(
+                                    turn_id,
+                                    request,
+                                    &ToolPermissions::default(),
+                                )?;
+                                assert!(authorization.decision.is_some());
+                                (authorization, permissions.pending().unwrap().id)
+                            };
+                            requested.send(id).unwrap();
+                            Ok(authorization)
+                        },
+                    )
+                    .await?;
                     Ok(vec![ChatMessage::ToolResult {
                         call_id: call.id,
                         content,
@@ -1096,7 +1314,7 @@ mod tests {
             .begin_reply(user_text, crate::model::DEFAULT_SYSTEM_PROMPT.into())
             .unwrap();
         let client = ChatClient::for_test(endpoint).unwrap();
-        let turn = complete_turn(&client, "sk-test", context, None, |_| {})
+        let turn = complete_turn(&client, "sk-test", context, |_| {})
             .await
             .unwrap();
         server.join().unwrap();
@@ -1163,7 +1381,7 @@ mod tests {
             )
             .unwrap();
         let client = ChatClient::for_compatible_test(endpoint).unwrap();
-        let result = complete_turn(&client, "sk-test", context, None, |_| {})
+        let result = complete_turn(&client, "sk-test", context, |_| {})
             .await
             .unwrap();
         server.join().unwrap();
@@ -1215,7 +1433,7 @@ mod tests {
         assert_eq!(state.messages[0].text, text);
         let id = context.id;
         let client = ChatClient::for_test(endpoint).unwrap();
-        let messages = complete_turn(&client, "sk-test", context, None, |chunk| {
+        let messages = complete_turn(&client, "sk-test", context, |chunk| {
             state.append_reply(id, chunk).unwrap();
         })
         .await
@@ -1233,7 +1451,8 @@ mod tests {
     async fn reads_the_user_path_after_a_fragmented_tool_call_and_preserves_the_turn() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("我的 笔记.txt");
-        let user_path = "~/我的 笔记.txt";
+        let user_path = path.to_string_lossy().into_owned();
+        let prompt = format!("总结 `{user_path}`。");
         let mut state = Session::default();
         let file_text = "这是最新的文件正文。\n第二行。";
         std::fs::write(path, file_text).unwrap();
@@ -1289,17 +1508,13 @@ mod tests {
             );
         });
         let context = state
-            .begin_reply(format!("总结 `{user_path}`。"), "这是自定义提示词".into())
+            .begin_reply(prompt, "这是自定义提示词".into())
             .unwrap();
         let id = context.id;
         let client = ChatClient::for_test(endpoint).unwrap();
-        let turn = complete_turn(
-            &client,
-            "sk-test",
-            context,
-            Some(directory.path().to_path_buf()),
-            |chunk| state.append_reply(id, chunk).unwrap(),
-        )
+        let turn = complete_turn(&client, "sk-test", context, |chunk| {
+            state.append_reply(id, chunk).unwrap()
+        })
         .await
         .unwrap();
         server.join().unwrap();

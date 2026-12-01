@@ -1,0 +1,417 @@
+mod files;
+
+use super::{
+    approval::ApprovalPreview,
+    permissions::{Authorization, PermissionRequest, PermissionRequirement},
+};
+use crate::model::{ToolCall, ToolDefinition};
+use std::{collections::HashSet, future::Future, pin::Pin, sync::Mutex};
+use tokio_util::sync::CancellationToken;
+
+pub(super) const CANCELLED: &str = "已停止回复";
+static COMMIT_LOCK: Mutex<()> = Mutex::new(());
+pub(super) fn cancel_tool_execution(cancel: &CancellationToken) {
+    let _guard = COMMIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cancel.cancel();
+}
+fn with_commit<T>(
+    cancel: &CancellationToken,
+    permission_cancel: &CancellationToken,
+    commit: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let _guard = COMMIT_LOCK.lock().map_err(|_| "工具提交暂不可用")?;
+    if cancel.is_cancelled() || permission_cancel.is_cancelled() {
+        return Err("工具执行已取消");
+    }
+    commit()
+}
+
+struct ExecutionContext {
+    cancel: CancellationToken,
+    permission_cancel: CancellationToken,
+}
+type ToolFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
+
+// Each implementation owns its arguments, permission declaration and execution.
+// The tool entry has no resource-specific fields or preparation rules.
+trait Tool<R>: Send + Sync {
+    fn definition(&self) -> &ToolDefinition;
+    fn prepare(&self, arguments: &str) -> Result<Box<dyn PreparedOperation<R>>, &'static str>;
+}
+trait PreparedOperation<R>: Send {
+    fn permission_requirement(&self) -> R;
+    fn preview(&self) -> ApprovalPreview {
+        ApprovalPreview::None
+    }
+    fn execute(self: Box<Self>, context: ExecutionContext) -> ToolFuture;
+}
+struct PreparedInvocation<R> {
+    tool_name: &'static str,
+    operation: Box<dyn PreparedOperation<R>>,
+}
+impl<R> PreparedInvocation<R> {
+    fn permission_request(&self, invocation_id: &str) -> PermissionRequest<R> {
+        PermissionRequest {
+            invocation_id: invocation_id.into(),
+            tool_name: self.tool_name.into(),
+            requirement: self.operation.permission_requirement(),
+        }
+    }
+}
+struct Registry<R> {
+    tools: Vec<Box<dyn Tool<R>>>,
+}
+impl<R> Registry<R> {
+    fn new(tools: Vec<Box<dyn Tool<R>>>) -> Result<Self, &'static str> {
+        let mut names = HashSet::new();
+        for tool in &tools {
+            if tool.definition().name.is_empty() || !names.insert(tool.definition().name) {
+                return Err("工具名为空或重复注册");
+            }
+        }
+        Ok(Self { tools })
+    }
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        self.tools
+            .iter()
+            .map(|tool| {
+                let definition = tool.definition();
+                ToolDefinition {
+                    name: definition.name,
+                    description: definition.description,
+                    parameters: definition.parameters.clone(),
+                }
+            })
+            .collect()
+    }
+    fn prepare(&self, call: &ToolCall) -> Result<PreparedInvocation<R>, &'static str> {
+        let tool = self
+            .tools
+            .iter()
+            .find(|tool| tool.definition().name == call.name)
+            .ok_or("此工具未注册")?;
+        Ok(PreparedInvocation {
+            tool_name: tool.definition().name,
+            operation: tool.prepare(&call.arguments)?,
+        })
+    }
+}
+fn builtin_registry() -> Registry<PermissionRequirement> {
+    Registry::new(files::tools()).expect("built-in tool names must be unique")
+}
+pub(super) fn definitions() -> Vec<ToolDefinition> {
+    builtin_registry().definitions()
+}
+
+// This gate belongs to the tool execution use case. Its context supplies a
+// policy result; application state access and UI delivery stay outside.
+async fn authorize_tool<R, F, Fut>(
+    request: PermissionRequest<R>,
+    request_authorization: F,
+) -> Result<CancellationToken, String>
+where
+    F: FnOnce(PermissionRequest<R>) -> Fut,
+    Fut: std::future::Future<Output = Result<Authorization, String>>,
+{
+    let Authorization { validity, decision } = request_authorization(request).await?;
+    if let Some(receiver) = decision {
+        let allowed = receiver.await.map_err(|_| "这条授权请求已失效")?;
+        if !allowed {
+            return Err("用户拒绝了这次工具操作，请按用户决定继续".into());
+        }
+    }
+    if validity.is_cancelled() {
+        return Err("工具授权已撤销".into());
+    }
+    Ok(validity)
+}
+
+pub(super) async fn execute_call<P, F, Fut>(
+    call: &ToolCall,
+    cancel: &CancellationToken,
+    present: P,
+    request_authorization: F,
+) -> Result<String, String>
+where
+    P: FnOnce(&str, ApprovalPreview) -> Result<(), String>,
+    F: FnOnce(PermissionRequest) -> Fut,
+    Fut: Future<Output = Result<Authorization, String>>,
+{
+    execute_with_registry(
+        builtin_registry(),
+        call,
+        cancel,
+        present,
+        request_authorization,
+    )
+    .await
+}
+
+async fn execute_with_registry<R, P, F, Fut>(
+    registry: Registry<R>,
+    call: &ToolCall,
+    cancel: &CancellationToken,
+    present: P,
+    request_authorization: F,
+) -> Result<String, String>
+where
+    R: Send + 'static,
+    P: FnOnce(&str, ApprovalPreview) -> Result<(), String>,
+    F: FnOnce(PermissionRequest<R>) -> Fut,
+    Fut: Future<Output = Result<Authorization, String>>,
+{
+    if cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
+    let invocation_id = call.id.clone();
+    let call = call.clone();
+    let worker = tauri::async_runtime::spawn_blocking(move || registry.prepare(&call));
+    let prepared = tokio::select! {
+        biased;
+        _=cancel.cancelled()=>return Err(CANCELLED.into()),
+        result=worker=>result.map_err(|_|"无法准备工具操作")??,
+    };
+    let request = prepared.permission_request(&invocation_id);
+    present(&invocation_id, prepared.operation.preview())?;
+    let permission_cancel = tokio::select! {
+        biased;
+        _=cancel.cancelled()=>return Err(CANCELLED.into()),
+        result=authorize_tool(request,request_authorization)=>result?,
+    };
+    let execution_cancel = cancel.child_token();
+    let execution = prepared.operation.execute(ExecutionContext {
+        cancel: execution_cancel.clone(),
+        permission_cancel: permission_cancel.clone(),
+    });
+    tokio::select! {
+        biased;
+        _=cancel.cancelled()=>{execution_cancel.cancel();Err(CANCELLED.into())},
+        _=permission_cancel.cancelled()=>{execution_cancel.cancel();Err("工具授权已撤销".into())},
+        result=execution=>result,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn execute(name: &str, arguments: &str) -> Result<String, &'static str> {
+    files::execute_default(name, arguments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::fs;
+    const READ_FILE: &str = "read_file";
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum CapturePermission {
+        Screen,
+    }
+    struct CaptureTool {
+        definition: ToolDefinition,
+        executions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    struct PreparedCapture {
+        executions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Tool<CapturePermission> for CaptureTool {
+        fn definition(&self) -> &ToolDefinition {
+            &self.definition
+        }
+        fn prepare(
+            &self,
+            arguments: &str,
+        ) -> Result<Box<dyn PreparedOperation<CapturePermission>>, &'static str> {
+            assert_eq!(serde_json::from_str::<Value>(arguments).unwrap(), json!({}));
+            Ok(Box::new(PreparedCapture {
+                executions: self.executions.clone(),
+            }))
+        }
+    }
+    impl PreparedOperation<CapturePermission> for PreparedCapture {
+        fn permission_requirement(&self) -> CapturePermission {
+            CapturePermission::Screen
+        }
+        fn execute(self: Box<Self>, _context: ExecutionContext) -> ToolFuture {
+            Box::pin(async move {
+                self.executions
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("test capture".into())
+            })
+        }
+    }
+    fn capture_registry(
+        executions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Registry<CapturePermission> {
+        Registry::new(vec![Box::new(CaptureTool {
+            definition: ToolDefinition {
+                name: "capture_test",
+                description: "test only, no path",
+                parameters: json!({"type":"object"}),
+            },
+            executions,
+        })])
+        .unwrap()
+    }
+    #[test]
+    fn registry_rejects_duplicate_names_instead_of_dispatching_a_different_tool() {
+        use std::sync::{atomic::AtomicUsize, Arc};
+        let executions = Arc::new(AtomicUsize::new(0));
+        let mut tools = capture_registry(executions.clone()).tools;
+        tools.extend(capture_registry(executions).tools);
+        assert!(Registry::new(tools).is_err());
+    }
+
+    #[tokio::test]
+    async fn pathless_tool_uses_its_own_requirement_and_waits_before_execution() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let executions = Arc::new(AtomicUsize::new(0));
+        let registry = capture_registry(executions.clone());
+        let call = ToolCall {
+            id: "capture_1".into(),
+            name: "capture_test".into(),
+            arguments: "{}".into(),
+        };
+        let (approve, approval) = tokio::sync::oneshot::channel();
+        let (requested, request) = tokio::sync::oneshot::channel();
+        let cancel = CancellationToken::new();
+        let execute = execute_with_registry(
+            registry,
+            &call,
+            &cancel,
+            |_, preview| {
+                assert_eq!(preview, ApprovalPreview::None);
+                Ok(())
+            },
+            |request| async move {
+                assert_eq!(request.tool_name, "capture_test");
+                assert_eq!(request.requirement, CapturePermission::Screen);
+                requested.send(()).unwrap();
+                Ok(Authorization {
+                    validity: CancellationToken::new(),
+                    decision: Some(approval),
+                })
+            },
+        );
+        let decide = async {
+            request.await.unwrap();
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+            approve.send(true).unwrap();
+        };
+        let (result, _) = tokio::join!(execute, decide);
+        assert_eq!(result.unwrap(), "test capture");
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn denied_or_revoked_pathless_tools_never_execute_and_unknown_names_fail() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let executions = Arc::new(AtomicUsize::new(0));
+        let call = ToolCall {
+            id: "capture_1".into(),
+            name: "capture_test".into(),
+            arguments: "{}".into(),
+        };
+        let cancel = CancellationToken::new();
+        let denied = execute_with_registry(
+            capture_registry(executions.clone()),
+            &call,
+            &cancel,
+            |_, _| Ok(()),
+            |_| async { Err("denied".into()) },
+        )
+        .await;
+        assert_eq!(denied.unwrap_err(), "denied");
+        let token = CancellationToken::new();
+        token.cancel();
+        assert!(execute_with_registry(
+            capture_registry(executions.clone()),
+            &call,
+            &cancel,
+            |_, _| Ok(()),
+            |_| async {
+                Ok(Authorization {
+                    validity: token,
+                    decision: None,
+                })
+            }
+        )
+        .await
+        .is_err());
+        let call = ToolCall {
+            name: "missing".into(),
+            ..call
+        };
+        assert!(execute_with_registry(
+            capture_registry(executions.clone()),
+            &call,
+            &cancel,
+            |_, _| panic!("must not present"),
+            |_| async { panic!("must not authorize") }
+        )
+        .await
+        .unwrap_err()
+        .contains("未注册"));
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn tool_entry_waits_for_policy_approval_and_handles_denial_or_expiration() {
+        use super::super::permissions::{ApprovalDecision, Permissions, ToolPermissions};
+        use std::sync::{Arc, Mutex};
+        for decision in [
+            Some(ApprovalDecision::Once),
+            Some(ApprovalDecision::Deny),
+            None,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("notes.txt");
+            fs::write(&path, "body").unwrap();
+            let call = ToolCall {
+                id: "call_read".into(),
+                name: READ_FILE.into(),
+                arguments: json!({"path":path}).to_string(),
+            };
+            let policy = Arc::new(Mutex::new(Permissions::default()));
+            let checked = policy.clone();
+            let (requested, request) = tokio::sync::oneshot::channel();
+            let cancel = CancellationToken::new();
+            let execution = execute_call(
+                &call,
+                &cancel,
+                |_, _| Ok(()),
+                move |request| async move {
+                    let (authorization, id) = {
+                        let mut policy = checked.lock().unwrap();
+                        let authorization =
+                            policy.authorize(1, request, &ToolPermissions::default())?;
+                        (authorization, policy.pending().unwrap().id)
+                    };
+                    requested.send(id).unwrap();
+                    Ok(authorization)
+                },
+            );
+            let decide = async {
+                let id = request.await.unwrap();
+                match decision {
+                    Some(decision) => policy.lock().unwrap().resolve(id, decision, None).unwrap(),
+                    None => policy.lock().unwrap().cancel_pending(),
+                }
+            };
+            let (result, _) = tokio::join!(execution, decide);
+            match decision {
+                Some(ApprovalDecision::Once) => assert_eq!(result.unwrap(), "body"),
+                Some(ApprovalDecision::Deny) => assert!(result.unwrap_err().contains("用户拒绝")),
+                None => assert!(result.unwrap_err().contains("已失效")),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
