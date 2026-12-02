@@ -1,0 +1,18 @@
+mod approval;
+mod attachment_edit;
+mod attachments;
+pub(crate) mod desktop;
+mod execution;
+mod permissions;
+mod preferences;
+mod session;
+mod tools;
+mod trace;
+mod turn;
+
+pub(crate) use desktop::{configure_trace, tool_permissions_changed, Assistant};
+pub(crate) use permissions::ToolPermissionsPatch;
+
+pub(crate) use preferences::AssistantPreferences;
+#[cfg(test)]
+pub(crate) use preferences::DEFAULT_SYSTEM_PROMPT;

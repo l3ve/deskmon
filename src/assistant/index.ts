@@ -1,0 +1,573 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
+import { DraftComposer } from "./composer";
+import { attachmentIds, prepareDraft, type DraftPart } from "./draft";
+import "./styles.css";
+import type { PermissionLevel, SessionPermissionGrant } from "./permissions";
+
+interface Message {
+  role: "user" | "assistant";
+  text: string;
+  totalTokens?: number | null;
+  completed?: boolean;
+}
+
+interface Snapshot {
+  revision: number;
+  scopeId: number;
+  keyConfigured: boolean;
+  providerName: string | null;
+  messages: Message[];
+  replyRunning: boolean;
+  error: string | null;
+  approval?: ApprovalCard | null;
+  sessionGrants?: SessionPermissionGrant[];
+  attachments: Attachment[];
+  attachmentConflict: AttachmentConflict | null;
+}
+
+interface ApprovalCard {
+  id: number;
+  toolName: string;
+  kind: "fileRead" | "fileEdit" | "directoryRead";
+  path: string;
+  oldText: string | null;
+  newText: string | null;
+  requiredLevel: PermissionLevel;
+  directories: string[];
+}
+
+export function mountAssistant(root: HTMLElement): void {
+  const controller = new AssistantController(root);
+  void controller.start();
+}
+
+class AssistantController {
+  private snapshot: Snapshot | null = null;
+  private operation: string | null = null;
+  private feedback: string | null = null;
+  private approvalId: number | null = null;
+  private grantsKey = "";
+  private attachments: Attachment[] = [];
+  private attachmentKey = "";
+  private conflictKey = "";
+  private readonly pendingAttachmentItems = new Map<number, Attachment>();
+  private readonly removingAttachments = new Set<number>();
+  private readonly unreferencedAttachments = new Set<number>();
+  private dropQueue = Promise.resolve();
+  private pendingDrops = 0;
+  private checkingDraft = 0;
+  private checkTimer: number | undefined;
+  private checkFeedback: string | null = null;
+  private readingAttachments = false;
+
+  private readonly sessionPermissions = element("details", "assistant-session-permissions");
+  private readonly sessionSummary = element("summary", "", "本会话授权 (0)");
+  private readonly sessionList = element("div", "assistant-session-list");
+  private readonly stream = element("div", "assistant-stream");
+  private readonly error = element("p", "assistant-error");
+  private readonly keyPrompt = element("section", "assistant-key-prompt");
+  private readonly keyCopy = element("p", "");
+  private readonly messages = element("section", "assistant-messages");
+  private readonly approval = element("section", "assistant-approval");
+  private readonly conflict = element("section", "assistant-approval");
+  private readonly emptyState = element("p", "assistant-empty");
+  private readonly replyStatus = element("p", "assistant-reply-status");
+  private readonly composer = element("form", "assistant-composer");
+  private readonly editor = new DraftComposer(previous => this.draftChanged(previous), () => void this.submit());
+  private readonly shelf = new AttachmentShelf(
+    id => this.editor.insertAttachment(id), id => void this.removeAttachment(id, false),
+  );
+  private readonly inputHint = element("small", "assistant-hint");
+  private readonly attachmentStatus = element("small", "assistant-hint assistant-attachment-status");
+  private readonly send = action("发送", "assistant-primary");
+  private readonly stopReply = action("停止回复");
+  private readonly reset = action("新建对话");
+  private readonly openSettings = action("打开偏好设置");
+
+  constructor(root: HTMLElement) {
+    root.className = "assistant-root";
+    const shell = element("div", "assistant-shell");
+    const header = element("header", "assistant-header");
+    const title = element("div", "settings-title-block");
+    const mark = element("span", "settings-app-mark");
+    mark.setAttribute("aria-hidden", "true");
+    title.append(mark, element("h1", "", "AI 对话"));
+    header.append(title, this.reset);
+
+    this.keyPrompt.append(this.keyCopy, this.openSettings);
+    this.error.setAttribute("role", "alert");
+
+    this.messages.setAttribute("aria-label", "对话记录");
+    this.replyStatus.setAttribute("role", "status");
+    this.stream.setAttribute("role", "region");
+    this.stream.setAttribute("aria-label", "对话内容");
+    this.stream.tabIndex = 0;
+    this.approval.hidden = true;
+    this.approval.setAttribute("aria-label", "文件操作授权");
+    this.conflict.hidden = true;
+    this.conflict.setAttribute("aria-label", "附件修改冲突");
+    this.stream.append(this.emptyState, this.messages, this.approval, this.conflict, this.replyStatus);
+    const workspace = element("section", "assistant-workspace");
+    this.sessionPermissions.append(this.sessionSummary, this.sessionList);
+    workspace.append(this.keyPrompt, this.sessionPermissions, this.shelf.root, this.stream);
+
+    this.send.type = "submit";
+
+    const composerBar = element("div", "assistant-composer-bar");
+    this.inputHint.textContent = "Enter 发送 · Shift + Enter 换行 · @ 引用附件";
+    this.inputHint.id = "assistant-input-hint";
+    this.attachmentStatus.setAttribute("role", "status");
+    this.attachmentStatus.hidden = true;
+    const composerActions = element("div", "assistant-actions");
+    composerActions.append(this.stopReply, this.send);
+    const composerHints = element("div", "assistant-composer-hints");
+    composerHints.append(this.inputHint, this.attachmentStatus);
+    composerBar.append(composerHints, composerActions);
+    this.composer.append(this.error, this.editor.root, composerBar);
+    shell.append(header, workspace, this.composer);
+    root.append(shell);
+
+    this.composer.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void this.submit();
+    });
+    this.stopReply.addEventListener("click", () => void this.run("assistant_stop_reply"));
+    this.reset.addEventListener("click", () => void this.run("assistant_reset"));
+    this.openSettings.addEventListener("click", () => void this.run("assistant_open_settings"));
+    this.render();
+  }
+
+  async start(): Promise<void> {
+    try {
+      await Promise.all([
+        listen<Snapshot>("deskmon-assistant-state", ({ payload }) => this.accept(payload)),
+        getCurrentWebview().onDragDropEvent(({ payload }) => {
+          this.composer.classList.toggle("is-dropping", payload.type === "enter" || payload.type === "over");
+          if (payload.type === "drop") this.dropAttachments(payload.paths);
+        }),
+      ]);
+    } catch (error) {
+      this.feedback = String(error);
+      this.renderError();
+    }
+    await this.refresh();
+    window.addEventListener("focus", () => void this.refresh().then(() => this.scheduleDraftCheck()));
+  }
+
+  private dropAttachments(paths: string[]): void {
+    if (!paths.length) return;
+    const origin = this.editor.dropTarget();
+    const scope = this.snapshot?.scopeId;
+    this.pendingDrops += 1;
+    this.renderControls();
+    this.dropQueue = this.dropQueue.then(async () => {
+      if (scope !== undefined && scope !== this.snapshot?.scopeId) return;
+      try {
+        const result = await invoke<AddAttachmentsResult>("assistant_add_attachments", { paths });
+        if (scope !== undefined && scope !== this.snapshot?.scopeId) return;
+        for (const item of result.attachments) {
+          if (!this.snapshot?.attachments?.some(existing => existing.id === item.id)) {
+            this.pendingAttachmentItems.set(item.id, item);
+          }
+        }
+        this.syncAttachments();
+        this.editor.insertDropped(result.attachments.map(item => item.id), origin);
+        this.feedback = result.errors.length ? result.errors.join("\n") : null;
+        this.renderError();
+        const refreshed = await this.refresh();
+        if (refreshed && scope === this.snapshot?.scopeId) {
+          for (const item of result.attachments) this.pendingAttachmentItems.delete(item.id);
+          this.syncAttachments();
+        }
+      } catch (error) {
+        if (scope !== undefined && scope !== this.snapshot?.scopeId) return;
+        this.feedback = String(error);
+        this.renderError();
+      }
+    }).finally(() => {
+      this.pendingDrops -= 1;
+      this.renderControls();
+      this.removeUnusedAttachments();
+    });
+  }
+
+  private async refresh(): Promise<boolean> {
+    try {
+      this.accept(await invoke<Snapshot>("assistant_snapshot"));
+      return true;
+    } catch (error) {
+      this.feedback = String(error);
+      this.renderError();
+      return false;
+    }
+  }
+
+  private accept(snapshot: Snapshot): void {
+    const previous = this.snapshot;
+    if (previous && snapshot.revision <= previous.revision) return;
+
+    const atEnd = this.stream.scrollHeight - this.stream.scrollTop - this.stream.clientHeight < 48;
+    const streamBounds = this.stream.getBoundingClientRect();
+    const replyBottom = this.replyStatus.getBoundingClientRect().bottom;
+    const followingReply = replyBottom >= streamBounds.top && replyBottom <= streamBounds.bottom + 48;
+    const scopeChanged = previous && previous.scopeId !== snapshot.scopeId;
+    this.snapshot = snapshot;
+    if (scopeChanged) {
+      this.attachments = [];
+      this.pendingAttachmentItems.clear();
+      this.removingAttachments.clear();
+      this.unreferencedAttachments.clear();
+      this.editor.clear();
+    }
+    this.syncAttachments();
+    if (snapshot.providerName !== previous?.providerName || snapshot.keyConfigured !== previous?.keyConfigured) {
+      this.scheduleDraftCheck();
+    }
+
+    const messagesChanged = snapshot.messages.length !== previous?.messages.length ||
+      snapshot.messages.some((message, index) => {
+        const old = previous?.messages[index];
+        return message.text !== old?.text || message.completed !== old?.completed ||
+          message.totalTokens !== old?.totalTokens;
+      });
+    this.render();
+    if (scopeChanged) {
+      this.stream.scrollTop = 0;
+    } else if ((messagesChanged || snapshot.approval?.id !== previous?.approval?.id
+      || snapshot.attachmentConflict?.id !== previous?.attachmentConflict?.id) && (atEnd || followingReply)) {
+      const next = snapshot.attachmentConflict ? this.conflict : snapshot.approval ? this.approval : this.replyStatus;
+      next.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  private async submit(): Promise<void> {
+    if (this.send.disabled || this.editor.isComposing) return;
+    const parts = prepareDraft(this.editor.draft);
+    const version = this.editor.version;
+    const scope = this.snapshot?.scopeId;
+    this.editor.focus();
+    this.readingAttachments = attachmentIds(parts).size > 0;
+    this.cancelDraftCheck();
+    const sent = await this.run("assistant_send", { parts });
+    this.readingAttachments = false;
+    if (sent && this.snapshot?.scopeId === scope && this.editor.version === version && !this.editor.isComposing) {
+      this.editor.clear();
+    }
+    this.scheduleDraftCheck();
+    this.removeUnusedAttachments();
+    this.renderControls();
+  }
+
+  private draftChanged(previous: readonly DraftPart[]): void {
+    const current = attachmentIds(this.editor.draft);
+    for (const id of attachmentIds(previous)) {
+      if (!current.has(id) && this.attachments.some(item => item.id === id && !item.sent)) {
+        this.unreferencedAttachments.add(id);
+      }
+    }
+    this.scheduleDraftCheck();
+    this.renderControls();
+    this.removeUnusedAttachments();
+  }
+
+  private syncAttachments(): void {
+    const confirmed = this.snapshot?.attachments ?? [];
+    for (const item of confirmed) this.pendingAttachmentItems.delete(item.id);
+    this.attachments = [...confirmed, ...this.pendingAttachmentItems.values()];
+    const key = JSON.stringify([this.attachments, [...this.removingAttachments]]);
+    if (this.attachmentKey === key) return;
+    this.attachmentKey = key;
+    this.editor.setAttachments(this.attachments, this.removingAttachments);
+    this.renderControls();
+    this.scheduleDraftCheck();
+  }
+
+  private removeUnusedAttachments(): void {
+    if (this.operation === "assistant_send" || this.pendingDrops) return;
+    const current = attachmentIds(this.editor.draft);
+    for (const id of this.unreferencedAttachments) {
+      this.unreferencedAttachments.delete(id);
+      if (!current.has(id) && this.attachments.some(item => item.id === id && !item.sent)) {
+        void this.removeAttachment(id, true);
+      }
+    }
+  }
+
+  private async removeAttachment(id: number, onlyUnsent: boolean): Promise<void> {
+    const scope = this.snapshot?.scopeId;
+    if (scope === undefined || this.removingAttachments.has(id) || this.operation === "assistant_send") return;
+    this.removingAttachments.add(id);
+    this.syncAttachments();
+    try {
+      await invoke<void>("assistant_remove_attachment", { id, onlyUnsent });
+      if (scope !== this.snapshot?.scopeId) return;
+      this.pendingAttachmentItems.delete(id);
+      await this.refresh();
+    } catch (error) {
+      if (scope !== this.snapshot?.scopeId) return;
+      this.feedback = String(error);
+      this.renderError();
+    } finally {
+      if (scope === this.snapshot?.scopeId) {
+        this.removingAttachments.delete(id);
+        this.syncAttachments();
+        this.renderControls();
+      }
+    }
+  }
+
+  private cancelDraftCheck(): void {
+    this.checkingDraft += 1;
+    window.clearTimeout(this.checkTimer);
+    this.checkFeedback = null;
+    this.renderError();
+  }
+
+  private scheduleDraftCheck(): void {
+    this.cancelDraftCheck();
+    const parts = prepareDraft(this.editor.draft);
+    if (!this.snapshot || this.operation === "assistant_send" || !attachmentIds(parts).size) return;
+    const checkId = this.checkingDraft;
+    this.checkTimer = window.setTimeout(() => void this.checkDraft(checkId, parts), 180);
+  }
+
+  private async checkDraft(checkId: number, parts: DraftPart[]): Promise<void> {
+    let error: string | null;
+    try {
+      error = await invoke<string | null>("assistant_check_attachments", { parts });
+    } catch (reason) {
+      error = String(reason);
+    }
+    if (checkId !== this.checkingDraft) return;
+    this.checkFeedback = error;
+    this.renderError();
+  }
+
+  private async run(command: string, args?: Record<string, unknown>): Promise<boolean> {
+    if (this.operation) return false;
+    this.operation = command;
+    this.feedback = null;
+    this.renderControls();
+    this.renderError();
+    try {
+      await invoke<void>(command, args);
+      if (command !== "assistant_open_settings") await this.refresh();
+      return true;
+    } catch (error) {
+      this.feedback = String(error);
+      return false;
+    } finally {
+      this.operation = null;
+      this.renderControls();
+      this.renderError();
+    }
+  }
+
+  private render(): void {
+    const snapshot = this.snapshot;
+    this.keyPrompt.hidden = !snapshot || snapshot.keyConfigured;
+    setText(this.keyCopy, `先在偏好设置里配置 ${this.providerName()} API Key。`);
+    this.emptyState.hidden = Boolean(snapshot && (!snapshot.keyConfigured || snapshot.messages.length));
+    setText(this.emptyState, snapshot ? "输入消息开始对话。" : "正在读取对话…");
+    const reply = snapshot?.attachmentConflict ? "等待处理附件修改冲突…"
+      : snapshot?.approval ? "等待文件授权…" : "正在回复…";
+    setText(this.replyStatus, snapshot?.replyRunning ? reply : "");
+    this.replyStatus.classList.toggle("is-responding", Boolean(snapshot?.replyRunning));
+    this.renderMessages(snapshot?.messages ?? []);
+    this.renderApproval(snapshot?.approval ?? null);
+    this.renderAttachmentConflict(snapshot?.attachmentConflict ?? null);
+    this.renderSessionPermissions(snapshot?.sessionGrants ?? []);
+    this.renderControls();
+    this.renderError();
+  }
+
+  private providerName(): string {
+    return this.snapshot?.providerName ?? "模型服务";
+  }
+
+  private renderAttachmentConflict(conflict: AttachmentConflict | null): void {
+    this.conflict.hidden = !conflict;
+    const key = JSON.stringify(conflict);
+    if (key === this.conflictKey) return;
+    this.conflictKey = key;
+    this.conflict.replaceChildren();
+    if (!conflict) return;
+    const controls = element("div", "assistant-actions");
+    const choices = [["reread", "重新读取"], ["cancel", "取消修改"]];
+    if (conflict.canForce) choices.unshift(["force", "强制覆盖"]);
+    for (const [decision, label] of choices) {
+      const button = action(label);
+      button.addEventListener("click", () => void this.run(
+        "assistant_resolve_attachment_conflict", { id: conflict.id, decision },
+      ));
+      controls.append(button);
+    }
+    this.conflict.append(
+      element("h2", "", "附件已发生变化"),
+      element("p", "assistant-approval-path", conflict.path),
+      controls,
+    );
+  }
+
+  private renderApproval(card: ApprovalCard | null): void {
+    this.approval.hidden = !card;
+    if (!card) {
+      this.approvalId = null;
+      this.approval.replaceChildren();
+      return;
+    }
+    if (this.approvalId === card.id) return;
+    this.approvalId = card.id;
+    const editing = card.kind === "fileEdit";
+    const directoryRead = card.kind === "directoryRead";
+    const title = directoryRead ? "目录读取授权" : editing ? "文件修改授权" : "文件读取授权";
+    this.approval.replaceChildren(
+      element("h2", "", title),
+      element("p", "assistant-approval-tool", card.toolName),
+      element("p", "assistant-approval-path", card.path),
+    );
+    if (editing) {
+      const diff = element("div", "assistant-approval-diff");
+      diff.append(
+        element("p", "", "修改前"), element("pre", "assistant-diff-before", card.oldText ?? ""),
+        element("p", "", "修改后"), element("pre", "assistant-diff-after", card.newText ?? ""),
+      );
+      this.approval.append(diff);
+    } else {
+      this.approval.append(element("p", "", `读取结果会发送给 ${this.providerName()}。`));
+    }
+    const capability = card.requiredLevel === 2 ? "读写" : "读取";
+    this.approval.append(element("p", "assistant-approval-tool",
+      `本会话授权为 ${card.requiredLevel} 级，覆盖匹配范围的持久设置。${card.requiredLevel === 2 ? "读写包含覆盖、清空内容及删除文件。" : "读取包含搜索文件和列出目录。"}`));
+    const actions = element("div", "assistant-actions");
+    const decisions = [["deny", "拒绝"], ["once", "允许本次"]];
+    if (!directoryRead) decisions.push(["sessionFile", `本会话允许${capability}此文件`]);
+    for (const [decision, label] of decisions) {
+      const button = action(label);
+      button.addEventListener("click", () => void this.run(
+        "assistant_resolve_approval", { approvalId: card.id, decision },
+      ));
+      actions.append(button);
+    }
+    this.approval.append(actions);
+    if (card.directories.length) {
+      const directoryRow = element("div", "assistant-directory-approval");
+      const label = element("label", "", "目录授权范围（包含子目录）");
+      const directory = element("select", "assistant-permission-select");
+      directory.id = "approval-directory-scope";
+      label.htmlFor = directory.id;
+      for (const path of card.directories) {
+        const option = element("option", "", path);
+        option.value = path;
+        directory.append(option);
+      }
+      const allow = action(`本会话允许${capability}所选目录`);
+      allow.addEventListener("click", () => void this.run("assistant_resolve_approval", {
+        approvalId: card.id, decision: "sessionDirectory", directory: directory.value,
+      }));
+      directoryRow.append(label, directory, allow);
+      this.approval.append(directoryRow);
+    }
+  }
+
+  private renderSessionPermissions(grants: SessionPermissionGrant[]): void {
+    const key = JSON.stringify(grants);
+    if (this.grantsKey === key) return;
+    this.grantsKey = key;
+    this.sessionSummary.textContent = `本会话授权 (${grants.length})`;
+    this.sessionList.replaceChildren();
+    if (!grants.length) {
+      this.sessionList.append(element("p", "assistant-hint", "暂无会话授权。"));
+      return;
+    }
+    this.sessionList.append(element("p", "assistant-hint", "会话规则覆盖持久设置；撤销授权会停止当前回复。"));
+    for (const grant of grants) {
+      const row = element("div", "assistant-session-rule");
+      const copy = element("div", "");
+      copy.append(element("p", "assistant-approval-path", grant.path),
+        element("small", "assistant-hint", `${grant.kind === "file" ? "文件" : "目录及子目录"} · ${grant.level} 级 · 覆盖持久设置`));
+      const revoke = action("撤销");
+      revoke.addEventListener("click", () => void this.run("assistant_revoke_permissions", { grantId: grant.id }));
+      row.append(copy, revoke);
+      this.sessionList.append(row);
+    }
+    const revokeAll = action("撤销全部会话授权");
+    revokeAll.addEventListener("click", () => void this.run("assistant_revoke_permissions"));
+    this.sessionList.append(revokeAll);
+  }
+
+  private renderMessages(messages: Message[]): void {
+    this.messages.setAttribute("aria-busy", String(this.snapshot?.replyRunning ?? false));
+    while (this.messages.children.length > messages.length) this.messages.lastElementChild?.remove();
+    messages.forEach((message, index) => {
+      let article = this.messages.children[index];
+      if (!article) {
+        article = element("article", "assistant-message");
+        article.append(
+          element("p", "assistant-message-author"),
+          element("p", "assistant-message-text"),
+          element("p", "assistant-message-usage"),
+        );
+        this.messages.append(article);
+      }
+      article.classList.toggle("assistant-message-user", message.role === "user");
+      setText(article.children[0], message.role === "user" ? "你" : this.providerName());
+      setText(article.children[1], message.text);
+      const showUsage = message.role === "assistant" && Boolean(message.completed);
+      const usage = article.children[2] as HTMLElement;
+      setText(usage, message.totalTokens == null
+        ? "本次 token 用量未返回"
+        : `本次消耗 ${message.totalTokens.toLocaleString("en-US")} tokens`);
+      usage.hidden = !showUsage;
+      (article as HTMLElement).hidden = !message.text && !showUsage;
+    });
+  }
+
+  private renderError(): void {
+    const error = this.feedback ?? this.snapshot?.error ?? this.checkFeedback;
+    setText(this.error, error ?? "");
+    this.error.hidden = !error;
+  }
+
+  private renderControls(): void {
+    const snapshot = this.snapshot;
+    const busy = Boolean(this.operation);
+    const draft = prepareDraft(this.editor.draft);
+    this.send.disabled = !snapshot?.keyConfigured || snapshot.replyRunning || busy || this.pendingDrops > 0
+      || !draft.length || draft.some(part => part.type === "attachment" && this.removingAttachments.has(part.id));
+    this.attachmentStatus.hidden = !this.readingAttachments && !this.pendingDrops;
+    setText(this.attachmentStatus, this.readingAttachments ? "正在读取附件…" : "正在添加附件…");
+    this.shelf.render(this.attachments, this.removingAttachments, this.readingAttachments || this.operation === "assistant_send");
+    this.stopReply.hidden = !snapshot?.replyRunning;
+    this.stopReply.disabled = busy;
+    this.reset.disabled = !snapshot || busy;
+    this.openSettings.disabled = busy;
+    this.approval.querySelectorAll("button, select").forEach(control => { (control as HTMLButtonElement | HTMLSelectElement).disabled = busy; });
+    this.conflict.querySelectorAll("button").forEach(button => { button.disabled = busy; });
+    this.sessionPermissions.querySelectorAll("button").forEach(button => { button.disabled = busy; });
+  }
+}
+
+function element<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function action(label: string, className = ""): HTMLButtonElement {
+  const button = element("button", `ghost-button ${className}`, label);
+  button.type = "button";
+  return button;
+}
+
+function setText(node: Element, text: string): void {
+  if (node.textContent !== text) node.textContent = text;
+}

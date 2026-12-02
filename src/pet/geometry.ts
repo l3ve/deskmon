@@ -1,4 +1,5 @@
-import type { Dimensions, MonitorPayload, Point, Rect, WindowFramePayload } from "../types";
+import type { Dimensions, Point, Rect } from "../geometry";
+import type { MonitorPayload, WindowFramePayload } from "./types";
 
 export function randomBetween(min: number, max: number): number {
   return min + Math.random() * (max - min);

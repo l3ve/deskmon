@@ -1,0 +1,277 @@
+.pet-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#pet-canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  cursor: grab;
+  image-rendering: pixelated;
+  background: transparent;
+}
+
+#pet-canvas:active {
+  cursor: grabbing;
+}
+
+.reminder-presentation {
+  --notification-outline: #4b3a7c;
+  --notification-surface: #f9f8ff;
+  --notification-highlight: #ffffff;
+  --notification-inset: #c9c0eb;
+  --notification-accent: #6e5aa7;
+  --notification-accent-soft: #ded9f3;
+  --notification-text: #241c3b;
+  --notification-muted: #756a8f;
+  --notification-card-x: 16px;
+  --notification-card-y: 0px;
+  --notification-card-height: 116px;
+  --notification-frame-height: 152px;
+  position: absolute;
+  z-index: 3;
+  display: block;
+  cursor: grab;
+  pointer-events: auto;
+}
+
+.reminder-presentation:active {
+  cursor: grabbing;
+}
+
+.reminder-presentation[hidden] {
+  display: none;
+}
+
+.reminder-presentation[data-measuring="true"] {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.reminder-frame {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  width: 360px;
+  height: var(--notification-frame-height);
+  overflow: visible;
+  pointer-events: none;
+  shape-rendering: crispEdges;
+}
+
+.reminder-frame-group,
+.reminder-frame-shadow,
+.reminder-frame-layer {
+  display: none;
+}
+
+.reminder-presentation[data-placement="right"]
+  .reminder-frame-group[data-placement="right"],
+.reminder-presentation[data-placement="left"]
+  .reminder-frame-group[data-placement="left"],
+.reminder-presentation[data-placement="below"]
+  .reminder-frame-group[data-placement="below"] {
+  display: block;
+}
+
+.reminder-presentation[data-layers="1"]
+  .reminder-frame-shadow[data-layers="1"],
+.reminder-presentation[data-layers="2"]
+  .reminder-frame-shadow[data-layers="2"],
+.reminder-presentation[data-layers="3"]
+  .reminder-frame-shadow[data-layers="3"],
+.reminder-presentation[data-layers="4"]
+  .reminder-frame-shadow[data-layers="4"] {
+  display: block;
+  fill: rgba(36, 28, 59, 0.25);
+}
+
+.reminder-presentation[data-layers="2"]
+  .reminder-frame-layer[data-depth="1"],
+.reminder-presentation[data-layers="3"]
+  .reminder-frame-layer[data-depth="1"],
+.reminder-presentation[data-layers="3"]
+  .reminder-frame-layer[data-depth="2"],
+.reminder-presentation[data-layers="4"]
+  .reminder-frame-layer[data-depth="1"],
+.reminder-presentation[data-layers="4"]
+  .reminder-frame-layer[data-depth="2"],
+.reminder-presentation[data-layers="4"]
+  .reminder-frame-layer[data-depth="3"] {
+  display: block;
+}
+
+.reminder-frame-layer[data-depth="1"]
+  .reminder-frame-layer-outline {
+  fill: #b5a9df;
+}
+
+.reminder-frame-layer[data-depth="1"]
+  .reminder-frame-layer-surface {
+  fill: #ded9f3;
+}
+
+.reminder-frame-layer[data-depth="2"]
+  .reminder-frame-layer-outline {
+  fill: #8f7cc4;
+}
+
+.reminder-frame-layer[data-depth="2"]
+  .reminder-frame-layer-surface {
+  fill: #b5a9df;
+}
+
+.reminder-frame-layer[data-depth="3"]
+  .reminder-frame-layer-outline {
+  fill: var(--notification-outline);
+}
+
+.reminder-frame-layer[data-depth="3"]
+  .reminder-frame-layer-surface {
+  fill: var(--notification-accent);
+}
+
+.reminder-frame-main-outline {
+  fill: var(--notification-outline);
+}
+
+.reminder-frame-main-surface {
+  fill: var(--notification-surface);
+}
+
+.reminder-frame-highlight,
+.reminder-frame-inset {
+  fill: none;
+  stroke-width: 2px;
+  vector-effect: non-scaling-stroke;
+}
+
+.reminder-frame-highlight {
+  stroke: var(--notification-highlight);
+}
+
+.reminder-frame-inset {
+  stroke: var(--notification-inset);
+}
+
+.reminder-card {
+  position: absolute;
+  z-index: 2;
+  top: var(--notification-card-y);
+  left: var(--notification-card-x);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 10px;
+  width: 312px;
+  height: var(--notification-card-height);
+  padding: 14px 24px 16px;
+  overflow: hidden;
+  color: var(--notification-text);
+  background: transparent;
+}
+
+.reminder-presentation[data-measuring="true"] .reminder-card {
+  grid-template-rows: auto auto;
+  height: auto;
+  min-height: 116px;
+  overflow: visible;
+}
+
+.reminder-presentation[data-tone="error"] {
+  --notification-outline: #8f3f4b;
+  --notification-inset: #efc6ca;
+  --notification-accent: #d46666;
+  --notification-accent-soft: #f2d6d8;
+  --notification-text: #451d25;
+  --notification-muted: #8c5860;
+}
+
+.reminder-presentation[data-placement="left"] {
+  --notification-card-x: 0px;
+}
+
+.reminder-presentation[data-placement="below"] {
+  --notification-card-y: 12px;
+}
+
+.reminder-header {
+  display: flex;
+  align-items: center;
+  min-height: 24px;
+  gap: 8px;
+}
+
+.reminder-header[hidden] {
+  display: none;
+}
+
+.reminder-title,
+.reminder-count {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 0;
+  color: #ffffff;
+  background: var(--notification-accent);
+  font-size: 11px;
+  font-weight: 750;
+  line-height: 1;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  clip-path: polygon(
+    4px 0,
+    calc(100% - 4px) 0,
+    calc(100% - 4px) 2px,
+    100% 2px,
+    100% calc(100% - 2px),
+    calc(100% - 4px) calc(100% - 2px),
+    calc(100% - 4px) 100%,
+    4px 100%,
+    4px calc(100% - 2px),
+    0 calc(100% - 2px),
+    0 2px,
+    4px 2px
+  );
+}
+
+.reminder-title {
+  max-width: 208px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reminder-count {
+  margin-left: auto;
+  color: var(--notification-outline);
+  background: var(--notification-accent-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.reminder-title[hidden],
+.reminder-count[hidden] {
+  display: none;
+}
+
+.reminder-body {
+  align-self: start;
+  margin: 0;
+  overflow: hidden;
+  color: var(--notification-text);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.4;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.reminder-header[hidden] + .reminder-body {
+  align-self: center;
+}

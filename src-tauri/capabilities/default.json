@@ -6,6 +6,7 @@
     "pet",
     "settings",
     "remember",
+    "assistant",
     "screenshot-*"
   ],
   "permissions": [

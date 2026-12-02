@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Point } from "../types";
+import type { Point } from "../geometry";
 import {
   advanceCursorInteraction,
   createCursorInteractionState,

@@ -2,7 +2,7 @@
 
 ## Key Files
 
-- `src/pet.ts`: 桌宠控制器，负责拖拽、移动循环、单次倒计时 mood、统一提醒事件接入和原生小菜单。
+- `src/pet/index.ts`: 桌宠控制器，负责拖拽、移动循环、单次倒计时 mood、统一提醒事件接入和原生小菜单。
 - `src/pet/activityCadence.ts`: 桌宠活动节奏策略，集中管理安静/标准/活泼的速度、run 概率、休息窗口、到达阈值和状态切换节奏常量。
 - `src/pet/cursorInteraction.ts`: 鼠标互动纯逻辑状态机，负责快速移动判定、注意、短追逐、观察、冷却、边界和阻塞规则。
 - `src/pet/geometry.ts`: 桌宠前端坐标、插值、移动和矩形 clamp 工具。
@@ -11,21 +11,38 @@
 - `src/pet/reminderPresentation/dialog.ts`: 会话内部 DOM Adapter，负责最终正文高度测量、呈现、交互事件和实时悬停状态。
 - `src/pet/reminderPresentation/frame.ts`: 会话内部动态像素 SVG 外框、尖角和叠卡几何。
 - `src/pet/reminderPresentation/layout.ts`: 会话内部布局 Implementation，保持桌宠锚点并按右、左、下选择位置。
-- `src/settings.ts`: 设置窗口前端，负责桌宠、单次倒计时、截图、CLI 安装状态和活动区域配置。
+- `src/settings/`: 设置窗口入口编排面板和保存队列，独立面板负责助手、截图、CLI、倒计时和活动区域交互。
 - `src/pet/slime.ts`: 默认史莱姆 sprite sheet 加载、逐帧裁剪、锚点归一化和代码绘制兜底。
 - `src/assets/slime/*.png`: 默认史莱姆 7 个状态的 sprite sheet 素材。
-- `src-tauri/src/lib.rs`: macOS 窗口、统一通知路由、托盘菜单、倒计时 worker 和应用编排。
-- `src-tauri/src/countdown.rs`: 未运行/运行中两态的单次倒计时、结束时间和一次性完成规则。
-- `src-tauri/src/geometry.rs`: 后端屏幕、活动区域、宠物物理尺寸和可见工作区 clamp 逻辑。
-- `src-tauri/src/screenshot.rs`: 区域截图任务锁、目录检查、英文时间文件名、重名避让、原生执行和结果分类。
-- `src-tauri/src/external_notification.rs`: `deskmon notify` 参数、本地 Unix Socket、端点权限和 CLI 安装归属管理。
-- `src-tauri/src/settings.rs`: 用户偏好类型、默认值、逻辑尺寸映射和 settings.json 读写。
-- `src-tauri/src/global_shortcuts.rs`: Tauri 全局热键、唯一原生注册 ID、截图绑定事务和录入暂停/恢复。
+- `src-tauri/src/lib.rs`: Tauri 启动、状态注册、事件与命令注册。
+- `src-tauri/src/pet/mod.rs`、`menus.rs`: 桌宠窗口和原生菜单。
+- `src-tauri/src/countdown/mod.rs` 和 `countdown/desktop.rs`: 单次倒计时状态规则、运行 worker 和事件发布。
+- `src-tauri/src/pet/geometry.rs`: 桌宠屏幕、活动区域、物理尺寸和可见工作区 clamp 逻辑。
+- `src-tauri/src/screenshot/mod.rs` 和 `screenshot/desktop.rs`: 区域截图会话、窗口、Tauri 命令、原生截图、识别编排和 PNG 保存。
+- `src-tauri/src/notifications/mod.rs`: 统一提醒路由、CLI 监听启动和 Tauri 命令。
+- `src-tauri/src/notifications/cli.rs`: `deskmon notify` 参数、本地 Unix Socket、端点权限和 CLI 安装归属管理。
+- `src-tauri/src/settings/`: 私有偏好状态和事务提交；`storage.rs` 管设置文件及迁移，`window.rs` 管设置窗口。`app_preferences.rs` 编排跨功能设置保存和设置页快照。
+- `src-tauri/src/screenshot/shortcut.rs`: 截图热键绑定事务、录入暂停/恢复和原生回调。
+- `src-tauri/src/platform/`: 通用主线程调度、快捷键注册标识、窗口前置、对话框、剪贴板基础操作和应用数据原子替换。
+- `src-tauri/src/assistant/`: `session.rs` 管会话和最近完整轮次，`turn.rs` 管模型与工具编排，`desktop.rs` 管窗口、命令和事件发布，`preferences.rs` 定义助手配置。
+- `src-tauri/src/assistant/attachments.rs` 管结构化草稿、会话附件引用、元数据预检和发送时读取；`attachment_edit.rs` 管写回附件的冲突和同一授权下重试。
+- `src-tauri/src/model/mod.rs`: AI 对话与截图识别的模型路由、适配器接口及统一消息和工具类型。
+- `src-tauri/src/model/deepseek.rs`: DeepSeek 专属模型、端点、请求字段、图片限制及旧钥匙串标识。
+- `src-tauri/src/model/chat_transport.rs`: 通用兼容端点适配器及可复用的 HTTP/SSE 编解码。
+- `src-tauri/src/screenshot/recognition.rs` 拥有截图转写提示和文字结果规则；`src-tauri/src/model/image_upload.rs` 按适配器限制编码上传图像。
+- `src-tauri/src/model/credential.rs`: 按适配器提供的条目标识读写 macOS 钥匙串。
+- `src-tauri/src/assistant/tools/mod.rs`: Tool/PreparedOperation/Registry 通用接口、权限请求包装、统一授权与异步执行。`assistant/execution.rs` 负责取消与最终提交互斥。
+- `src-tauri/src/assistant/tools/directories.rs`: `read_dir(path)` 授权后枚举目录当前层，最多 200 项与 64 KiB，含隐藏项，链接只返回类型；macOS 用目录句柄枚举并复核身份。`tools/paths.rs` 共用本地路径展开。
+- `src-tauri/src/assistant/tools/files.rs`: 文件工具的 schema/参数、File 权限声明、路径与版本准备、授权后的读取/搜索/精确替换。
+- `src-tauri/src/assistant/permissions.rs`: 通用请求、资源规则与状态；authorize 返回 Authorization（有效期和可选审批结果），等级/范围与逐条撤销。
+- `src-tauri/src/assistant/approval.rs`: 审批预览缓存、显式卡片类型与前端投影，按轮次和工具调用 ID 关联；展示数据不进入权限模块。
+- `src-tauri/src/assistant/trace.rs`: 本地 AI 对话 JSONL 日志，负责事件关联、凭据脱敏和私有目录写入。
+- `src/assistant/`: AI 对话窗口、输入、流式回复及工具权限 IPC 类型。
 - `src-tauri/vendor/global-hotkey/README.deskmon.md`: global-hotkey 0.8 的 macOS 独占注册上游修复来源及升级移除条件。
 - `src-tauri/assets/tray-icon.png`: macOS 菜单栏专用 template 图标，编译进 Rust，不放进 `src-tauri/icons`。
-- `src-tauri/src/remember.rs`: 「记忆中」临时状态、记忆链加密存储和旧版数据清理。
-- `src-tauri/src/memory_chain_paste.rs`: macOS 顺序粘贴，负责全局 ⌘V、应用焦点和剪贴板所有权。
-- `src/remember.ts`: 「回忆」窗口，负责搜索、记忆中和记忆链管理。
+- `src-tauri/src/remember/`: `mod.rs` 管记忆链规则，`recent.rs` 管临时历史，`storage.rs` 管加密读写与迁移，`clipboard_monitor.rs` 管剪贴板采样基线，`desktop.rs` 管桌面适配。
+- `src-tauri/src/remember/paste.rs`: macOS 顺序粘贴，负责全局 ⌘V、应用焦点和剪贴板所有权。
+- `src/remember/`、`src/screenshot/`: 各功能的入口与 IPC 数据类型。
 - `docs/prds/001-tauri-mac-desktop-pet.md`: V1 产品边界和交互规格。
 - `docs/prds/002-remember-clipboard-history.md`: “记忆力”剪贴板历史功能边界和实现决策。
 - `docs/prds/003-remember-variable-library.md`: “记忆力”变量库的 key/value 私密取出、搜索和自动清理边界。
@@ -38,9 +55,12 @@
 - `docs/prds/010-cursor-chase-interaction.md`: 鼠标追逐互动 PRD，覆盖快速移动触发、点击安全圈、短追逐、观察冷却和状态优先级边界。
 - `docs/prds/011-unified-pet-dialog-notifications.md`: 当前提醒、消息队列、通知路由与单次倒计时的权威 PRD，已实现并合并。
 - `docs/prds/012-memory-chain.md`: 「回忆」与记忆链的顺序粘贴、退场规则和验收条件。
+- `docs/prds/013-ai-file-tool-permissions.md`: AI 文件工具权限等级、作用范围、审批与撤销的需求和验收条件。
+- `docs/prds/014-screenshot-ai-text-extraction.md`: 截图文字识别、无损上传、完整原文复制、通知预览和取消规则。
+- `docs/prds/015-ai-conversation-attachments.md`: 对话附件的最终需求，包含光标引用、附件栏、发送时读取、单次授权、跨轮来源和写回冲突，补充 013。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
-- `.ai/logs/README.md`: 按日期汇总工程里程碑；历史日志保持原貌。
+- `.ai/logs/`: 按日期保存工程日志；历史日志保持原貌。
 - `docs/designs/remember-variable-library.svg`: “记忆力”变量库窗口设计图源文件。
 - `docs/designs/remember-variable-library.png`: “记忆力”变量库窗口设计图预览。
 - `docs/designs/remember-variable-library-ui-flow.svg`: “记忆力”变量库完整交互状态总览图。
@@ -51,6 +71,8 @@
 
 ## Important Decisions
 
+- `src-tauri/src` 中有子模块的模块使用目录内的 `mod.rs` 作为入口，单文件模块使用同名 `.rs` 文件。
+- 各功能模块定义自己的配置类型、默认值和校验，`settings/` 负责组装、持久化和迁移。设置文件继续使用原有字段，功能模块经对应的偏好接口读写。
 - Deskmon 整体使用 MIT License 发布；Node 与 Rust 包元数据统一使用 SPDX 标识 `MIT`。
 - 左键单击宠物不触发操作；右键打开宠物小菜单。
 - 鼠标悬停在宠物上时，自主移动暂停，但动画和计时器继续。
@@ -74,7 +96,7 @@
 - 桌宠动画优化的下一步边界是先调代码节奏：以标准档为主手感，同步校准安静/活泼，不新增状态、不改 PNG 素材、不加新设置。
 - 桌宠活动档位参数从 `pet.ts` 移到 `src/pet/activityCadence.ts`；到达目标后的休息会保留本轮选中的 `idle`/`sleep`，避免 `sleep` 只闪一帧。
 - 桌宠前端保持 Module 边界：`pet.ts` 只传提醒、锚点和暂停事件；统一提醒完整会话放在 `reminderPresentation/`。
-- Tauri 后端保持模块边界：`lib.rs` 只做 command、窗口/菜单和应用编排；屏幕/活动区域算法放 `geometry.rs`，settings 类型和持久化放 `settings.rs`。
+- `lib.rs` 负责 Tauri 组装；桌宠模块负责窗口状态和活动区域约束。`get_bootstrap` 返回桌宠所需的只读快照，`get_desktop_snapshot` 返回设置页的只读快照。倒计时范围和活动区域最小尺寸由后端提供。
 - `src-tauri/icons` 只保留 `tauri.conf.json` 的 `bundle.icon` 声明项：`32x32.png`、`128x128.png`、`128x128@2x.png`、`icon.icns`、`icon.ico`。
 - `idle/sleep/timer-waiting/celebrate/dragged` 当前按 6x1 切帧，`walk/run` 按 6x2 切帧。
 - `walk/run` 的 6x2 帧表按方向分行播放：walk 第 0 行向左、第 1 行向右；run 第 0 行向右、第 1 行向左，不能把两行当连续 12 帧循环。
@@ -109,13 +131,14 @@
 - PRD 008 原地标注会用透明无边框覆盖层替换 macOS 原生框选器；固定输出 PNG、不包含鼠标，框选、保存和通知全程无声音。
 - 截图期间不隐藏、暂停、移动或修改宠物与倒计时状态；用户框选到 Deskmon 时允许它出现在图片中。
 - 截图默认保存到系统桌面，可在设置中选择自定义目录或恢复默认；目录不存在时自动创建，文件名使用 `Deskmon_YYYY-MM-DD_HH-mm-ss.png` 并以序号规避覆盖。
-- 截图不写剪贴板、不进入“记忆力”、不做预览或历史；成功通知文件名，取消保持安静，权限或保存失败走原生提示/系统通知。
+- 常规截图不把图片写入剪贴板、记忆力或截图历史；保存成功通知文件名，取消保持安静，权限或保存失败走原生提示/系统通知。
+- 主动点击「AI 文字提取」时，按选择的模型接口发送未标注的原始分辨率选区。DeepSeek 发送较小的无损 WebP 或原 PNG，兼容接口发送 PNG。识别成功后先复制纯文本，再结束记忆链取用。请求和结果不进入 AI 对话历史或对话日志。
 - `/usr/sbin/screencapture -i -s -t png` 只适用于已实现的基础截图；原地标注需要选区坐标和原位置编辑，不能继续依赖该命令。
 - 截图自定义目录用可选字符串持久化；`None` 始终表示动态解析系统桌面，不能把当前用户桌面绝对路径写成默认值。
-- 截图任务锁是 `ScreenshotCoordinator` 的运行期 Mutex 状态，贯穿框选、编辑和保存；成功、取消和失败都显式 `finish`，重复请求静默忽略。
+- 截图任务锁由 `ScreenshotCoordinator` 管理。保存或提取成功时结束任务，保存或提取失败时保留编辑会话。AI 提取绑定捕获 ID，取消后迟到的请求和回复无法作用于新选区。
 - 区域截图标注 V1 会覆盖 007 的原生框选、立即保存和截图声音规则：松开后在原位置冻结选区，只有点击保存才生成 PNG。
 - 原地标注通过按显示器建立的透明覆盖层实现；选区限制在鼠标按下的显示器内，覆盖层 UI 必须排除在截图外，但宠物和其他 Deskmon 窗口不能被排除。
-- 编辑工具栏跟随选区，固定提供矩形、箭头、文字、撤销、丢弃和保存；不打开普通编辑窗口，不提供快捷键、样式设置、对象编辑或重做。
+- 编辑工具栏跟随选区，提供矩形、箭头、文字、撤销、AI 文字提取、丢弃和保存；不打开普通编辑窗口，不提供样式设置、对象编辑或重做。
 - 编辑期间选区保持正常亮度，选区外延续框选阶段的轻度灰色遮罩并保持实时变化；其他显示器整屏变暗，点击仍由覆盖层拦截，保存成功或丢弃后才移除遮罩并恢复底层交互。
 - 小于 `10 × 10 px` 的选区视为误操作并继续框选；有效选区固定后不能移动、缩放或二次裁剪。
 - 保存成功关闭覆盖层并发送无声音系统通知；保存失败保留截图与标注，目录修复后必须由用户再次点击保存。
@@ -126,6 +149,34 @@
 - 截图覆盖层中的 `[hidden]` 需要专用 CSS 强制 `display: none`，避免工具栏的 `display: grid` 覆盖 HTML 隐藏属性。
 - 截图工具栏初始隐藏；有效选区完成后按下方优先、上方兜底定位，正常选区与工具栏之间保持 8px 间距。
 - MCP 试验优先作为开发期本地 stdio server，暴露 repo 状态、日志、PRD 和 QA 动作；不要把 AI 对话/长期记忆直接并入 V1 产品体验，涉及剪贴板或笔记本内容时默认只读或显式确认。
+- AI 对话默认接入 DeepSeek，也可以配置 HTTPS Chat Completions 端点。对话和截图各有独立模型名。DeepSeek 继续使用旧钥匙串条目，兼容服务凭据按完整规范化端点隔离。
+- 模型服务接入通过 `ModelAdapter` 实现对话和截图转写，在模型配置入口注册。对话历史使用 `ChatMessage`，具体协议的消息编解码由适配器处理。
+- 每次对话模型请求发送完整工具定义。工具调用和结果作为对话轮次的一部分保存，并按调用 ID 成对回传。
+- System Prompt 在 AI 偏好设置编辑并保存到 settings.json，保存后下一轮生效。本轮发送时固定提示词供全部工具往返使用。缺失字段及恢复默认使用 `model/mod.rs` 的默认提示词。
+- AI 回复结束后显示本轮各次模型请求的 total_tokens 合计。缓存命中包含在输入 token 内。统计缺失或中断时显示用量未返回。
+- 文件工具的 path 为绝对路径或 ~/ 路径。执行权限以规范化后的实际文件授权为准，取代本轮消息文字匹配。读取与搜索共享单文件会话授权。
+- 文件权限等级：0 全部询问（默认）、1 自动读取搜索、2 自动读写删除；仅提供 read/search/edit，本轮不新增创建或删除工具。持久设置为 defaultLevel + directories，旧 ask/allow/deny 配置迁移为默认 0。
+- complete_turn 的工具回调仅传 calls 与 cancel，不透传 home 等具体工具依赖。文件工具内部仅在 ~/ 路径时调用主目录解析器，使用与 Tauri 相同的 dirs 库；测试在文件实现内注入解析器，不修改进程 HOME。
+- 工具执行用例归 tools/mod.rs：execute_call 必经 authorize_tool；Registry、PreparedInvocation 与具体操作不向对话模块暴露。permissions.rs 解释规则，对话模块仅桥接会话/设置/预览。集成测试也走统一入口。
+- 具体 PreparedOperation 返回自身权限需求 R 与独立预览；通用 PreparedInvocation 只包装 PermissionRequest<R> 的身份和需求，不构造 File。默认 R 为当前生产 PermissionRequirement，已有策略为 File；新增资源类型时补充对应策略与展示。无路径测试工具只用于验证通用链路，不注册到生产。
+- `approval.rs` 按 turn_id + invocation_id 将预览与 PendingAuthorization 组装为卡片；执行结束移除对应预览，停止/重置/撤销/修改设置清理预览。前端旧字段仅由展示层输出。
+- 通用执行器只负责注册查找、准备、授权和执行，不规定具体参数/资源字段。文件实现的 prepare 只解析参数、真实路径及元数据；正文在授权后读取，并校验设备/inode、大小、mtime 与 ctime，提交前复核正文。变更检测精度依赖文件系统。
+- 会话文件/目录规则严格覆盖持久设置，包括低等级覆盖高等级；同层文件优先于目录、最深目录优先。规则按路径分量匹配，目录包含子目录。
+- 停止回复取消待审批；新对话/退出清除会话授权；修改设置保留会话规则但停止当前回复。授权列表支持单条/全部撤销，撤销后按剩余规则重算。审批 ID 和授权 ID 单调递增，审批绑定实际路径与文件元数据版本；修改正文快照在授权后读取，提交前复核。
+- 持久目录只在新增时规范化到真实路径，保留项不能再次 canonicalize，防止目录被替换为符号链接后无关保存把授权迁移到其他目标。缺失目录仍可移除。
+- 异常持久权限字段单独回退至默认 0，不重置无关设置；命令 patch 严格校验等级、新目录和重复路径。目录新增同时固定路径与等级，保存其他规则保留新增草稿。
+- 会话授权事件带递增 revision，设置页忽略过期快照；会话授权卡片只允许选择列出的真实上级目录。
+- 取消与最终文件提交共用 COMMIT_LOCK，停止/撤销返回后旧任务无法再提交。已经完成的提交保留。
+- `read_file` 本地上限为 8 MiB；模型上下文按 token 计量，文件正文和对话历史共用额度。字节上限不能保证模型上下文一定容纳。
+- `edit_file(path, old_text, new_text)` 精确替换唯一且非空的原文，空 new_text 删除该段。临时文件同目录原子替换，保留 POSIX 权限、所有权、macOS ACL 和扩展属性。
+- 文件编辑在进程内串行，提交前重读目标检测变化。工具参数流式累积上限为 128 KiB。
+- `search_file(path, query, max_results?)` 区分大小写字面搜索，每个匹配行一项，默认 20 项、最多 100 项。返回行列号及前后两行，长行预览和 64 KiB 返回预算均有截断标记。
+- AI 对话附件栏保存会话内本地引用。原生拖放检查元数据，显式引用后点击发送只读取本轮文件的最新内容。带附件的历史轮次保留用户引用、来源路径和最终回复，避免工具参数或结果再次传出原附件。
+- 后续普通消息可用历史附件的来源路径调用文件工具，按当前读写权限执行；历史编号仅用于原消息，不跨轮推断文件。HistoryTurn 记录是否含附件来源，独立于界面显示文本。
+- 附件正文随当前用户消息完整发送。read_file 的 attachment 编号仅返回本轮已加载的文本，无需再次访问磁盘或审批；其他文件通过 path 走原有读取权限。提示词须明确正文已提供，防止模型误称缺少内容或路径。
+- 附件写回把本轮文本快照绑定到原文件和现有写入授权。强行写入仅替换最新版中仍唯一匹配的原文；重新读取复用本次授权；取消后本轮对该路径的写入被拒绝。
+- AI 对话日志由用户在偏好设置主动开启，默认关闭。每个会话独立写入本地 JSONL，记录实际请求及 SSE，API Key 和认证头排除。见 `docs/assistant-trace.md`。
+- AI 对话日志文件名使用 `ai-log-年月日时分-会话标识.jsonl`，取会话首次写日志时的本地时间并固定到会话结束。
 - `deskmon notify` 只公开 macOS 本地 CLI；应用未运行时静默成功，不自动启动应用。
 - PRD 011 要求所有可见宠物提醒保持原位置和常态尺寸，不再放大、居中或缩回；成功和普通提醒只按原尺寸播放一轮 `celebrate`，错误保持 `idle`。
 - README 只描述当前已实现能力；历史方案留在 PRD 与日志中，不再混入当前使用说明。
@@ -156,6 +207,8 @@
 - 暖白实面承载核心内容；阴影只用于宠物提醒、截图工具栏等悬浮元素，普通面板不做阴影卡片。
 - 宠物提醒统一为浅色像素框；截图保留中性遮罩；原生菜单只给主要入口增加少量像素图标。
 
+- `read_dir` 声明 Directory 资源与读取权限；目录审批候选包含本目录及上级目录，文件单项授权不能用于目录枚举。
+
 ## Known Issues
 
 - `timer-waiting` 曾出现第 5 帧左缘被切平；原因是第 5 帧左侧轮廓溢出到第 4 帧右边界，不能简单当残影删除。
@@ -163,7 +216,7 @@
 ## Things To Avoid
 
 - 不要用每秒 `set_menu` 重建原生菜单来刷新倒计时。
-- 替换 `src/assets/slime/*.png` 时不要改帧布局，除非同步更新 `src/pet.ts` 里的 `slimeSpriteSheets` 配置。
+- 替换 `src/assets/slime/*.png` 时不要改帧布局，除非同步更新 `src/pet/slime.ts` 里的 sprite sheet 配置。
 - 不要在代码里按颜色阈值主动去除 sprite 白边，边缘和透明度问题应通过素材本身解决。
 - 不要在运行时做通用连通域碎片删除，避免误删庆祝粒子、沙漏等非主体元素。
 - 清理 sprite sheet 边缘组件前，要先确认它不是相邻帧溢出的真实轮廓。

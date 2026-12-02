@@ -1,0 +1,630 @@
+use super::{
+    attachment_edit::{ConflictDecision, EditModel, TurnEdits},
+    attachments::{self, AddedAttachments, DraftFailure, DraftPart, DropPreflight},
+    permissions::{ApprovalDecision, PermissionRequest},
+    session::{KeyStatus, PermissionSnapshot, Session, Snapshot},
+    tools,
+    trace::TraceStatus,
+    turn::{self, TurnContext},
+};
+use crate::{
+    model::{ChatClient, ChatMessage, Provider, ToolCall},
+    platform::{dialogs::pick_folder, show_window_in_front},
+    settings::{
+        model_preferences,
+        window::{open_settings_window_at, WINDOW as SETTINGS_WINDOW},
+        PreferencesState,
+    },
+};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tauri::{
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
+    WindowEvent,
+};
+use tokio_util::sync::CancellationToken;
+
+const WINDOW: &str = "assistant";
+const STATE_EVENT: &str = "deskmon-assistant-state";
+
+#[derive(Default)]
+pub(crate) struct Assistant {
+    state: Mutex<Session>,
+    key_access: Mutex<()>,
+    trace_access: Mutex<()>,
+}
+
+pub(crate) fn open_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        return show_window_in_front(&window);
+    }
+    let window =
+        WebviewWindowBuilder::new(&app, WINDOW, WebviewUrl::App("index.html#assistant".into()))
+            .title("AI 对话")
+            .inner_size(820.0, 700.0)
+            .min_inner_size(560.0, 480.0)
+            .center()
+            .resizable(true)
+            .build()
+            .map_err(|err| err.to_string())?;
+    show_window_in_front(&window)
+}
+
+pub(crate) fn handle_window_event(window: &Window, event: &WindowEvent) {
+    if window.label() == WINDOW {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = window.hide();
+        }
+    }
+}
+
+pub(crate) fn tool_permissions_changed(app: &AppHandle) -> Result<(), String> {
+    update(app, Session::permissions_changed)
+}
+
+fn require_permission_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != WINDOW && window.label() != SETTINGS_WINDOW {
+        return Err("此窗口无法管理文件授权".into());
+    }
+    Ok(())
+}
+#[tauri::command]
+pub(crate) fn assistant_session_permissions(
+    window: WebviewWindow,
+) -> Result<PermissionSnapshot, String> {
+    require_permission_window(&window)?;
+    with_state(window.app_handle(), |state| state.permission_snapshot())
+}
+#[tauri::command]
+pub(crate) fn assistant_revoke_permissions(
+    window: WebviewWindow,
+    grant_id: Option<u64>,
+) -> Result<(), String> {
+    require_permission_window(&window)?;
+    update(window.app_handle(), |state| {
+        state.revoke_permissions(grant_id)
+    })
+}
+#[tauri::command]
+pub(crate) async fn assistant_choose_permission_directory(
+    window: WebviewWindow,
+) -> Result<Option<PathBuf>, String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || pick_folder(&app, "选择文件工具授权目录"))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) fn assistant_resolve_approval(
+    window: WebviewWindow,
+    approval_id: u64,
+    decision: ApprovalDecision,
+    directory: Option<PathBuf>,
+) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    update(window.app_handle(), |state| {
+        state.resolve_approval(approval_id, decision, directory.as_deref())
+    })
+}
+
+#[tauri::command]
+pub(crate) fn assistant_resolve_attachment_conflict(
+    window: WebviewWindow,
+    id: u64,
+    decision: ConflictDecision,
+) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    update(window.app_handle(), |state| {
+        state.resolve_attachment_conflict(id, decision)
+    })
+}
+
+fn require_window(window: &WebviewWindow, label: &str) -> Result<(), String> {
+    if window.label() != label {
+        return Err("此窗口无法调用该功能".into());
+    }
+    Ok(())
+}
+
+fn with_state<T>(app: &AppHandle, f: impl FnOnce(&Session) -> T) -> Result<T, String> {
+    let shared = app.state::<Assistant>();
+    let state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
+    Ok(f(&state))
+}
+
+fn update<T>(
+    app: &AppHandle,
+    f: impl FnOnce(&mut Session) -> Result<T, String>,
+) -> Result<T, String> {
+    let (result, snapshot, grants_changed) = {
+        let shared = app.state::<Assistant>();
+        let mut state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
+        state.update(f)?
+    };
+    if let Some(permissions) = grants_changed {
+        let _ = app.emit_to(
+            SETTINGS_WINDOW,
+            "deskmon-assistant-permissions",
+            permissions,
+        );
+    }
+    let _ = app.emit_to(WINDOW, STATE_EVENT, snapshot);
+    Ok(result)
+}
+
+fn set_key_status(app: &AppHandle, status: KeyStatus) -> Result<(), String> {
+    if !with_state(app, |state| state.key_status() == Some(&status))? {
+        update(app, |state| {
+            state.set_key_status(status);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn with_key_access<T>(app: &AppHandle, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let shared = app.state::<Assistant>();
+    let _guard = shared.key_access.lock().map_err(|_| "暂时无法访问钥匙串")?;
+    f()
+}
+
+pub(crate) fn configure_trace(app: &AppHandle, enabled: bool) {
+    let directory = app
+        .path()
+        .app_log_dir()
+        .ok()
+        .map(|path| path.join("assistant"));
+    let _ = with_state(app, |state| state.trace().configure(directory, enabled));
+}
+
+#[tauri::command]
+pub(crate) fn assistant_log_status(window: WebviewWindow) -> Result<TraceStatus, String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    with_state(window.app_handle(), |state| state.trace().status())
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_set_log_enabled(
+    window: WebviewWindow,
+    enabled: bool,
+) -> Result<TraceStatus, String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    let app = window.app_handle().clone();
+    let trace = with_state(&app, |state| state.trace().clone())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let assistant = app.state::<Assistant>();
+        let _guard = assistant
+            .trace_access
+            .lock()
+            .map_err(|_| "暂时无法更新 AI 对话日志设置")?;
+        if enabled {
+            trace.prepare_directory()?;
+        }
+        app.state::<PreferencesState>()
+            .update_assistant(&app, |settings| {
+                settings.trace_enabled = enabled;
+                Ok(())
+            })
+            .map_err(|_| "无法保存 AI 对话日志设置")?;
+        trace.set_enabled(enabled);
+        Ok(trace.status())
+    })
+    .await
+    .map_err(|_| "暂时无法更新 AI 对话日志设置")?
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_open_log_directory(window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    let trace = with_state(window.app_handle(), |state| state.trace().clone())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let directory = trace.prepare_directory()?;
+        let opened = std::process::Command::new("/usr/bin/open")
+            .arg(directory)
+            .status()
+            .map_err(|_| "无法打开日志目录")?;
+        if !opened.success() {
+            return Err("无法打开日志目录".into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "暂时无法打开日志目录")?
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_key_status(window: WebviewWindow) -> Result<KeyStatus, String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_key_access(&app, || {
+            let provider = model_preferences(&app)?.provider()?;
+            let status = KeyStatus::new(provider.name().into(), provider.key()?.is_some());
+            set_key_status(&app, status.clone())?;
+            Ok(status)
+        })
+    })
+    .await
+    .map_err(|_| "暂时无法读取钥匙串")?
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_save_key(window: WebviewWindow, key: String) -> Result<(), String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_key_access(&app, || {
+            let provider = model_preferences(&app)?.provider()?;
+            provider.save_key(&key)?;
+            set_key_status(&app, KeyStatus::new(provider.name().into(), true))
+        })
+    })
+    .await
+    .map_err(|_| "暂时无法保存 API Key")?
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_clear_key(window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_key_access(&app, || {
+            let provider = model_preferences(&app)?.provider()?;
+            provider.clear_key()?;
+            update(&app, |state| {
+                state.set_key_status(KeyStatus::new(provider.name().into(), false));
+                state.cancel_reply();
+                Ok(())
+            })
+        })
+    })
+    .await
+    .map_err(|_| "暂时无法清除 API Key")?
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_snapshot(window: WebviewWindow) -> Result<Snapshot, String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle().clone();
+    if with_state(&app, |state| state.key_status().is_none())? {
+        let provider = model_preferences(&app)?.provider()?;
+        let provider_name = provider.name().to_owned();
+        let access_app = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            with_key_access(&access_app, || {
+                let configured = provider.key()?.is_some();
+                set_key_status(
+                    &access_app,
+                    KeyStatus::new(provider.name().into(), configured),
+                )
+            })
+        })
+        .await;
+        let mut snapshot = with_state(&app, Session::snapshot)?;
+        snapshot.provider_name.get_or_insert(provider_name);
+        return Ok(snapshot);
+    }
+    with_state(&app, Session::snapshot)
+}
+
+#[tauri::command]
+pub(crate) fn assistant_open_settings(window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle();
+    open_settings_window_at(app.clone(), "index.html#settings?assistant")?;
+    let _ = app.emit_to(SETTINGS_WINDOW, "deskmon-settings-open-assistant", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn assistant_reset(window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    update(window.app_handle(), |state| {
+        state.reset_chat();
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub(crate) fn assistant_stop_reply(window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    update(window.app_handle(), |state| {
+        state.cancel_reply();
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_add_attachments(
+    window: WebviewWindow,
+    paths: Vec<PathBuf>,
+) -> Result<AddedAttachments, String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle().clone();
+    let scope = with_state(&app, Session::scope_id)?;
+    let supports_images = model_preferences(&app)?
+        .chat_model()?
+        .supports_attachment_images();
+    let preflight = tauri::async_runtime::spawn_blocking(move || {
+        DropPreflight::inspect(paths, supports_images)
+    })
+    .await
+    .map_err(|_| "暂时无法检查附件")?;
+    update(&app, |state| {
+        require_scope(state, scope)?;
+        Ok(state.attachments.accept(preflight))
+    })
+}
+
+#[tauri::command]
+pub(crate) fn assistant_remove_attachment(
+    window: WebviewWindow,
+    id: u64,
+    only_unsent: Option<bool>,
+) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    update(window.app_handle(), |state| {
+        state.attachments.remove(id, only_unsent.unwrap_or(false));
+        Ok(())
+    })
+}
+
+fn assistant_system_prompt(app: &AppHandle) -> Result<String, String> {
+    app.state::<PreferencesState>()
+        .read_assistant(|settings| settings.system_prompt.clone())
+        .map_err(|_| "无法读取 AI 对话设置".into())
+}
+
+fn require_scope(state: &Session, scope: u64) -> Result<(), String> {
+    if scope != state.scope_id() {
+        return Err("对话已切换，请重新添加附件".into());
+    }
+    Ok(())
+}
+
+fn attachment_failure(app: &AppHandle, scope: u64, failure: DraftFailure) -> String {
+    let _ = update(app, |state| {
+        require_scope(state, scope)?;
+        state.attachments.failure(&failure);
+        Ok(())
+    });
+    failure.message
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_check_attachments(
+    window: WebviewWindow,
+    parts: Vec<DraftPart>,
+) -> Result<Option<String>, String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle().clone();
+    let (history_bytes, draft) = with_state(&app, |state| {
+        (state.history_bytes(), state.attachments.resolve(parts))
+    })?;
+    let draft = match draft {
+        Ok(draft) if draft.has_attachments() => draft,
+        Ok(_) => return Ok(None),
+        Err(error) => return Ok(Some(error)),
+    };
+    let client = model_preferences(&app)?.chat_model()?;
+    let supports_images = client.supports_attachment_images();
+    let budget = client
+        .attachment_text_budget_bytes()
+        .saturating_sub(assistant_system_prompt(&app)?.len())
+        .saturating_sub(history_bytes);
+    let result = tauri::async_runtime::spawn_blocking(move || draft.check(supports_images, budget))
+        .await
+        .map_err(|_| "暂时无法检查附件")?;
+    Ok(result.err().map(|failure| failure.message))
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_send(
+    window: WebviewWindow,
+    parts: Vec<DraftPart>,
+) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle().clone();
+    let system_prompt = assistant_system_prompt(&app)?;
+    let client = Arc::new(model_preferences(&app)?.chat_model()?);
+    let (scope, history_bytes, draft) = with_state(&app, |state| {
+        (
+            state.scope_id(),
+            state.history_bytes(),
+            state.attachments.resolve(parts),
+        )
+    })?;
+    let draft = draft?;
+    let items = draft.items.clone();
+    let supports_images = client.supports_attachment_images();
+    let budget = client
+        .attachment_text_budget_bytes()
+        .saturating_sub(system_prompt.len())
+        .saturating_sub(history_bytes);
+    let loaded = tauri::async_runtime::spawn_blocking(move || draft.load(supports_images, budget))
+        .await
+        .map_err(|_| "暂时无法读取附件")?
+        .map_err(|failure| attachment_failure(&app, scope, failure))?;
+    let images = attachments::encode_images(&client, loaded.images)
+        .await
+        .map_err(|failure| attachment_failure(&app, scope, failure))?;
+    let context = update(&app, |state| {
+        require_scope(state, scope)?;
+        if !state.attachments.contains(&items) {
+            return Err("发送期间附件已移除，请检查后重试".into());
+        }
+        let mut context = state.begin_reply(loaded.display, system_prompt)?;
+        state.attachments.mark_sent(&items);
+        if !items.is_empty() {
+            context.user_reference = Some(loaded.reference);
+            context.user_content = Some(if images.is_empty() {
+                ChatMessage::User(loaded.prompt)
+            } else {
+                ChatMessage::UserWithImages {
+                    content: loaded.prompt,
+                    images,
+                }
+            });
+        }
+        Ok(context)
+    })?;
+    tauri::async_runtime::spawn(run_reply(app, context, client, loaded.text_edits));
+    Ok(())
+}
+
+async fn run_reply(
+    app: AppHandle,
+    context: TurnContext,
+    client: Arc<ChatClient>,
+    text_edits: BTreeMap<usize, tools::TextSnapshot>,
+) {
+    let id = context.id;
+    let app = &app;
+    let connection = read_required_key(app, client.provider()).await;
+    let attachment_edits = TurnEdits {
+        files: text_edits,
+        intent: context.text.clone(),
+        system_prompt: context.system_prompt.clone(),
+        history: context.history.clone(),
+    };
+    let tool_key = connection.as_ref().ok().cloned();
+    let connection = std::future::ready(connection.map(|key| (client.clone(), key)));
+    let client = client.as_ref();
+    let attachment_edits = &attachment_edits;
+    let tool_key = tool_key.as_deref();
+    let requests = context.requests.clone();
+    let requests = requests.as_ref();
+    let result = turn::run(
+        context,
+        connection,
+        |text| {
+            let _ = update(app, |state| state.append_reply(id, text));
+        },
+        |call, cancel| async move {
+            if let Some(content) = attachment_edits.read(&call)? {
+                Ok(content)
+            } else if let Some(edit) = tools::attachment_edit(&call)? {
+                let key = tool_key.ok_or("暂时无法读取 API Key")?;
+                execute_attachment_edit(
+                    app,
+                    id,
+                    &call.id,
+                    edit,
+                    &cancel,
+                    attachment_edits,
+                    EditModel {
+                        client,
+                        key,
+                        requests,
+                    },
+                )
+                .await
+            } else {
+                execute_tool(app, id, &call, &cancel).await
+            }
+        },
+    )
+    .await;
+    let _ = update(app, |state| state.finish_reply(id, result));
+}
+
+async fn read_required_key(app: &AppHandle, provider: &Provider) -> Result<String, String> {
+    let key_app = app.clone();
+    let provider = provider.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_key_access(&key_app, || {
+            let key = provider.key()?;
+            set_key_status(
+                &key_app,
+                KeyStatus::new(provider.name().into(), key.is_some()),
+            )?;
+            key.ok_or_else(|| provider.missing_key_message())
+        })
+    })
+    .await
+    .map_err(|_| "暂时无法读取钥匙串".to_string())?
+}
+
+async fn execute_tool(
+    app: &AppHandle,
+    turn: u64,
+    call: &ToolCall,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    let result = tools::execute_call(
+        call,
+        cancel,
+        |invocation, preview| {
+            update(app, |state| {
+                state.register_approval_preview(turn, invocation, preview)
+            })
+        },
+        |request| async move { tool_authorization(app, turn, request) },
+    )
+    .await;
+    let _ = update(app, |state| {
+        state.remove_approval_preview(turn, &call.id);
+        Ok(())
+    });
+    result
+}
+
+fn tool_authorization(
+    app: &AppHandle,
+    turn: u64,
+    request: PermissionRequest,
+) -> Result<super::permissions::Authorization, String> {
+    app.state::<PreferencesState>()
+        .read_assistant(|settings| {
+            update(app, |state| {
+                state.authorize_tool(turn, request, &settings.tool_permissions)
+            })
+        })
+        .map_err(|_| "无法读取工具权限")?
+}
+
+async fn execute_attachment_edit(
+    app: &AppHandle,
+    turn: u64,
+    invocation: &str,
+    edit: tools::AttachmentEdit,
+    cancel: &CancellationToken,
+    edits: &TurnEdits,
+    model: EditModel<'_>,
+) -> Result<String, String> {
+    let request = edit.permission(edits.file(&edit)?.path.clone(), invocation);
+    update(app, |state| {
+        state.register_approval_preview(turn, invocation, edit.preview())
+    })?;
+    let permission = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(tools::CANCELLED.into()),
+        result = tools::authorize_tool(request, |request| async move {
+            tool_authorization(app, turn, request)
+        }) => result,
+    };
+    let _ = update(app, |state| {
+        state.remove_approval_preview(turn, invocation);
+        Ok(())
+    });
+    let permission = permission?;
+    let result = edits
+        .apply(edit, model, cancel, &permission, |path, can_force| {
+            update(app, |state| {
+                state.begin_attachment_conflict(turn, path, can_force)
+            })
+            .map(|(_, receive)| receive)
+        })
+        .await;
+    let _ = update(app, |state| {
+        state.clear_attachment_conflict(turn);
+        Ok(())
+    });
+    result
+}
