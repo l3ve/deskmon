@@ -13,6 +13,7 @@ pub(crate) enum PermissionLevel {
     Ask = 0,
     Read = 1,
     Write = 2,
+    Full = 3,
 }
 impl TryFrom<u8> for PermissionLevel {
     type Error = &'static str;
@@ -21,7 +22,8 @@ impl TryFrom<u8> for PermissionLevel {
             0 => Ok(Self::Ask),
             1 => Ok(Self::Read),
             2 => Ok(Self::Write),
-            _ => Err("文件权限等级必须为 0、1 或 2"),
+            3 => Ok(Self::Full),
+            _ => Err("工具权限等级必须为 0、1、2 或 3"),
         }
     }
 }
@@ -51,13 +53,26 @@ impl From<FileAccess> for PermissionLevel {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DirectoryRule {
     pub(crate) path: PathBuf,
+    #[serde(deserialize_with = "directory_level")]
     pub(crate) level: PermissionLevel,
+}
+
+fn directory_level<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PermissionLevel, D::Error> {
+    let level = PermissionLevel::deserialize(deserializer)?;
+    if level == PermissionLevel::Full {
+        return Err(serde::de::Error::custom("目录权限等级必须为 0、1 或 2"));
+    }
+    Ok(level)
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct ToolPermissions {
     pub(crate) default_level: PermissionLevel,
     pub(crate) directories: Vec<DirectoryRule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_access_confirmed: Option<bool>,
 }
 
 impl ToolPermissions {
@@ -69,6 +84,12 @@ impl ToolPermissions {
         let value = serde_json::Value::deserialize(deserializer)?;
         let permissions = serde_json::from_value::<Self>(value)
             .ok()
+            .filter(|permissions| {
+                // Older versions rejected level 3. Only honor it when the
+                // new settings path recorded an explicit selection.
+                permissions.default_level != PermissionLevel::Full
+                    || permissions.full_access_confirmed == Some(true)
+            })
             .filter(|permissions| {
                 let mut seen = HashSet::new();
                 permissions.directories.iter().all(|rule| {
@@ -94,6 +115,7 @@ impl ToolPermissionsPatch {
     pub(crate) fn apply(self, current: &mut ToolPermissions) -> Result<(), String> {
         if let Some(value) = self.default_level {
             current.default_level = value;
+            current.full_access_confirmed = (value == PermissionLevel::Full).then_some(true);
         }
         if let Some(mut rules) = self.directories {
             let existing: HashSet<_> = current
@@ -143,6 +165,7 @@ impl ToolPermissionsPatch {
 pub(crate) enum ScopeKind {
     File,
     Directory,
+    BashDirectory,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -152,29 +175,39 @@ pub(crate) struct SessionGrant {
     pub(crate) kind: ScopeKind,
     pub(crate) level: PermissionLevel,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub(super) struct BashDirectory {
+    pub(super) path: PathBuf,
+    pub(super) access: FileAccess,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub(super) struct BashPermissions {
+    pub(super) directories: Vec<BashDirectory>,
+    pub(super) network: bool,
+}
+
 // The authorization contract contains capabilities and resources only.
 // New resource categories extend this enum without changing authorize_tool.
 #[derive(Clone, Debug)]
 pub(super) enum PermissionRequirement {
     File { path: PathBuf, access: FileAccess },
     Directory { path: PathBuf },
+    Bash(BashPermissions),
 }
 impl PermissionRequirement {
-    pub(super) fn path(&self) -> &Path {
+    pub(super) fn file_target(&self) -> Option<(&Path, FileAccess)> {
         match self {
-            Self::File { path, .. } | Self::Directory { path } => path,
-        }
-    }
-    pub(super) fn access(&self) -> FileAccess {
-        match self {
-            Self::File { access, .. } => *access,
-            Self::Directory { .. } => FileAccess::Read,
+            Self::File { path, access } => Some((path, *access)),
+            Self::Directory { path } => Some((path, FileAccess::Read)),
+            Self::Bash(_) => None,
         }
     }
     pub(super) fn session_directories(&self) -> Vec<PathBuf> {
         match self {
             Self::File { path, .. } => path.ancestors().skip(1).map(Path::to_path_buf).collect(),
             Self::Directory { path } => path.ancestors().map(Path::to_path_buf).collect(),
+            Self::Bash(_) => Vec::new(),
         }
     }
 }
@@ -194,6 +227,7 @@ pub(super) struct PendingAuthorization {
 pub(super) struct Authorization {
     pub(super) validity: CancellationToken,
     pub(super) decision: Option<oneshot::Receiver<bool>>,
+    pub(super) full_access: bool,
 }
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -201,6 +235,7 @@ pub(crate) enum ApprovalDecision {
     Once,
     SessionFile,
     SessionDirectory,
+    SessionBash,
     Deny,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -221,6 +256,7 @@ pub(super) struct Permissions {
     pending: Option<PendingApproval>,
     grants: Vec<SessionGrant>,
     denied: HashSet<(u64, FileAccess, PathBuf)>,
+    denied_bash: HashSet<(u64, BashPermissions)>,
     revision_cancel: CancellationToken,
 }
 impl Permissions {
@@ -238,6 +274,7 @@ impl Permissions {
         Ok(Authorization {
             validity: self.revision_cancel(),
             decision,
+            full_access: settings.default_level == PermissionLevel::Full,
         })
     }
     pub(super) fn check(
@@ -246,6 +283,9 @@ impl Permissions {
         requirement: &PermissionRequirement,
         settings: &ToolPermissions,
     ) -> Check {
+        if settings.default_level == PermissionLevel::Full {
+            return Check::Allow;
+        }
         match requirement {
             PermissionRequirement::File { path, access } => {
                 self.check_file(turn, *access, path, settings)
@@ -253,7 +293,44 @@ impl Permissions {
             PermissionRequirement::Directory { path } => {
                 self.check_path(turn, FileAccess::Read, path, settings, ScopeKind::Directory)
             }
+            PermissionRequirement::Bash(permissions) => self.check_bash(turn, permissions),
         }
+    }
+    fn check_bash(&self, turn: u64, permissions: &BashPermissions) -> Check {
+        if self.denied_bash.contains(&(turn, permissions.clone())) {
+            return Check::Deny;
+        }
+        if !permissions.network
+            && !permissions.directories.is_empty()
+            && self.bash_grants_cover(&permissions.directories)
+        {
+            return Check::Allow;
+        }
+        Check::Ask
+    }
+    fn bash_grants_cover(&self, requested: &[BashDirectory]) -> bool {
+        let grants: Vec<_> = self
+            .grants
+            .iter()
+            .filter(|grant| grant.kind == ScopeKind::BashDirectory)
+            .collect();
+        requested.iter().all(|scope| {
+            let level = grants
+                .iter()
+                .filter(|grant| scope.path.starts_with(&grant.path))
+                .max_by_key(|grant| grant.path.components().count())
+                .map(|grant| grant.level)
+                .unwrap_or_default();
+            level >= PermissionLevel::from(scope.access)
+        }) && grants.iter().all(|grant| {
+            // A broader write scope is reusable only if it preserves narrower
+            // read-only boundaries that were part of a session authorization.
+            requested
+                .iter()
+                .filter(|scope| grant.path.starts_with(&scope.path))
+                .max_by_key(|scope| scope.path.components().count())
+                .is_none_or(|scope| PermissionLevel::from(scope.access) <= grant.level)
+        })
     }
     fn check_file(
         &self,
@@ -281,6 +358,7 @@ impl Permissions {
             .filter(|rule| match rule.kind {
                 ScopeKind::File => kind == ScopeKind::File && rule.path == path,
                 ScopeKind::Directory => path.starts_with(&rule.path),
+                ScopeKind::BashDirectory => false,
             })
             .max_by_key(|rule| (rule.kind == ScopeKind::File, rule.path.components().count()));
         let level = session.map(|rule| rule.level).unwrap_or_else(|| {
@@ -313,6 +391,7 @@ impl Permissions {
     pub(super) fn invalidate(&mut self) {
         self.cancel_pending();
         self.denied.clear();
+        self.denied_bash.clear();
         super::execution::cancel(&self.revision_cancel);
         self.revision_cancel = CancellationToken::new();
     }
@@ -328,7 +407,16 @@ impl Permissions {
                 .iter()
                 .position(|grant| grant.id == id)
                 .ok_or("这条会话授权已失效")?;
-            self.grants.remove(index);
+            let revoked = self.grants.remove(index);
+            if revoked.kind == ScopeKind::BashDirectory && revoked.level == PermissionLevel::Read {
+                // Removing a narrower read-only rule must not re-enable writes
+                // that were blocked underneath an enclosing Bash grant.
+                self.grants.retain(|grant| {
+                    grant.kind != ScopeKind::BashDirectory
+                        || grant.level != PermissionLevel::Write
+                        || !revoked.path.starts_with(&grant.path)
+                });
+            }
         } else {
             self.grants.clear();
         }
@@ -374,8 +462,11 @@ impl Permissions {
             .filter(|p| p.authorization.id == id)
             .ok_or("这条授权请求已失效")?;
         let requirement = &pending.authorization.request.requirement;
-        let access = requirement.access();
-        let path = requirement.path().to_owned();
+        if let PermissionRequirement::Bash(permissions) = requirement {
+            return self.resolve_bash(permissions.clone(), decision);
+        }
+        let (path, access) = requirement.file_target().ok_or("授权资源无效")?;
+        let path = path.to_owned();
         let grant = match decision {
             ApprovalDecision::SessionFile => {
                 if !matches!(requirement, PermissionRequirement::File { .. }) {
@@ -397,6 +488,7 @@ impl Permissions {
                     .ok_or("请选择授权范围中列出的目录")?;
                 Some((directory.to_owned(), ScopeKind::Directory))
             }
+            ApprovalDecision::SessionBash => return Err("请使用文件或目录授权".into()),
             _ => None,
         };
         let pending = self.pending.take().ok_or("这条授权请求已失效")?;
@@ -408,25 +500,67 @@ impl Permissions {
             self.record_denial(pending.authorization.turn_id, access, path);
         }
         if let Some((path, kind)) = grant {
-            let level = PermissionLevel::from(access);
-            if let Some(existing) = self
-                .grants
-                .iter_mut()
-                .find(|rule| rule.path == path && rule.kind == kind)
-            {
-                existing.level = level;
-            } else {
-                self.next_grant_id += 1;
-                self.grants.push(SessionGrant {
-                    id: self.next_grant_id,
-                    path,
-                    kind,
-                    level,
-                });
-            }
+            self.save_grant(path, kind, PermissionLevel::from(access));
             self.grants_revision += 1;
         }
         Ok(())
+    }
+
+    fn resolve_bash(
+        &mut self,
+        permissions: BashPermissions,
+        decision: ApprovalDecision,
+    ) -> Result<(), String> {
+        match decision {
+            ApprovalDecision::SessionBash if permissions.directories.is_empty() => {
+                return Err("没有可保存的会话目录权限".into());
+            }
+            ApprovalDecision::SessionFile | ApprovalDecision::SessionDirectory => {
+                return Err("请选择 Bash 授权".into());
+            }
+            _ => {}
+        }
+        let pending = self.pending.take().ok_or("这条授权请求已失效")?;
+        pending
+            .sender
+            .send(!matches!(decision, ApprovalDecision::Deny))
+            .map_err(|_| "这条授权请求已失效")?;
+        match decision {
+            ApprovalDecision::Deny => {
+                self.denied_bash
+                    .insert((pending.authorization.turn_id, permissions));
+            }
+            ApprovalDecision::SessionBash => {
+                for directory in permissions.directories {
+                    self.save_grant(
+                        directory.path,
+                        ScopeKind::BashDirectory,
+                        PermissionLevel::from(directory.access),
+                    );
+                }
+                self.grants_revision += 1;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn save_grant(&mut self, path: PathBuf, kind: ScopeKind, level: PermissionLevel) {
+        if let Some(existing) = self
+            .grants
+            .iter_mut()
+            .find(|rule| rule.path == path && rule.kind == kind)
+        {
+            existing.level = level;
+        } else {
+            self.next_grant_id += 1;
+            self.grants.push(SessionGrant {
+                id: self.next_grant_id,
+                path,
+                kind,
+                level,
+            });
+        }
     }
 }
 
@@ -595,8 +729,137 @@ mod tests {
                 Check::Ask
             );
         }
-        assert!(serde_json::from_str::<ToolPermissions>(r#"{"defaultLevel":3}"#).is_err());
+        assert!(serde_json::from_str::<ToolPermissions>(r#"{"defaultLevel":4}"#).is_err());
     }
+    #[test]
+    fn global_full_access_overrides_directory_and_denial_without_replacing_rules() {
+        let mut state = Permissions::default();
+        let file = file_request(Write, "/project/a");
+        let restricted = policy(2, &[("/project", 0)]);
+        assert_eq!(state.check(1, &file.requirement, &restricted), Check::Ask);
+        state.record_denial(1, Write, "/project/a".into());
+        let full = policy(3, &[("/project", 0)]);
+        assert_eq!(state.check(1, &file.requirement, &full), Check::Allow);
+        assert!(state
+            .authorize(1, file.clone(), &full)
+            .unwrap()
+            .decision
+            .is_none());
+        assert_eq!(state.check(2, &file.requirement, &restricted), Check::Ask);
+        assert!(serde_json::from_str::<ToolPermissions>(
+            r#"{"directories":[{"path":"/project","level":3}]}"#
+        )
+        .is_err());
+    }
+
+    fn shell_request(network: bool) -> PermissionRequest {
+        PermissionRequest {
+            invocation_id: "bash-call".into(),
+            tool_name: "run_bash".into(),
+            requirement: PermissionRequirement::Bash(BashPermissions {
+                directories: vec![
+                    BashDirectory {
+                        path: "/project".into(),
+                        access: Write,
+                    },
+                    BashDirectory {
+                        path: "/skills/report".into(),
+                        access: Read,
+                    },
+                ],
+                network,
+            }),
+        }
+    }
+
+    #[test]
+    fn bash_session_permissions_cover_paths_without_granting_file_tools_or_network() {
+        let mut state = Permissions::default();
+        let request = shell_request(false);
+        let settings = policy(0, &[]);
+        let pending = state.authorize(1, request.clone(), &settings).unwrap();
+        assert!(pending.decision.is_some());
+        let approval = state.pending().unwrap();
+        state
+            .resolve(approval.id, ApprovalDecision::SessionBash, None)
+            .unwrap();
+        assert!(pending.decision.unwrap().blocking_recv().unwrap());
+        assert_eq!(state.grants().len(), 2);
+        assert!(state
+            .grants()
+            .iter()
+            .all(|grant| grant.kind == ScopeKind::BashDirectory));
+        assert_eq!(
+            state.check(2, &request.requirement, &settings),
+            Check::Allow
+        );
+        assert_eq!(
+            state.check(2, &shell_request(true).requirement, &settings),
+            Check::Ask
+        );
+        assert_eq!(
+            state.check(
+                2,
+                &file_request(Write, "/project/file.txt").requirement,
+                &settings
+            ),
+            Check::Ask
+        );
+        assert_eq!(
+            state.check(2, &shell_request(true).requirement, &policy(3, &[])),
+            Check::Allow
+        );
+        let network = state.authorize(2, shell_request(true), &settings).unwrap();
+        state
+            .resolve(state.pending().unwrap().id, ApprovalDecision::Once, None)
+            .unwrap();
+        assert!(network.decision.unwrap().blocking_recv().unwrap());
+        assert_eq!(
+            state.check(3, &shell_request(true).requirement, &settings),
+            Check::Ask
+        );
+        let grant_id = state.grants()[0].id;
+        state.revoke(Some(grant_id)).unwrap();
+        assert_eq!(state.check(3, &request.requirement, &settings), Check::Ask);
+    }
+
+    #[test]
+    fn bash_session_grant_does_not_widen_a_nested_read_only_scope() {
+        let settings = policy(0, &[]);
+        let mut state = Permissions::default();
+        let mut request = shell_request(false);
+        let PermissionRequirement::Bash(scopes) = &mut request.requirement else {
+            unreachable!()
+        };
+        scopes.directories[1].path = "/project/private".into();
+        let pending = state.authorize(1, request.clone(), &settings).unwrap();
+        state
+            .resolve(
+                state.pending().unwrap().id,
+                ApprovalDecision::SessionBash,
+                None,
+            )
+            .unwrap();
+        assert!(pending.decision.unwrap().blocking_recv().unwrap());
+        assert_eq!(
+            state.check(2, &request.requirement, &settings),
+            Check::Allow
+        );
+        let PermissionRequirement::Bash(scopes) = &mut request.requirement else {
+            unreachable!()
+        };
+        scopes.directories.pop();
+        assert_eq!(state.check(2, &request.requirement, &settings), Check::Ask);
+
+        let nested = state
+            .grants()
+            .into_iter()
+            .find(|grant| grant.path == Path::new("/project/private"))
+            .unwrap();
+        state.revoke(Some(nested.id)).unwrap();
+        assert_eq!(state.check(2, &request.requirement, &settings), Check::Ask);
+    }
+
     #[test]
     fn directory_rules_use_the_deepest_component_boundary_and_global_fallback() {
         let state = Permissions::default();

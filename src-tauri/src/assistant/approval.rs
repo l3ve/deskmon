@@ -1,5 +1,5 @@
 use super::permissions::{
-    FileAccess, PendingAuthorization, PermissionLevel, PermissionRequirement,
+    BashPermissions, FileAccess, PendingAuthorization, PermissionLevel, PermissionRequirement,
 };
 use serde::Serialize;
 use std::{collections::HashMap, path::PathBuf};
@@ -8,6 +8,7 @@ use std::{collections::HashMap, path::PathBuf};
 pub(super) enum ApprovalPreview {
     None,
     TextReplacement { old_text: String, new_text: String },
+    Bash { command: String, cwd: PathBuf },
 }
 
 #[derive(Clone, Serialize)]
@@ -16,6 +17,7 @@ enum ApprovalKind {
     FileRead,
     FileEdit,
     DirectoryRead,
+    Bash,
 }
 
 #[derive(Clone, Serialize)]
@@ -27,8 +29,18 @@ pub(super) struct ApprovalCard {
     pub(super) path: PathBuf,
     pub(super) old_text: Option<String>,
     pub(super) new_text: Option<String>,
-    required_level: PermissionLevel,
+    required_level: Option<PermissionLevel>,
     directories: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bash: Option<BashApproval>,
+}
+
+#[derive(Clone, Serialize)]
+struct BashApproval {
+    command: String,
+    cwd: PathBuf,
+    #[serde(flatten)]
+    permissions: BashPermissions,
 }
 
 #[derive(Default)]
@@ -51,10 +63,10 @@ impl ApprovalPreviews {
         self.entries.clear();
     }
     pub(super) fn card(&self, pending: &PendingAuthorization) -> ApprovalCard {
-        let (old_text, new_text) = match self
+        let preview = self
             .entries
-            .get(&(pending.turn_id, pending.request.invocation_id.clone()))
-        {
+            .get(&(pending.turn_id, pending.request.invocation_id.clone()));
+        let (old_text, new_text) = match preview {
             Some(ApprovalPreview::TextReplacement { old_text, new_text }) => {
                 (Some(old_text.clone()), Some(new_text.clone()))
             }
@@ -62,6 +74,7 @@ impl ApprovalPreviews {
         };
         let requirement = &pending.request.requirement;
         let kind = match requirement {
+            PermissionRequirement::Bash(_) => ApprovalKind::Bash,
             PermissionRequirement::Directory { .. } => ApprovalKind::DirectoryRead,
             PermissionRequirement::File {
                 access: FileAccess::Read,
@@ -72,15 +85,30 @@ impl ApprovalPreviews {
                 ..
             } => ApprovalKind::FileEdit,
         };
+        let file_target = requirement.file_target();
+        let bash = match (requirement, preview) {
+            (
+                PermissionRequirement::Bash(permissions),
+                Some(ApprovalPreview::Bash { command, cwd }),
+            ) => Some(BashApproval {
+                command: command.clone(),
+                cwd: cwd.clone(),
+                permissions: permissions.clone(),
+            }),
+            _ => None,
+        };
         ApprovalCard {
             id: pending.id,
             tool_name: pending.request.tool_name.clone(),
             kind,
-            path: requirement.path().to_owned(),
+            path: file_target
+                .map(|(path, _)| path.to_owned())
+                .unwrap_or_default(),
             old_text,
             new_text,
-            required_level: PermissionLevel::from(requirement.access()),
-            directories: pending.request.requirement.session_directories(),
+            required_level: file_target.map(|(_, access)| PermissionLevel::from(access)),
+            directories: requirement.session_directories(),
+            bash,
         }
     }
 }
@@ -138,6 +166,48 @@ mod tests {
         assert_eq!(value["path"], "/project/a");
         assert_eq!(value["toolName"], "edit_file");
         assert_eq!(value["directories"], serde_json::json!(["/project", "/"]));
+    }
+
+    #[test]
+    fn bash_approval_exposes_command_working_directory_and_each_requested_capability() {
+        use crate::assistant::permissions::BashDirectory;
+        let mut permissions = Permissions::default();
+        let mut request = request("bash-test");
+        request.requirement = PermissionRequirement::Bash(BashPermissions {
+            directories: vec![
+                BashDirectory {
+                    path: "/skills/report".into(),
+                    access: FileAccess::Read,
+                },
+                BashDirectory {
+                    path: "/project".into(),
+                    access: FileAccess::Write,
+                },
+            ],
+            network: true,
+        });
+        let _waiting = permissions.request(3, request);
+        let mut previews = ApprovalPreviews::default();
+        previews.register(
+            3,
+            "bash-test",
+            ApprovalPreview::Bash {
+                command: "git status".into(),
+                cwd: "/project".into(),
+            },
+        );
+        let card = previews.card(&permissions.pending().unwrap());
+        let value = serde_json::to_value(card).unwrap();
+        assert_eq!(value["kind"], "bash");
+        assert_eq!(
+            value["bash"],
+            serde_json::json!({
+                "command":"git status",
+                "cwd":"/project",
+                "directories":[{"path":"/skills/report","access":1},{"path":"/project","access":2}],
+                "network":true
+            })
+        );
     }
 
     #[test]

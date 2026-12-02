@@ -38,6 +38,19 @@ pub(super) struct Attachment {
 pub(crate) enum DraftPart {
     Text { text: String },
     Attachment { id: u64 },
+    Skill { id: String },
+}
+
+impl DraftPart {
+    pub(super) fn skill_ids(parts: &[Self]) -> Vec<String> {
+        parts
+            .iter()
+            .filter_map(|part| match part {
+                Self::Skill { id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -152,7 +165,16 @@ impl Shelf {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn resolve(&self, parts: Vec<DraftPart>) -> Result<Draft, String> {
+        self.resolve_with_skills(parts, |_| Err("所选 Skill 已不可用，请更新引用".into()))
+    }
+
+    pub(super) fn resolve_with_skills<'a>(
+        &self,
+        parts: Vec<DraftPart>,
+        skill_name: impl Fn(&str) -> Result<&'a str, String>,
+    ) -> Result<Draft, String> {
         let mut items = Vec::<Attachment>::new();
         let mut numbers = HashMap::new();
         let mut display = String::new();
@@ -181,6 +203,9 @@ impl Shelf {
                         number
                     };
                     display.push_str(&label(number, &items[number - 1].name));
+                }
+                DraftPart::Skill { id } => {
+                    display.push_str(&format!("[Skill：{}]", skill_name(&id)?));
                 }
             }
         }
@@ -416,6 +441,10 @@ impl Draft {
             text_edits,
             images,
         })
+    }
+
+    pub(super) fn display_bytes(&self) -> usize {
+        self.display.len()
     }
 
     pub(super) fn has_attachments(&self) -> bool {

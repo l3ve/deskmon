@@ -1,4 +1,5 @@
-export type DraftPart = { type: "text"; text: string } | { type: "attachment"; id: number };
+export type DraftReference = { type: "attachment"; id: number } | { type: "skill"; id: string };
+export type DraftPart = { type: "text"; text: string } | DraftReference;
 
 export interface DraftSelection {
   start: number;
@@ -20,7 +21,7 @@ export function draftLength(parts: readonly DraftPart[]): number {
 export function normalizeDraft(parts: readonly DraftPart[]): DraftPart[] {
   const result: DraftPart[] = [];
   for (const part of parts) {
-    if (part.type === "attachment") {
+    if (part.type !== "text") {
       result.push(part);
     } else if (part.text) {
       const previous = result[result.length - 1];
@@ -62,7 +63,7 @@ export function prepareDraft(parts: readonly DraftPart[]): DraftPart[] {
   if (first?.type === "text") first.text = first.text.trimStart();
   const last = result[result.length - 1];
   if (last?.type === "text") last.text = last.text.trimEnd();
-  return result.filter(part => part.type === "attachment" || part.text.length > 0);
+  return result.filter(part => part.type !== "text" || part.text.length > 0);
 }
 
 export function attachmentIds(parts: readonly DraftPart[]): Set<number> {
@@ -82,7 +83,7 @@ export function droppedReferences(parts: readonly DraftPart[], ids: readonly num
   return result;
 }
 
-export function attachmentMention(parts: readonly DraftPart[], caret: number): DraftMention | null {
+export function draftMention(parts: readonly DraftPart[], caret: number): DraftMention | null {
   const prefix = sliceDraft(parts, 0, caret);
   const last = prefix[prefix.length - 1];
   if (last?.type !== "text") return null;

@@ -3,6 +3,7 @@ use super::{
     attachments::{self, AddedAttachments, DraftFailure, DraftPart, DropPreflight},
     permissions::{ApprovalDecision, PermissionRequest},
     session::{KeyStatus, PermissionSnapshot, Session, Snapshot},
+    skills::{desktop as skill_desktop, SkillRegistry, TurnSkills},
     tools,
     trace::TraceStatus,
     turn::{self, TurnContext},
@@ -27,7 +28,7 @@ use tauri::{
 };
 use tokio_util::sync::CancellationToken;
 
-const WINDOW: &str = "assistant";
+pub(super) const WINDOW: &str = "assistant";
 const STATE_EVENT: &str = "deskmon-assistant-state";
 
 #[derive(Default)]
@@ -125,7 +126,7 @@ pub(crate) fn assistant_resolve_attachment_conflict(
     })
 }
 
-fn require_window(window: &WebviewWindow, label: &str) -> Result<(), String> {
+pub(super) fn require_window(window: &WebviewWindow, label: &str) -> Result<(), String> {
     if window.label() != label {
         return Err("此窗口无法调用该功能".into());
     }
@@ -397,6 +398,22 @@ fn attachment_failure(app: &AppHandle, scope: u64, failure: DraftFailure) -> Str
     failure.message
 }
 
+async fn prepare_explicit_skills(
+    registry: SkillRegistry,
+    parts: &[DraftPart],
+    budget: usize,
+) -> Result<TurnSkills, String> {
+    let ids = DraftPart::skill_ids(parts);
+    if ids.is_empty() {
+        return Ok(TurnSkills::default());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        TurnSkills::prepare_explicit(&registry, &ids, budget)
+    })
+    .await
+    .map_err(|_| "暂时无法读取 Skill")?
+}
+
 #[tauri::command]
 pub(crate) async fn assistant_check_attachments(
     window: WebviewWindow,
@@ -404,20 +421,44 @@ pub(crate) async fn assistant_check_attachments(
 ) -> Result<Option<String>, String> {
     require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
-    let (history_bytes, draft) = with_state(&app, |state| {
-        (state.history_bytes(), state.attachments.resolve(parts))
-    })?;
-    let draft = match draft {
-        Ok(draft) if draft.has_attachments() => draft,
-        Ok(_) => return Ok(None),
-        Err(error) => return Ok(Some(error)),
-    };
+    if !parts
+        .iter()
+        .any(|part| !matches!(part, DraftPart::Text { .. }))
+    {
+        return Ok(None);
+    }
+    let (scope, history_bytes) =
+        with_state(&app, |state| (state.scope_id(), state.history_bytes()))?;
     let client = model_preferences(&app)?.chat_model()?;
     let supports_images = client.supports_attachment_images();
     let budget = client
         .attachment_text_budget_bytes()
         .saturating_sub(assistant_system_prompt(&app)?.len())
         .saturating_sub(history_bytes);
+    let skills = match prepare_explicit_skills(skill_desktop::registry(&app)?, &parts, budget).await
+    {
+        Ok(skills) => skills,
+        Err(error) => return Ok(Some(error)),
+    };
+    let draft = with_state(&app, |state| {
+        require_scope(state, scope)?;
+        state
+            .attachments
+            .resolve_with_skills(parts, |id| skills.name(id))
+    })?;
+    let draft = match draft {
+        Ok(draft) => draft,
+        Err(error) => return Ok(Some(error)),
+    };
+    let budget = budget.saturating_sub(skills.prompt().len());
+    if skills.has_loaded() && draft.display_bytes() > budget {
+        return Ok(Some(
+            "Skill 和消息超过本轮可用上下文，请减少引用或缩短对话".into(),
+        ));
+    }
+    if !draft.has_attachments() {
+        return Ok(None);
+    }
     let result = tauri::async_runtime::spawn_blocking(move || draft.check(supports_images, budget))
         .await
         .map_err(|_| "暂时无法检查附件")?;
@@ -433,27 +474,48 @@ pub(crate) async fn assistant_send(
     let app = window.app_handle().clone();
     let system_prompt = assistant_system_prompt(&app)?;
     let client = Arc::new(model_preferences(&app)?.chat_model()?);
-    let (scope, history_bytes, draft) = with_state(&app, |state| {
-        (
-            state.scope_id(),
-            state.history_bytes(),
-            state.attachments.resolve(parts),
-        )
-    })?;
-    let draft = draft?;
-    let items = draft.items.clone();
+    let (scope, history_bytes) =
+        with_state(&app, |state| (state.scope_id(), state.history_bytes()))?;
     let supports_images = client.supports_attachment_images();
     let budget = client
         .attachment_text_budget_bytes()
         .saturating_sub(system_prompt.len())
         .saturating_sub(history_bytes);
-    let loaded = tauri::async_runtime::spawn_blocking(move || draft.load(supports_images, budget))
-        .await
-        .map_err(|_| "暂时无法读取附件")?
-        .map_err(|failure| attachment_failure(&app, scope, failure))?;
+    let skills = prepare_explicit_skills(skill_desktop::registry(&app)?, &parts, budget).await?;
+    let draft = with_state(&app, |state| {
+        require_scope(state, scope)?;
+        state
+            .attachments
+            .resolve_with_skills(parts, |id| skills.name(id))
+    })??;
+    let items = draft.items.clone();
+    let attachment_budget = budget.saturating_sub(skills.prompt().len());
+    let loaded = tauri::async_runtime::spawn_blocking(move || {
+        draft.load(supports_images, attachment_budget)
+    })
+    .await
+    .map_err(|_| "暂时无法读取附件")?
+    .map_err(|failure| attachment_failure(&app, scope, failure))?;
+    if skills.has_loaded() && loaded.prompt.len() > attachment_budget {
+        return Err("Skill 和消息超过本轮可用上下文，请减少引用或缩短对话".into());
+    }
     let images = attachments::encode_images(&client, loaded.images)
         .await
         .map_err(|failure| attachment_failure(&app, scope, failure))?;
+    let remaining = attachment_budget.saturating_sub(loaded.prompt.len());
+    let registry = skill_desktop::registry(&app)?;
+    let (mut skills, catalog_bytes) = tauri::async_runtime::spawn_blocking(move || {
+        let mut skills = skills;
+        let catalog_bytes = skills.add_catalog(&registry, remaining);
+        (skills, catalog_bytes)
+    })
+    .await
+    .map_err(|_| "暂时无法准备 Skill 列表")?;
+    skills.explicit_enabled(&skill_desktop::registry(&app)?)?;
+    let source_app = app.clone();
+    skills.set_runtime(remaining - catalog_bytes, move || {
+        skill_desktop::registry(&source_app)
+    });
     let context = update(&app, |state| {
         require_scope(state, scope)?;
         if !state.attachments.contains(&items) {
@@ -461,6 +523,7 @@ pub(crate) async fn assistant_send(
         }
         let mut context = state.begin_reply(loaded.display, system_prompt)?;
         state.attachments.mark_sent(&items);
+        context.skills = skills;
         if !items.is_empty() {
             context.user_reference = Some(loaded.reference);
             context.user_content = Some(if images.is_empty() {
@@ -490,7 +553,7 @@ async fn run_reply(
     let attachment_edits = TurnEdits {
         files: text_edits,
         intent: context.text.clone(),
-        system_prompt: context.system_prompt.clone(),
+        system_prompt: format!("{}{}", context.system_prompt, context.skills.prompt()),
         history: context.history.clone(),
     };
     let tool_key = connection.as_ref().ok().cloned();
@@ -613,7 +676,7 @@ async fn execute_attachment_edit(
         state.remove_approval_preview(turn, invocation);
         Ok(())
     });
-    let permission = permission?;
+    let permission = permission?.validity;
     let result = edits
         .apply(edit, model, cancel, &permission, |path, can_force| {
             update(app, |state| {

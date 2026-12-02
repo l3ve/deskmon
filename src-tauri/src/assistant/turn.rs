@@ -1,4 +1,9 @@
-use super::{tools, trace::TraceContext};
+use super::{
+    session::message_bytes,
+    skills::{TurnSkills, LOAD_SKILL},
+    tools,
+    trace::TraceContext,
+};
 use crate::model::{ChatClient, ChatMessage, Completion, ToolCall, ToolDefinition};
 use serde_json::{json, Value};
 use std::{
@@ -16,6 +21,7 @@ const MAX_TOOL_ROUNDS: u64 = 3;
 pub(super) struct TurnResult {
     pub(super) messages: Vec<ChatMessage>,
     pub(super) total_tokens: Option<u64>,
+    pub(super) used_skills: Vec<String>,
     pub(super) has_attachment_reference: bool,
 }
 
@@ -28,6 +34,7 @@ pub(super) struct TurnContext {
     pub(super) cancel: CancellationToken,
     pub(super) user_content: Option<ChatMessage>,
     pub(super) user_reference: Option<String>,
+    pub(super) skills: TurnSkills,
     pub(super) has_attachment_history: bool,
     pub(super) requests: Arc<ModelRequests>,
 }
@@ -132,6 +139,8 @@ where
     Fut: Future<Output = Result<String, String>>,
 {
     let mut system_prompt = context.system_prompt;
+    let mut skills = context.skills;
+    system_prompt.push_str(skills.prompt());
     let has_attachment_reference = context.user_reference.is_some();
     if has_attachment_reference || context.has_attachment_history {
         system_prompt.push_str("\n\n历史附件的名称和来源路径可用于理解用户的后续要求。用户继续要求修改此前文件时，请使用历史附件来源中的 path 调用 edit_file；需要最新正文时用 path 调用 read_file，Deskmon 会检查相应权限，无需要求用户重复拖入或提供已知路径。附件编号仅属于它所在的那条用户消息，不能在后续消息中复用。历史来源元数据不包含文件正文。");
@@ -149,7 +158,8 @@ where
     messages.push(context.user_content.unwrap_or_else(|| display.clone()));
 
     let mut call_ids = std::collections::HashSet::new();
-    let tools = tools::definitions();
+    let mut tools = tools::definitions();
+    tools.extend(skills.definition());
     for request_id in 1..=MAX_TOOL_ROUNDS + 1 {
         let completion = context
             .requests
@@ -162,12 +172,14 @@ where
                 &mut on_text,
             )
             .await?;
-        messages.push(completion.message());
+        let message = completion.message();
+        skills.account_for(message_bytes([&message]));
+        messages.push(message);
         match completion {
             Completion::Text { .. } => {
                 on_text("");
-                let history = if uses_attachments {
-                    // A tool call or result may quote attachment bytes, especially edit_file.
+                let history = if uses_attachments || skills.has_loaded() {
+                    // Tool calls and results can quote attachment or Skill contents.
                     vec![
                         display,
                         messages.pop().expect("assistant completion was appended"),
@@ -178,6 +190,7 @@ where
                 return Ok(TurnResult {
                     messages: history,
                     total_tokens: context.requests.total_tokens(),
+                    used_skills: skills.into_used_names(),
                     has_attachment_reference,
                 });
             }
@@ -188,8 +201,15 @@ where
                 if !calls.iter().all(|call| call_ids.insert(call.id.clone())) {
                     return Err(format!("{} 返回了重复的工具调用", client.provider().name()));
                 }
-                messages
-                    .extend(execute_tools(calls, context.cancel.clone(), &mut execute_tool).await?);
+                messages.extend(
+                    execute_tools(
+                        calls,
+                        context.cancel.clone(),
+                        &mut skills,
+                        &mut execute_tool,
+                    )
+                    .await?,
+                );
             }
         }
     }
@@ -199,6 +219,7 @@ where
 async fn execute_tools<F, Fut>(
     calls: Vec<ToolCall>,
     cancel: CancellationToken,
+    skills: &mut TurnSkills,
     mut execute: F,
 ) -> Result<Vec<ChatMessage>, String>
 where
@@ -211,12 +232,18 @@ where
             return Err(tools::CANCELLED.into());
         }
         let call_id = call.id.clone();
-        let result = execute(call, cancel.clone()).await;
+        let result = if call.name == LOAD_SKILL {
+            skills.load(&call.arguments, &cancel).await
+        } else {
+            execute(call, cancel.clone()).await
+        };
         if cancel.is_cancelled() {
             return Err(tools::CANCELLED.into());
         }
         let content = result.unwrap_or_else(|error| json!({"error":error}).to_string());
-        messages.push(ChatMessage::ToolResult { call_id, content });
+        let message = ChatMessage::ToolResult { call_id, content };
+        skills.account_for(message_bytes([&message]));
+        messages.push(message);
     }
     Ok(messages)
 }

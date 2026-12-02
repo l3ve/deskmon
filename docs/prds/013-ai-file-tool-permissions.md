@@ -4,6 +4,7 @@
 - **创建日期** 2026-12-01
 - **相关需求** [AI 对话基础设计](../superpowers/specs/2026-11-30-deepseek-assistant-design.md)
 - **后续补充** [PRD 015 · AI 对话附件](015-ai-conversation-attachments.md) 定义主动发送附件的单次读取授权、附件写回冲突与原操作内重试。涉及这些场景时，以 015 为准。
+- **后续扩展** [PRD 016 · AI 对话 Skill 与 Bash 工具](016-ai-skills-and-bash.md) 定义 Bash 审批和全局 3 级「完全访问」。0–2 级的文件工具规则继续以本文为准。
 
 ## 问题陈述
 

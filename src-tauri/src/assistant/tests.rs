@@ -27,6 +27,7 @@ where
     tools::execute_call(call, cancel, present, |request| async move {
         authorize(request).await.map(|validity| Authorization {
             validity,
+            full_access: false,
             decision: None,
         })
     })
@@ -695,8 +696,9 @@ async fn a_folder_request_starts_an_ordinary_chat_turn() {
     let text = "帮我整理下载文件夹";
     let server = thread::spawn(move || {
         let (socket, body) = recv_request(&listener);
-        assert_eq!(body["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 5);
         assert_eq!(body["tools"][3]["function"]["name"], "read_dir");
+        assert_eq!(body["tools"][4]["function"]["name"], "run_bash");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
         assert_eq!(
             body["tools"][0]["function"]["parameters"]["oneOf"],
@@ -760,7 +762,7 @@ async fn reads_the_user_path_after_a_fragmented_tool_call_and_preserves_the_turn
     let server = thread::spawn(move || {
         let (socket, body) = recv_request(&listener);
         let definitions = &body["tools"];
-        assert_eq!(definitions.as_array().unwrap().len(), 4);
+        assert_eq!(definitions.as_array().unwrap().len(), 5);
         assert_eq!(definitions[0]["function"]["name"], "read_file");
         assert_eq!(definitions[1]["function"]["name"], "edit_file");
         assert_eq!(definitions[2]["function"]["name"], "search_file");
@@ -1330,12 +1332,13 @@ async fn follow_up_edit_uses_previous_attachment_path_and_still_requires_write_p
                         &cancel,
                         |_, _| Ok(()),
                         |request| {
-                            assert_eq!(request.requirement.path(), expected);
+                            assert_eq!(request.requirement.file_target().unwrap().0, expected);
                             checked.store(true, std::sync::atomic::Ordering::Relaxed);
                             let (send, receive) = tokio::sync::oneshot::channel();
                             send.send(allowed).unwrap();
                             std::future::ready(Ok(Authorization {
                                 validity: CancellationToken::new(),
+                                full_access: false,
                                 decision: Some(receive),
                             }))
                         },
@@ -1358,4 +1361,141 @@ async fn follow_up_edit_uses_previous_attachment_path_and_still_requires_write_p
         );
         server.join().unwrap();
     }
+}
+
+#[tokio::test]
+async fn skill_catalog_and_latest_selected_bodies_follow_the_model_turn_boundary() {
+    use crate::assistant::{
+        attachments::DraftPart,
+        skills::{SkillRegistry, TurnSkills},
+    };
+
+    let explicit_root = tempfile::tempdir().unwrap();
+    let automatic_root = tempfile::tempdir().unwrap();
+    let disabled_root = tempfile::tempdir().unwrap();
+    let attachment = explicit_root.path().join("notes.txt");
+    std::fs::write(&attachment, "attachment body").unwrap();
+
+    for (path, name, content) in [
+        (
+            explicit_root.path(),
+            "report",
+            "explicit private instruction",
+        ),
+        (automatic_root.path(), "style", "stale implicit instruction"),
+        (disabled_root.path(), "unused", "disabled body"),
+    ] {
+        std::fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Sample workflow\n---\n{content}"),
+        )
+        .unwrap();
+    }
+    let registry: SkillRegistry = serde_json::from_value(json!([
+        {"id":"explicit","path":explicit_root.path().canonicalize().unwrap(),"enabled":true},
+        {"id":"implicit","path":automatic_root.path().canonicalize().unwrap(),"enabled":true},
+        {"id":"disabled","path":disabled_root.path().canonicalize().unwrap(),"enabled":false},
+    ]))
+    .unwrap();
+
+    let mut skills = TurnSkills::prepare_explicit(&registry, &["explicit".into()], 64_000).unwrap();
+    skills.add_catalog(&registry, 64_000);
+    skills.set_runtime(64_000, move || Ok(registry.clone()));
+    let mut state = Session::default();
+    let item = state
+        .attachments
+        .add(vec![attachment], true)
+        .attachments
+        .remove(0);
+    let draft = state
+        .attachments
+        .resolve_with_skills(
+            vec![
+                DraftPart::Skill {
+                    id: "explicit".into(),
+                },
+                DraftPart::Attachment { id: item.id },
+            ],
+            |id| skills.name(id),
+        )
+        .unwrap();
+    let loaded = draft.load(true, 64_000).unwrap();
+    let mut context = state.begin_reply(loaded.display, "system".into()).unwrap();
+    context.skills = skills;
+    context.user_reference = Some(loaded.reference);
+    context.user_content = Some(ChatMessage::User(loaded.prompt));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        let system = request["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(system.matches("explicit private instruction").count(), 1);
+        assert!(system.contains("style"));
+        assert!(!system.contains("stale implicit instruction"));
+        assert!(!system.contains("unused"));
+        assert!(request["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("attachment body"));
+        assert!(request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "load_skill"));
+
+        std::fs::write(
+            automatic_root.path().join("SKILL.md"),
+            "---\nname: style\ndescription: Updated workflow\n---\nlatest implicit instruction",
+        )
+        .unwrap();
+        let arguments = json!({"id":"implicit"}).to_string();
+        reply(
+            socket,
+            json!({"tool_calls":[
+                {"index":0,"id":"first","type":"function","function":{"name":"load_skill","arguments":arguments}},
+                {"index":1,"id":"again","type":"function","function":{"name":"load_skill","arguments":arguments}},
+                {"index":2,"id":"bad","type":"function","function":{"name":"load_skill","arguments":json!({"id":"disabled"}).to_string()}}
+            ]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        let messages = request["messages"].as_array().unwrap();
+        let results: Vec<Value> = messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| serde_json::from_str(message["content"].as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["instructions"], "latest implicit instruction");
+        assert_eq!(results[1]["already_loaded"], true);
+        assert!(results[2]["error"].is_string());
+        reply(socket, json!({"content":"完成"}), "stop");
+    });
+
+    let client = ChatClient::for_test(endpoint).unwrap();
+    let turn_id = context.id;
+    let result = turn::complete_turn(
+        &client,
+        "sk-test",
+        context,
+        |text| state.append_reply(turn_id, text).unwrap(),
+        |_, _| async { panic!("load_skill is scoped to the conversation turn") },
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(result.messages.len(), 2);
+    assert!(!format!("{:?}", result.messages).contains("implicit instruction"));
+    assert!(!format!("{:?}", result.messages).contains("explicit private instruction"));
+    assert!(!format!("{:?}", result.messages).contains("attachment body"));
+
+    state.finish_reply(turn_id, Ok(result)).unwrap();
+    let snapshot = serde_json::to_value(state.snapshot()).unwrap();
+    assert!(snapshot["messages"][0].get("usedSkills").is_none());
+    assert_eq!(
+        snapshot["messages"][1]["usedSkills"],
+        json!(["report", "style"])
+    );
 }

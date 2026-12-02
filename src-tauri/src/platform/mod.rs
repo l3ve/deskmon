@@ -1,4 +1,6 @@
 pub(crate) mod atomic_file;
+#[cfg(target_os = "macos")]
+pub(crate) mod bash;
 pub(crate) mod clipboard;
 pub(crate) mod dialogs;
 

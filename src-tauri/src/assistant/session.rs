@@ -42,6 +42,8 @@ struct Message {
     role: &'static str,
     text: String,
     total_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    used_skills: Vec<String>,
     completed: bool,
 }
 
@@ -176,6 +178,7 @@ impl Session {
             role: "user",
             text: text.clone(),
             total_tokens: None,
+            used_skills: Vec::new(),
             completed: false,
         });
         self.error = None;
@@ -199,6 +202,7 @@ impl Session {
             cancel,
             user_content: None,
             user_reference: None,
+            skills: Default::default(),
             has_attachment_history: self
                 .history
                 .iter()
@@ -261,6 +265,7 @@ impl Session {
                 role: "assistant",
                 text: text.into(),
                 total_tokens: None,
+                used_skills: Vec::new(),
                 completed: false,
             });
             self.active_reply(id)?.display_index = Some(index);
@@ -358,6 +363,7 @@ impl Session {
             Ok(turn) => {
                 if let Some(index) = display_index {
                     self.messages[index].total_tokens = turn.total_tokens;
+                    self.messages[index].used_skills = turn.used_skills;
                 }
                 self.history.push(HistoryTurn {
                     messages: turn.messages,

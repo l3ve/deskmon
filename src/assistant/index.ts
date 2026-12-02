@@ -4,13 +4,15 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
 import { DraftComposer } from "./composer";
 import { attachmentIds, prepareDraft, type DraftPart } from "./draft";
+import { listSkills, SKILLS_CHANGED_EVENT } from "./skills";
 import "./styles.css";
-import type { PermissionLevel, SessionPermissionGrant } from "./permissions";
+import { sessionPermissionDescription, type PermissionLevel, type SessionPermissionGrant } from "./permissions";
 
 interface Message {
   role: "user" | "assistant";
   text: string;
   totalTokens?: number | null;
+  usedSkills?: string[];
   completed?: boolean;
 }
 
@@ -31,12 +33,20 @@ interface Snapshot {
 interface ApprovalCard {
   id: number;
   toolName: string;
-  kind: "fileRead" | "fileEdit" | "directoryRead";
+  kind: "fileRead" | "fileEdit" | "directoryRead" | "bash";
   path: string;
   oldText: string | null;
   newText: string | null;
-  requiredLevel: PermissionLevel;
+  requiredLevel: PermissionLevel | null;
   directories: string[];
+  bash?: BashApproval;
+}
+
+interface BashApproval {
+  command: string;
+  cwd: string;
+  directories: { path: string; access: 1 | 2 }[];
+  network: boolean;
 }
 
 export function mountAssistant(root: HTMLElement): void {
@@ -61,6 +71,8 @@ class AssistantController {
   private checkingDraft = 0;
   private checkTimer: number | undefined;
   private checkFeedback: string | null = null;
+  private skillListRequest = 0;
+  private skillListError: string | null = null;
   private readingAttachments = false;
 
   private readonly sessionPermissions = element("details", "assistant-session-permissions");
@@ -106,7 +118,7 @@ class AssistantController {
     this.stream.setAttribute("aria-label", "对话内容");
     this.stream.tabIndex = 0;
     this.approval.hidden = true;
-    this.approval.setAttribute("aria-label", "文件操作授权");
+    this.approval.setAttribute("aria-label", "工具操作授权");
     this.conflict.hidden = true;
     this.conflict.setAttribute("aria-label", "附件修改冲突");
     this.stream.append(this.emptyState, this.messages, this.approval, this.conflict, this.replyStatus);
@@ -117,7 +129,7 @@ class AssistantController {
     this.send.type = "submit";
 
     const composerBar = element("div", "assistant-composer-bar");
-    this.inputHint.textContent = "Enter 发送 · Shift + Enter 换行 · @ 引用附件";
+    this.inputHint.textContent = "Enter 发送 · Shift + Enter 换行 · @ 选择 Skill 或附件";
     this.inputHint.id = "assistant-input-hint";
     this.attachmentStatus.setAttribute("role", "status");
     this.attachmentStatus.hidden = true;
@@ -144,6 +156,7 @@ class AssistantController {
     try {
       await Promise.all([
         listen<Snapshot>("deskmon-assistant-state", ({ payload }) => this.accept(payload)),
+        listen(SKILLS_CHANGED_EVENT, () => void this.refreshSkills()),
         getCurrentWebview().onDragDropEvent(({ payload }) => {
           this.composer.classList.toggle("is-dropping", payload.type === "enter" || payload.type === "over");
           if (payload.type === "drop") this.dropAttachments(payload.paths);
@@ -153,8 +166,26 @@ class AssistantController {
       this.feedback = String(error);
       this.renderError();
     }
-    await this.refresh();
-    window.addEventListener("focus", () => void this.refresh().then(() => this.scheduleDraftCheck()));
+    await Promise.all([this.refresh(), this.refreshSkills()]);
+    window.addEventListener("focus", () => {
+      void this.refresh().then(() => this.scheduleDraftCheck());
+      void this.refreshSkills();
+    });
+  }
+
+  private async refreshSkills(): Promise<void> {
+    const request = ++this.skillListRequest;
+    try {
+      const entries = await listSkills();
+      if (request !== this.skillListRequest) return;
+      this.editor.setSkills(entries);
+      this.skillListError = null;
+      if (this.editor.draft.some(part => part.type === "skill")) this.scheduleDraftCheck();
+    } catch (error) {
+      if (request !== this.skillListRequest) return;
+      this.skillListError = `无法读取 Skill 列表。${String(error)}`;
+    }
+    this.renderError();
   }
 
   private dropAttachments(paths: string[]): void {
@@ -329,7 +360,7 @@ class AssistantController {
   private scheduleDraftCheck(): void {
     this.cancelDraftCheck();
     const parts = prepareDraft(this.editor.draft);
-    if (!this.snapshot || this.operation === "assistant_send" || !attachmentIds(parts).size) return;
+    if (!this.snapshot || this.operation === "assistant_send" || !parts.some(part => part.type !== "text")) return;
     const checkId = this.checkingDraft;
     this.checkTimer = window.setTimeout(() => void this.checkDraft(checkId, parts), 180);
   }
@@ -421,6 +452,10 @@ class AssistantController {
     }
     if (this.approvalId === card.id) return;
     this.approvalId = card.id;
+    if (card.kind === "bash") {
+      this.renderBashApproval(card.id, card.bash);
+      return;
+    }
     const editing = card.kind === "fileEdit";
     const directoryRead = card.kind === "directoryRead";
     const title = directoryRead ? "目录读取授权" : editing ? "文件修改授权" : "文件读取授权";
@@ -473,6 +508,35 @@ class AssistantController {
     }
   }
 
+  private renderBashApproval(id: number, command?: BashApproval): void {
+    this.approval.replaceChildren(element("h2", "", "Bash 命令授权"));
+    const actions = element("div", "assistant-actions");
+    const addAction = (decision: string, label: string) => {
+      const button = action(label);
+      button.addEventListener("click", () => void this.run("assistant_resolve_approval", { approvalId: id, decision }));
+      actions.append(button);
+    };
+    addAction("deny", "拒绝");
+    if (command) {
+      this.approval.append(
+        element("p", "assistant-approval-path", `工作目录 ${command.cwd}`),
+        element("pre", "assistant-bash-command", command.command),
+      );
+      const directoryList = element("ul", "assistant-bash-scopes");
+      for (const directory of command.directories) {
+        directoryList.append(element("li", "assistant-approval-path",
+          `${directory.access === 2 ? "读写" : "只读"} · ${directory.path}`));
+      }
+      if (directoryList.childElementCount) this.approval.append(directoryList);
+      this.approval.append(element("p", "", command.network ? "本次命令申请联网。" : "本次命令在断网沙箱中运行。"));
+      addAction("once", "允许本次");
+      if (command.directories.length) addAction("sessionBash", "允许本次并保存会话目录授权");
+    } else {
+      this.approval.append(element("p", "", "无法显示命令详情，请拒绝后重新发起。"));
+    }
+    this.approval.append(actions);
+  }
+
   private renderSessionPermissions(grants: SessionPermissionGrant[]): void {
     const key = JSON.stringify(grants);
     if (this.grantsKey === key) return;
@@ -483,12 +547,12 @@ class AssistantController {
       this.sessionList.append(element("p", "assistant-hint", "暂无会话授权。"));
       return;
     }
-    this.sessionList.append(element("p", "assistant-hint", "会话规则覆盖持久设置；撤销授权会停止当前回复。"));
+    this.sessionList.append(element("p", "assistant-hint", "0–2 级下，文件会话规则覆盖持久设置。撤销授权会停止当前回复。"));
     for (const grant of grants) {
       const row = element("div", "assistant-session-rule");
       const copy = element("div", "");
       copy.append(element("p", "assistant-approval-path", grant.path),
-        element("small", "assistant-hint", `${grant.kind === "file" ? "文件" : "目录及子目录"} · ${grant.level} 级 · 覆盖持久设置`));
+        element("small", "assistant-hint", sessionPermissionDescription(grant)));
       const revoke = action("撤销");
       revoke.addEventListener("click", () => void this.run("assistant_revoke_permissions", { grantId: grant.id }));
       row.append(copy, revoke);
@@ -518,16 +582,18 @@ class AssistantController {
       setText(article.children[1], message.text);
       const showUsage = message.role === "assistant" && Boolean(message.completed);
       const usage = article.children[2] as HTMLElement;
-      setText(usage, message.totalTokens == null
+      const tokenUsage = message.totalTokens == null
         ? "本次 token 用量未返回"
-        : `本次消耗 ${message.totalTokens.toLocaleString("en-US")} tokens`);
+        : `本次消耗 ${message.totalTokens.toLocaleString("en-US")} tokens`;
+      const skills = message.usedSkills?.length ? ` · Skill：${message.usedSkills.join("、")}` : "";
+      setText(usage, tokenUsage + skills);
       usage.hidden = !showUsage;
       (article as HTMLElement).hidden = !message.text && !showUsage;
     });
   }
 
   private renderError(): void {
-    const error = this.feedback ?? this.snapshot?.error ?? this.checkFeedback;
+    const error = this.feedback ?? this.snapshot?.error ?? this.checkFeedback ?? this.skillListError;
     setText(this.error, error ?? "");
     this.error.hidden = !error;
   }

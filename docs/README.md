@@ -4,7 +4,7 @@
 
 ## 需求文档
 
-[PRD 索引](prds/README.md) 记录 001–015 的实现状态与覆盖关系。AI 对话附件的交互、读取授权、跨轮文件定位和写回冲突见 [PRD 015](prds/015-ai-conversation-attachments.md)。
+[PRD 索引](prds/README.md) 记录 001–016 的实现状态与覆盖关系。AI 对话附件的交互、读取授权、跨轮文件定位和写回冲突见 [PRD 015](prds/015-ai-conversation-attachments.md)。AI 对话 Skill、通用 Bash 与全局「完全访问」见 [PRD 016](prds/016-ai-skills-and-bash.md)。
 
 PRD 是需求形成时的决策记录。后续 PRD 可以覆盖旧方案，因此不能只读某一份历史 PRD 来判断当前行为。
 

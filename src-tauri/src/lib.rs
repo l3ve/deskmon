@@ -63,6 +63,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             assistant::desktop::assistant_snapshot,
+            assistant::skills::desktop::assistant_list_skills,
+            assistant::skills::desktop::assistant_import_skill,
+            assistant::skills::desktop::assistant_set_skill_enabled,
+            assistant::skills::desktop::assistant_remove_skill,
+            assistant::skills::desktop::assistant_open_skill_folder,
             assistant::desktop::assistant_add_attachments,
             assistant::desktop::assistant_remove_attachment,
             assistant::desktop::assistant_check_attachments,

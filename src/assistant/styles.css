@@ -194,6 +194,7 @@
   margin: 8px 0 0;
   color: var(--assistant-muted);
   font-size: 11px;
+  overflow-wrap: anywhere;
 }
 
 .assistant-approval {
@@ -324,6 +325,10 @@
   content: "▧";
 }
 
+.assistant-inline-skill::before {
+  content: "◇";
+}
+
 .assistant-inline-name,
 .assistant-shelf-insert span,
 .assistant-mention-option > * {
@@ -452,6 +457,13 @@
   color: var(--assistant-muted);
 }
 
+.assistant-mention-heading {
+  padding: 4px 8px 2px;
+  color: var(--assistant-muted);
+  font-size: 11px;
+  font-weight: 650;
+}
+
 @media (max-width: 470px) {
   .assistant-shell {
     gap: 8px;
@@ -521,4 +533,20 @@
   color: var(--assistant-text);
   background: var(--assistant-panel);
   font: inherit;
+}
+
+.assistant-bash-command {
+  margin: 0;
+  max-height: 10rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 6px 8px;
+  border: 1px solid var(--assistant-border);
+  border-radius: 5px;
+}
+
+.assistant-bash-scopes {
+  margin: 0;
+  padding-inline-start: 1.25rem;
 }

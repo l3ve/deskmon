@@ -6,6 +6,7 @@ mod execution;
 mod permissions;
 mod preferences;
 mod session;
+pub(crate) mod skills;
 mod tools;
 mod trace;
 mod turn;

@@ -1,0 +1,41 @@
+.settings-skill-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  overflow-wrap: anywhere;
+}
+
+.settings-skill-header h3 {
+  margin: 0;
+}
+
+.settings-skill-list {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.settings-skill-list:empty {
+  display: none;
+}
+
+.settings-skill-row {
+  display: grid;
+  gap: 6px;
+  padding: 9px 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-skill-row p {
+  margin: 0;
+}
+
+.settings-skill-path {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+}
