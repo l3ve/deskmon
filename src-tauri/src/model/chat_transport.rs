@@ -1,6 +1,8 @@
 use super::{
-    credential, AdapterFuture, ChatMessage, ChatRequest, ChatTrace, Completion, ImageLimits,
-    ModelAdapter, Provider, ToolCall, ToolDefinition, INVALID_SETTINGS, SCREENSHOT_PROMPT,
+    credential,
+    image_upload::{self, ImageLimits},
+    AdapterFuture, ChatMessage, ChatRequest, ChatTrace, Completion, ImageRequest,
+    ImageRequestError, ModelAdapter, Provider, ToolCall, ToolDefinition, INVALID_SETTINGS,
 };
 use reqwest::{header::ACCEPT, redirect::Policy, StatusCode, Url};
 use serde::{de::IgnoredAny, Deserialize};
@@ -21,7 +23,6 @@ const INCOMPLETE: &str = "回复意外中断，请重试";
 const OVERSIZED: &str = "回复数据超过大小限制";
 const SERVER_ERROR: &str = "服务未能完成回复，请重试";
 const TIMED_OUT: &str = "回复超时，请重试";
-const SCREENSHOT_LENGTH: &str = "截图文字过多，请缩小选区后重试";
 
 pub(super) fn provider(configured: &str) -> Result<Provider, String> {
     let endpoint = parse_endpoint(configured)?;
@@ -46,7 +47,6 @@ fn provider_at(configured: &Url, endpoint: Url, https_only: bool) -> Result<Prov
         },
         default_chat_model: None,
         default_screenshot_model: None,
-        image_limits: ImageLimits::default(),
         connect: Arc::new(move |name| {
             Ok(Box::new(Compatible(Transport::new(
                 endpoint.clone(),
@@ -71,14 +71,22 @@ impl ModelAdapter for Compatible {
         )
     }
 
-    fn extract_screenshot_text<'a>(
+    fn complete_image_json<'a>(
         &'a self,
         model: &'a str,
         key: &'a str,
-        image_url: String,
-    ) -> AdapterFuture<'a, Option<String>> {
-        let body = screenshot_body(model, json!({"url":image_url}));
-        Box::pin(self.0.extract_screenshot_text(key, body))
+        request: ImageRequest<'a>,
+    ) -> AdapterFuture<'a, String, ImageRequestError> {
+        Box::pin(async move {
+            let url = image_upload::data_url(request.image, ImageLimits::default()).await?;
+            let body = image_body(
+                model,
+                request.system,
+                request.instruction,
+                json!({"url":url}),
+            );
+            self.0.complete_image(key, body).await
+        })
     }
 }
 
@@ -127,11 +135,11 @@ impl Transport {
         self.network_error(error, || self.provider_error(INCOMPLETE))
     }
 
-    pub(super) async fn extract_screenshot_text(
+    pub(super) async fn complete_image(
         &self,
         key: &str,
         body: Value,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<String, ImageRequestError> {
         let mut response = self
             .http
             .post(self.endpoint.clone())
@@ -139,32 +147,26 @@ impl Transport {
             .json(&body)
             .send()
             .await
-            .map_err(|error| self.connection_error(error))?;
+            .map_err(|error| ImageRequestError::Request(self.connection_error(error)))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(self.provider_error(match status.as_u16() {
-                400 | 413 | 422 => "未接受这张截图，请缩小选区后重试",
-                _ => status_error(status),
-            }));
+            return Err(match status.as_u16() {
+                400 | 413 | 422 => ImageRequestError::Rejected,
+                _ => ImageRequestError::Request(self.provider_error(status_error(status))),
+            });
         }
         let mut body = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|error| self.interrupted(error))?
+            .map_err(|error| ImageRequestError::Request(self.interrupted(error)))?
         {
             if body.len() + chunk.len() > MAX_OUTPUT_BYTES {
-                return Err(self.provider_error(OVERSIZED));
+                return Err(ImageRequestError::Request(self.provider_error(OVERSIZED)));
             }
             body.extend_from_slice(&chunk);
         }
-        parse_screenshot_text(&body).map_err(|error| {
-            if error == SCREENSHOT_LENGTH {
-                error.into()
-            } else {
-                self.provider_error(error)
-            }
-        })
+        parse_image_completion(&body)
     }
 
     pub(super) async fn complete(
@@ -297,14 +299,14 @@ pub(super) fn chat_body(model: &str, request: &ChatRequest<'_>) -> Value {
     body
 }
 
-pub(super) fn screenshot_body(model: &str, image: Value) -> Value {
+pub(super) fn image_body(model: &str, system: &str, instruction: &str, image: Value) -> Value {
     json!({
         "model": model,
         "stream": false,
         "messages": [
-            {"role":"system", "content": SCREENSHOT_PROMPT},
+            {"role":"system", "content": system},
             {"role":"user", "content":[
-                {"type":"text","text":"请提取这张截图中的文字。"},
+                {"type":"text","text":instruction},
                 {"type":"image_url","image_url":image},
             ]},
         ],
@@ -348,19 +350,19 @@ fn encode_tool(tool: &ToolDefinition) -> Value {
     }})
 }
 
-fn parse_screenshot_text(body: &[u8]) -> Result<Option<String>, &'static str> {
-    let response: Value = serde_json::from_slice(body).map_err(|_| MALFORMED)?;
+fn parse_image_completion(body: &[u8]) -> Result<String, ImageRequestError> {
+    let response: Value = serde_json::from_slice(body).map_err(|_| ImageRequestError::Malformed)?;
     let choice = &response["choices"][0];
     match choice["finish_reason"].as_str() {
         Some("stop") => {}
-        Some("length") => return Err(SCREENSHOT_LENGTH),
-        Some("content_filter") => return Err("无法处理这张截图"),
-        _ => return Err(MALFORMED),
+        Some("length") => return Err(ImageRequestError::Truncated),
+        Some("content_filter") => return Err(ImageRequestError::Filtered),
+        _ => return Err(ImageRequestError::Malformed),
     }
-    let content = choice["message"]["content"].as_str().ok_or(MALFORMED)?;
-    let decoded: Value = serde_json::from_str(content).map_err(|_| MALFORMED)?;
-    let text = decoded["text"].as_str().ok_or(MALFORMED)?;
-    Ok((!text.trim().is_empty()).then(|| text.to_owned()))
+    choice["message"]["content"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(ImageRequestError::Malformed)
 }
 
 fn parse_endpoint(raw: &str) -> Result<Url, &'static str> {
@@ -649,7 +651,7 @@ impl Stream<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Capability, ChatClient, ModelPreferences, ScreenshotModel};
+    use crate::model::{Capability, ChatClient, ModelPreferences, PngImage, ScreenshotModel};
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -676,6 +678,18 @@ mod tests {
         json!([{"type":"function","function":{
             "name":"test","description":"Test tool","parameters":{"type":"object"}
         }}])
+    }
+
+    fn image_request(bytes: Vec<u8>, width: u32, height: u32) -> ImageRequest<'static> {
+        ImageRequest {
+            image: PngImage {
+                bytes: Arc::new(bytes),
+                width,
+                height,
+            },
+            system: "系统指令",
+            instruction: "图像请求",
+        }
     }
 
     #[tokio::test]
@@ -723,6 +737,8 @@ mod tests {
         let (endpoint, server) = serve(move |socket, _, body| {
             assert_eq!(body["model"], "configured-vision");
             assert_eq!(body["stream"], false);
+            assert_eq!(body["messages"][0]["content"], "系统指令");
+            assert_eq!(body["messages"][1]["content"][0]["text"], "图像请求");
             assert_eq!(
                 body["messages"][1]["content"][1],
                 json!({
@@ -744,17 +760,27 @@ mod tests {
             .test_route(&endpoint, Capability::Screenshot)
             .unwrap();
         let model = ScreenshotModel(route);
-        assert!(!model.image_limits().allow_webp);
         let output = model
-            .extract_with_key("key", image_url.into())
+            .complete_image_json_with_key("key", image_request(vec![b'x'], 1, 1))
             .await
             .unwrap();
         server.join().unwrap();
-        assert_eq!(output.as_deref(), Some("截图原文"));
+        assert_eq!(output, r#"{"text":"截图原文"}"#);
     }
 
     #[tokio::test]
-    async fn sends_a_standalone_image_request_and_preserves_transcribed_whitespace() {
+    async fn deepseek_encodes_a_standalone_image_request_and_returns_its_content() {
+        use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(
+                &[30, 60, 90].repeat(128 * 64),
+                128,
+                64,
+                ExtendedColorType::Rgb8,
+            )
+            .unwrap();
         let (endpoint, server) = serve(|socket, headers, request| {
             assert!(headers
                 .to_ascii_lowercase()
@@ -767,12 +793,13 @@ mod tests {
             assert!(request.get("tools").is_none());
             let messages = request["messages"].as_array().unwrap();
             assert_eq!(messages.len(), 2);
-            assert_eq!(
-                messages[1]["content"][1],
-                json!({"type":"image_url","image_url":{
-                    "url":"data:image/webp;base64,eA==","detail":"original"
-                }})
-            );
+            let image = &messages[1]["content"][1];
+            assert_eq!(image["type"], "image_url");
+            assert_eq!(image["image_url"]["detail"], "original");
+            assert!(image["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/webp;base64,"));
             let response = json!({"choices":[{
                 "finish_reason":"stop","message":{
                     "content":json!({"text":"    第一行\n  let x = 1;\n"}).to_string()
@@ -789,31 +816,32 @@ mod tests {
             .test_route(&endpoint, Capability::Screenshot)
             .unwrap();
         let model = ScreenshotModel(route);
-        assert!(model.image_limits().allow_webp);
-        let text = model
-            .extract_with_key("test-key", "data:image/webp;base64,eA==".into())
+        let content = model
+            .complete_image_json_with_key("test-key", image_request(png, 128, 64))
             .await
             .unwrap();
         server.join().unwrap();
-        assert_eq!(text.as_deref(), Some("    第一行\n  let x = 1;\n"));
+        assert_eq!(
+            content,
+            json!({"text":"    第一行\n  let x = 1;\n"}).to_string()
+        );
     }
 
     #[test]
-    fn rejects_truncation_and_invalid_output_before_copying() {
+    fn rejects_truncation_and_malformed_provider_envelopes() {
         let response = json!({"choices":[{
             "finish_reason":"length","message":{"content":"{\"text\":\"截断\"}"}
         }]});
-        assert!(parse_screenshot_text(&response.to_string().into_bytes()).is_err());
+        assert_eq!(
+            parse_image_completion(response.to_string().as_bytes()),
+            Err(ImageRequestError::Truncated)
+        );
         let response = json!({"choices":[{
-            "finish_reason":"stop","message":{"content":"无法读取图片"}
-        }]});
-        assert!(parse_screenshot_text(&response.to_string().into_bytes()).is_err());
-        let response = json!({"choices":[{
-            "finish_reason":"stop","message":{"content":"{\"text\":\"   \"}"}
+            "finish_reason":"stop","message":{"content":null}
         }]});
         assert_eq!(
-            parse_screenshot_text(response.to_string().as_bytes()).unwrap(),
-            None
+            parse_image_completion(response.to_string().as_bytes()),
+            Err(ImageRequestError::Malformed)
         );
     }
 

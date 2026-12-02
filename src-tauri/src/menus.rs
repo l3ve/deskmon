@@ -1,5 +1,4 @@
 use crate::{
-    app_preferences::{self, PreferencesState},
     assistant,
     countdown::{
         desktop::{self as countdown, Change},
@@ -8,14 +7,14 @@ use crate::{
     pet,
     remember::desktop as remember,
     screenshot,
-    settings::save_settings,
+    settings::window::open_settings_window,
 };
 use std::sync::Mutex;
 use tauri::{
     image::Image,
     menu::{Menu, MenuBuilder, MenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager,
+    AppHandle, Manager,
 };
 
 const TRAY_ID: &str = "deskmon-tray";
@@ -33,12 +32,9 @@ struct MenuItems {
 }
 
 #[tauri::command]
-pub(crate) fn show_pet_menu(
-    app: AppHandle,
-    state: tauri::State<'_, PreferencesState>,
-) -> Result<(), String> {
+pub(crate) fn show_pet_menu(app: AppHandle) -> Result<(), String> {
     remember::remember_foreground_app();
-    let menu = build_pet_menu(&app, &state)?;
+    let menu = build_pet_menu(&app)?;
     let window = app
         .get_webview_window(pet::WINDOW)
         .ok_or("pet window is not available")?;
@@ -46,8 +42,7 @@ pub(crate) fn show_pet_menu(
 }
 
 pub(crate) fn create_tray(app: &tauri::App) -> Result<(), String> {
-    let state = app.state::<PreferencesState>();
-    let menu = build_tray_menu(app.handle(), &state)?;
+    let menu = build_tray_menu(app.handle())?;
     let tray_icon = Image::from_bytes(TRAY_ICON).map_err(|err| err.to_string())?;
     let builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Deskmon")
@@ -64,32 +59,22 @@ pub(crate) fn update_tray_menu(app: &AppHandle) -> Result<(), String> {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return Ok(());
     };
-    let Some(state) = app.try_state::<PreferencesState>() else {
-        return Ok(());
-    };
-    let menu = build_tray_menu(app, &state)?;
+    let menu = build_tray_menu(app)?;
     tray.set_menu(Some(menu)).map_err(|err| err.to_string())?;
     tray.set_title(None::<&str>)
         .map_err(|err| err.to_string())?;
     Ok(())
 }
 
-fn build_tray_menu(
-    app: &AppHandle,
-    state: &tauri::State<'_, PreferencesState>,
-) -> Result<Menu<tauri::Wry>, String> {
-    let settings = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned")?
-        .clone();
+fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
+    let (visible, paused) = pet::presentation_state(app)?;
     let countdown = countdown::snapshot(app);
-    let visibility_label = if settings.pet_visible {
+    let visibility_label = if visible {
         "隐藏宠物"
     } else {
         "显示宠物"
     };
-    let pause_label = if settings.movement_paused {
+    let pause_label = if paused {
         "恢复移动"
     } else {
         "暂停移动"
@@ -115,7 +100,7 @@ fn build_tray_menu(
         remember_tray_timer_status(&app.state::<Menus>(), None)?;
         builder = builder.text(
             "start_countdown",
-            format!("{} 分钟倒计时", settings.countdown.minutes),
+            format!("{} 分钟倒计时", countdown::configured_minutes(app)?),
         );
     }
 
@@ -131,17 +116,10 @@ fn build_tray_menu(
     builder.build().map_err(|err| err.to_string())
 }
 
-fn build_pet_menu(
-    app: &AppHandle,
-    state: &tauri::State<'_, PreferencesState>,
-) -> Result<Menu<tauri::Wry>, String> {
-    let settings = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned")?
-        .clone();
+fn build_pet_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
+    let (_, paused) = pet::presentation_state(app)?;
     let countdown = countdown::snapshot(app);
-    let pause_label = if settings.movement_paused {
+    let pause_label = if paused {
         "恢复移动"
     } else {
         "暂停移动"
@@ -167,7 +145,7 @@ fn build_pet_menu(
         builder = builder
             .text(
                 "start_countdown",
-                format!("{} 分钟倒计时", settings.countdown.minutes),
+                format!("{} 分钟倒计时", countdown::configured_minutes(app)?),
             )
             .separator();
     }
@@ -241,48 +219,24 @@ fn refresh_countdown_menu(
 }
 
 pub(crate) fn handle_menu_event(app: &AppHandle, event_id: &str) {
-    let Some(state) = app.try_state::<PreferencesState>() else {
-        return;
-    };
     if remember::handle_menu_event(app, event_id) {
         return;
     }
     match event_id {
         "toggle_pet" => {
-            let visible = state
-                .settings
-                .lock()
-                .map(|settings| !settings.pet_visible)
-                .unwrap_or(true);
-            let _ = set_pet_visible(app, &state, visible);
+            let _ = pet::toggle_visible(app).and_then(|()| update_tray_menu(app));
         }
         "hide_pet" => {
-            let _ = set_pet_visible(app, &state, false);
+            let _ = pet::set_visible(app, false).and_then(|()| update_tray_menu(app));
         }
         "toggle_pause" => {
-            let paused = state
-                .settings
-                .lock()
-                .map(|settings| !settings.movement_paused)
-                .unwrap_or(false);
-            {
-                if let Ok(mut settings) = state.settings.lock() {
-                    settings.movement_paused = paused;
-                    let _ = save_settings(app, &settings);
-                }
-            }
-            let _ = update_tray_menu(app);
-            let _ = app.emit("deskmon-pause-changed", paused);
+            let _ = pet::toggle_movement_paused(app).and_then(|()| update_tray_menu(app));
         }
         "relocate_pet" => {
-            let _ = pet::relocate(app, &state).and_then(|()| {
-                publish_visibility_change(app, true)?;
-                app.emit("deskmon-settings-changed", ())
-                    .map_err(|error| error.to_string())
-            });
+            let _ = pet::relocate(app).and_then(|()| update_tray_menu(app));
         }
         "open_settings" => {
-            let _ = app_preferences::open_settings_window(app.clone());
+            let _ = open_settings_window(app.clone());
         }
         "open_assistant" => {
             let _ = assistant::desktop::open_window(app.clone());
@@ -298,9 +252,7 @@ pub(crate) fn handle_menu_event(app: &AppHandle, event_id: &str) {
             app.exit(0);
         }
         "start_countdown" => {
-            if let Ok(settings) = state.settings.lock() {
-                let minutes = settings.countdown.minutes;
-                drop(settings);
+            if let Ok(minutes) = countdown::configured_minutes(app) {
                 let _ = countdown::start(app, minutes, refresh_countdown_menu);
             }
         }
@@ -315,17 +267,6 @@ fn format_remaining(seconds: u64) -> String {
     let minutes = seconds / 60;
     let seconds = seconds % 60;
     format!("{minutes:02}:{seconds:02}")
-}
-
-fn set_pet_visible(app: &AppHandle, state: &PreferencesState, visible: bool) -> Result<(), String> {
-    pet::set_visible(app, state, visible)?;
-    publish_visibility_change(app, visible)
-}
-
-fn publish_visibility_change(app: &AppHandle, visible: bool) -> Result<(), String> {
-    update_tray_menu(app)?;
-    app.emit("deskmon-visibility-changed", visible)
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

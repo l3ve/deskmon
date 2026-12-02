@@ -84,13 +84,22 @@ pub(crate) fn default_activity_area(monitors: &[MonitorPayload]) -> Rect {
     }
 }
 
+pub(super) fn minimum_activity_area_dimensions(pet_dimensions: Dimensions) -> Dimensions {
+    Dimensions {
+        width: pet_dimensions.width * 3.0,
+        height: pet_dimensions.height * 2.0,
+    }
+}
+
 pub(crate) fn normalize_activity_area(
     area: Rect,
     default_area: Rect,
     pet_dimensions: Dimensions,
 ) -> Option<Rect> {
-    let min_width = pet_dimensions.width * 3.0;
-    let min_height = pet_dimensions.height * 2.0;
+    let Dimensions {
+        width: min_width,
+        height: min_height,
+    } = minimum_activity_area_dimensions(pet_dimensions);
     if area.width < min_width || area.height < min_height {
         return None;
     }

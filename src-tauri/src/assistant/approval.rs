@@ -1,4 +1,6 @@
-use super::permissions::{PendingAuthorization, PermissionLevel, PermissionRequirement};
+use super::permissions::{
+    FileAccess, PendingAuthorization, PermissionLevel, PermissionRequirement,
+};
 use serde::Serialize;
 use std::{collections::HashMap, path::PathBuf};
 
@@ -10,9 +12,18 @@ pub(super) enum ApprovalPreview {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+enum ApprovalKind {
+    FileRead,
+    FileEdit,
+    DirectoryRead,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct ApprovalCard {
     pub(super) id: u64,
     pub(super) tool_name: String,
+    kind: ApprovalKind,
     pub(super) path: PathBuf,
     pub(super) old_text: Option<String>,
     pub(super) new_text: Option<String>,
@@ -49,14 +60,26 @@ impl ApprovalPreviews {
             }
             _ => (None, None),
         };
-        let PermissionRequirement::File { path, access } = &pending.request.requirement;
+        let requirement = &pending.request.requirement;
+        let kind = match requirement {
+            PermissionRequirement::Directory { .. } => ApprovalKind::DirectoryRead,
+            PermissionRequirement::File {
+                access: FileAccess::Read,
+                ..
+            } => ApprovalKind::FileRead,
+            PermissionRequirement::File {
+                access: FileAccess::Write,
+                ..
+            } => ApprovalKind::FileEdit,
+        };
         ApprovalCard {
             id: pending.id,
             tool_name: pending.request.tool_name.clone(),
-            path: path.clone(),
+            kind,
+            path: requirement.path().to_owned(),
             old_text,
             new_text,
-            required_level: PermissionLevel::from(*access),
+            required_level: PermissionLevel::from(requirement.access()),
             directories: pending.request.requirement.session_directories(),
         }
     }
@@ -79,6 +102,21 @@ mod tests {
         }
     }
     #[test]
+    fn directory_card_offers_the_directory_itself_as_a_session_scope() {
+        let mut permissions = Permissions::default();
+        let mut directory = request("dir");
+        directory.requirement = PermissionRequirement::Directory {
+            path: "/project/folder".into(),
+        };
+        let _waiting = permissions.request(3, directory);
+        let card = ApprovalPreviews::default().card(&permissions.pending().unwrap());
+        let value = serde_json::to_value(card).unwrap();
+        assert_eq!(value["kind"], "directoryRead");
+        assert_eq!(value["requiredLevel"], 1);
+        assert_eq!(value["directories"][0], "/project/folder");
+    }
+
+    #[test]
     fn edit_preview_is_joined_by_turn_and_invocation_without_entering_permissions() {
         let mut permissions = Permissions::default();
         let _waiting = permissions.request(3, request("call_edit"));
@@ -93,12 +131,28 @@ mod tests {
         );
         let card = previews.card(&permissions.pending().unwrap());
         let value = serde_json::to_value(card).unwrap();
+        assert_eq!(value["kind"], "fileEdit");
         assert_eq!(value["oldText"], "old <tag>");
         assert_eq!(value["newText"], "new <tag>");
         assert_eq!(value["requiredLevel"], 2);
         assert_eq!(value["path"], "/project/a");
         assert_eq!(value["toolName"], "edit_file");
         assert_eq!(value["directories"], serde_json::json!(["/project", "/"]));
+    }
+
+    #[test]
+    fn file_approval_kind_follows_the_declared_access() {
+        let mut permissions = Permissions::default();
+        let mut read_request = request("call_read");
+        read_request.requirement = PermissionRequirement::File {
+            path: "/project/a".into(),
+            access: FileAccess::Read,
+        };
+        let _waiting = permissions.request(3, read_request);
+        let card = ApprovalPreviews::default().card(&permissions.pending().unwrap());
+        let value = serde_json::to_value(card).unwrap();
+        assert_eq!(value["kind"], "fileRead");
+        assert_eq!(value["toolName"], "edit_file");
     }
     #[test]
     fn other_invocations_and_turns_cannot_reuse_an_edit_preview() {

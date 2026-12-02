@@ -1,4 +1,5 @@
-import type { ActivityLevel, Dimensions, Point, Rect } from "../types";
+import type { Dimensions, Point, Rect } from "../geometry";
+import type { ActivityLevel } from "./types";
 import { clampPointToRect, distance, topLeftFromCenter } from "./geometry";
 
 export type CursorInteractionPhase =

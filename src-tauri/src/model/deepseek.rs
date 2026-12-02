@@ -1,6 +1,9 @@
 use super::{
-    chat_transport::{chat_body, screenshot_body, Transport},
-    credential, AdapterFuture, ChatRequest, Completion, ImageLimits, ModelAdapter, Provider,
+    chat_transport::{chat_body, image_body, Transport},
+    credential,
+    image_upload::{self, ImageLimits},
+    AdapterFuture, ChatRequest, Completion, ImageRequest, ImageRequestError, ModelAdapter,
+    Provider,
 };
 use reqwest::Url;
 use serde_json::json;
@@ -28,10 +31,6 @@ fn provider_at(endpoint: Url, https_only: bool) -> Provider {
         },
         default_chat_model: Some(DEFAULT_MODEL),
         default_screenshot_model: Some(DEFAULT_MODEL),
-        image_limits: ImageLimits {
-            allow_webp: true,
-            ..ImageLimits::default()
-        },
         connect: Arc::new(move |name| {
             Ok(Box::new(DeepSeek(Transport::new(
                 endpoint.clone(),
@@ -59,16 +58,28 @@ impl ModelAdapter for DeepSeek {
         }))
     }
 
-    fn extract_screenshot_text<'a>(
+    fn complete_image_json<'a>(
         &'a self,
         model: &'a str,
         key: &'a str,
-        image_url: String,
-    ) -> AdapterFuture<'a, Option<String>> {
-        let mut body = screenshot_body(model, json!({"url":image_url,"detail":"original"}));
-        body["thinking"] = json!({"type":"disabled"});
-        body["max_tokens"] = json!(MAX_TOKENS);
-        body["response_format"] = json!({"type":"json_object"});
-        Box::pin(self.0.extract_screenshot_text(key, body))
+        request: ImageRequest<'a>,
+    ) -> AdapterFuture<'a, String, ImageRequestError> {
+        Box::pin(async move {
+            let limits = ImageLimits {
+                allow_webp: true,
+                ..ImageLimits::default()
+            };
+            let url = image_upload::data_url(request.image, limits).await?;
+            let mut body = image_body(
+                model,
+                request.system,
+                request.instruction,
+                json!({"url":url,"detail":"original"}),
+            );
+            body["thinking"] = json!({"type":"disabled"});
+            body["max_tokens"] = json!(MAX_TOKENS);
+            body["response_format"] = json!({"type":"json_object"});
+            self.0.complete_image(key, body).await
+        })
     }
 }

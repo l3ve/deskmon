@@ -49,12 +49,12 @@ impl Binding {
         errors
     }
 
-    fn update(
+    fn update<T>(
         &mut self,
         new: Option<Shortcut>,
         registry: &mut impl Registry,
-        persist: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
+        persist: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         let cleanup_errors = self.clean_retired(registry);
         let same_combo = match (self.registered, new) {
             (Some(old), Some(new)) => old.mods == new.mods && old.key == new.key,
@@ -62,10 +62,10 @@ impl Binding {
             _ => false,
         };
         if same_combo && !self.recording {
-            persist()?;
+            let saved = persist()?;
             self.configured = new;
             self.error = (!cleanup_errors.is_empty()).then(|| cleanup_errors.join("；"));
-            return Ok(());
+            return Ok(saved);
         }
         let candidate = new.map(registration_shortcut).transpose()?;
         let generation = self.generation.wrapping_add(1);
@@ -73,17 +73,20 @@ impl Binding {
             registry.register(shortcut, generation)?;
         }
         // Keep the old registration untouched until disk commit succeeds.
-        if let Err(error) = persist() {
-            let mut errors = vec![error];
-            if let Some(shortcut) = candidate {
-                if let Err(error) = registry.unregister(shortcut) {
-                    self.retired.push(shortcut);
-                    errors.push(format!("撤销候选快捷键失败：{error}"));
+        let saved = match persist() {
+            Ok(saved) => saved,
+            Err(error) => {
+                let mut errors = vec![error];
+                if let Some(shortcut) = candidate {
+                    if let Err(error) = registry.unregister(shortcut) {
+                        self.retired.push(shortcut);
+                        errors.push(format!("撤销候选快捷键失败：{error}"));
+                    }
                 }
+                self.error = Some(errors.join("；"));
+                return Err(self.error.clone().unwrap());
             }
-            self.error = Some(errors.join("；"));
-            return Err(self.error.clone().unwrap());
-        }
+        };
         let old = self.registered;
         self.registered = candidate;
         self.configured = new;
@@ -97,7 +100,7 @@ impl Binding {
             }
         }
         self.error = (!errors.is_empty()).then(|| errors.join("；"));
-        Ok(())
+        Ok(saved)
     }
 
     fn record(&mut self, recording: bool, registry: &mut impl Registry) -> Result<(), String> {
@@ -279,12 +282,11 @@ pub(crate) fn restore_screenshot_shortcut(
     screenshot_shortcut_status(app)
 }
 
-pub(crate) fn update_screenshot_shortcut(
+pub(crate) fn update_screenshot_shortcut<T>(
     app: &AppHandle,
-    new: Option<&str>,
-    persist: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    let shortcut = validate_screenshot_shortcut(new)?;
+    shortcut: Option<Shortcut>,
+    persist: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     with_binding(app, |binding, registry| {
         binding.update(shortcut, registry, persist)
     })
@@ -389,7 +391,7 @@ mod tests {
         let (mut state, mut registry) = configured();
         registry.conflict = Some(key("Alt+F2"));
         assert!(state
-            .update(registry.conflict, &mut registry, || panic!(
+            .update::<()>(registry.conflict, &mut registry, || panic!(
                 "must not persist"
             ))
             .is_err());
@@ -411,7 +413,7 @@ mod tests {
         let old_generation = state.generation;
         let old_native_id = state.registered.unwrap().id();
         assert!(state
-            .update(Some(key("Alt+F2")), &mut registry, || Err(
+            .update::<()>(Some(key("Alt+F2")), &mut registry, || Err(
                 "disk full".into()
             ))
             .is_err());
@@ -436,7 +438,7 @@ mod tests {
         let (mut state, mut registry) = configured();
         registry.fail_unregister = Some(key("Alt+F2"));
         assert!(state
-            .update(Some(key("Alt+F2")), &mut registry, || Err(
+            .update::<()>(Some(key("Alt+F2")), &mut registry, || Err(
                 "disk full".into()
             ))
             .is_err());

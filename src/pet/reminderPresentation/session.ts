@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Dimensions, MonitorPayload, Point, Rect } from "../../types";
+import type { Dimensions, Point, Rect } from "../../geometry";
+import type { MonitorPayload } from "../types";
 import {
   createReminderDialog,
   type ReminderDialogController,

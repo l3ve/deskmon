@@ -1,4 +1,4 @@
-import type { ActivityLevel } from "../types";
+import type { ActivityLevel } from "./types";
 import type { PetMood } from "./slime";
 
 export interface ActivityProfile {

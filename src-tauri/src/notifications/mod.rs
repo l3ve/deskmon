@@ -1,6 +1,6 @@
 mod cli;
 
-use crate::{app_preferences::PreferencesState, pet};
+use crate::pet;
 pub(crate) use cli::{cli_installation_state, run_cli_if_requested, CliInstallationState};
 use cli::{ExternalNotificationRequest, NotificationDisposition};
 use serde::Serialize;
@@ -51,15 +51,7 @@ pub(crate) fn dispatch(
     text: String,
     tone: PetNotificationTone,
 ) -> Result<(), String> {
-    let state = app
-        .try_state::<PreferencesState>()
-        .ok_or("app state is not available")?;
-    let visible = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned")?
-        .pet_visible;
-    if !visible {
+    if !pet::is_visible(app)? {
         return app
             .notification()
             .builder()

@@ -1,33 +1,16 @@
+mod directories;
 mod files;
+mod paths;
 
 use super::{
     approval::ApprovalPreview,
     permissions::{Authorization, PermissionRequest, PermissionRequirement},
 };
 use crate::model::{ToolCall, ToolDefinition};
-use std::{collections::HashSet, future::Future, pin::Pin, sync::Mutex};
+use std::{collections::HashSet, future::Future, pin::Pin};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const CANCELLED: &str = "已停止回复";
-static COMMIT_LOCK: Mutex<()> = Mutex::new(());
-pub(super) fn cancel_tool_execution(cancel: &CancellationToken) {
-    let _guard = COMMIT_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cancel.cancel();
-}
-fn with_commit<T>(
-    cancel: &CancellationToken,
-    permission_cancel: &CancellationToken,
-    commit: impl FnOnce() -> Result<T, &'static str>,
-) -> Result<T, &'static str> {
-    let _guard = COMMIT_LOCK.lock().map_err(|_| "工具提交暂不可用")?;
-    if cancel.is_cancelled() || permission_cancel.is_cancelled() {
-        return Err("工具执行已取消");
-    }
-    commit()
-}
-
 struct ExecutionContext {
     cancel: CancellationToken,
     permission_cancel: CancellationToken,
@@ -99,7 +82,9 @@ impl<R> Registry<R> {
     }
 }
 fn builtin_registry() -> Registry<PermissionRequirement> {
-    Registry::new(files::tools()).expect("built-in tool names must be unique")
+    let mut tools = files::tools();
+    tools.push(directories::tool());
+    Registry::new(tools).expect("built-in tool names must be unique")
 }
 pub(super) fn definitions() -> Vec<ToolDefinition> {
     builtin_registry().definitions()
@@ -204,6 +189,92 @@ mod tests {
     use serde_json::{json, Value};
     use std::fs;
     const READ_FILE: &str = "read_file";
+
+    #[tokio::test]
+    async fn read_dir_lists_one_level_through_the_authorization_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("notes.txt"), "secret body").unwrap();
+        fs::create_dir(dir.path().join("child")).unwrap();
+        fs::write(dir.path().join("child/nested.txt"), "nested secret").unwrap();
+        fs::write(dir.path().join(".hidden"), "hidden body").unwrap();
+        let call = ToolCall {
+            id: "directory_1".into(),
+            name: "read_dir".into(),
+            arguments: json!({"path":dir.path()}).to_string(),
+        };
+        let result = execute_call(
+            &call,
+            &CancellationToken::new(),
+            |_, _| Ok(()),
+            |request| async move {
+                assert_eq!(request.tool_name, "read_dir");
+                Ok(Authorization {
+                    validity: CancellationToken::new(),
+                    decision: None,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        let listing: Value = serde_json::from_str(&result).unwrap();
+        let entries = listing["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["name"], ".hidden");
+        assert_eq!(entries[1]["type"], "directory");
+        assert_eq!(entries[2]["type"], "file");
+        assert_eq!(
+            entries[2]["path"],
+            json!(dir.path().canonicalize().unwrap().join("notes.txt"))
+        );
+        assert_eq!(listing["truncated"], false);
+        assert!(!result.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn read_dir_denial_never_enters_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = ToolCall {
+            id: "directory_denied".into(),
+            name: "read_dir".into(),
+            arguments: json!({"path":dir.path()}).to_string(),
+        };
+        let result = execute_call(
+            &call,
+            &CancellationToken::new(),
+            |_, _| Ok(()),
+            |_| async { Err("test permission denied".into()) },
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), "test permission denied");
+    }
+
+    #[tokio::test]
+    async fn read_dir_rechecks_the_approved_directory_identity() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("target");
+        fs::create_dir(&path).unwrap();
+        let call = ToolCall {
+            id: "replaced".into(),
+            name: "read_dir".into(),
+            arguments: json!({"path":path}).to_string(),
+        };
+        let result = execute_call(
+            &call,
+            &CancellationToken::new(),
+            |_, _| Ok(()),
+            |_| async {
+                fs::rename(&path, parent.path().join("old")).unwrap();
+                fs::create_dir(&path).unwrap();
+                fs::write(path.join("new-secret"), "body").unwrap();
+                Ok(Authorization {
+                    validity: CancellationToken::new(),
+                    decision: None,
+                })
+            },
+        )
+        .await;
+        assert!(result.unwrap_err().contains("目录已变化"));
+    }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum CapturePermission {

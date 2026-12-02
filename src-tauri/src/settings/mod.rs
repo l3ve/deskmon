@@ -1,19 +1,102 @@
+mod storage;
+pub(crate) mod window;
+
 use crate::{
-    assistant::{ToolPermissions, ToolPermissionsPatch},
-    countdown::{CountdownPreferences, MINUTES_RANGE},
-    model::{default_system_prompt, ModelPreferences},
+    assistant::{AssistantPreferences, ToolPermissionsPatch},
+    countdown::CountdownPreferences,
+    model::ModelPreferences,
     pet::{
         geometry::{Point, Rect},
-        ActivityLevel, PetSize,
+        ActivityLevel, PetPreferences, PetSize,
     },
-    platform::atomic_file::{self, Access},
     screenshot::ScreenshotPreferences,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Write, path::PathBuf};
+use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
-const SETTINGS_FILE: &str = "settings.json";
+pub(crate) struct PreferencesState(Mutex<Settings>);
+
+impl PreferencesState {
+    pub(crate) fn load(app: &AppHandle) -> Self {
+        Self(Mutex::new(storage::load(app)))
+    }
+
+    pub(crate) fn read<T>(&self, read: impl FnOnce(&Settings) -> T) -> Result<T, String> {
+        let current = self.0.lock().map_err(|_| "settings lock poisoned")?;
+        Ok(read(&current))
+    }
+
+    pub(crate) fn update<T>(
+        &self,
+        app: &AppHandle,
+        update: impl FnOnce(&mut Settings) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut current = self.0.lock().map_err(|_| "settings lock poisoned")?;
+        let mut candidate = current.clone();
+        let result = update(&mut candidate)?;
+        storage::save(app, &candidate)?;
+        *current = candidate;
+        Ok(result)
+    }
+
+    pub(crate) fn read_pet<T>(&self, read: impl FnOnce(&PetPreferences) -> T) -> Result<T, String> {
+        self.read(|current| read(&current.pet))
+    }
+
+    pub(crate) fn update_pet<T>(
+        &self,
+        app: &AppHandle,
+        update: impl FnOnce(&mut PetPreferences) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.update(app, |candidate| update(&mut candidate.pet))
+    }
+
+    pub(crate) fn read_assistant<T>(
+        &self,
+        read: impl FnOnce(&AssistantPreferences) -> T,
+    ) -> Result<T, String> {
+        self.read(|current| read(&current.assistant))
+    }
+
+    pub(crate) fn update_assistant<T>(
+        &self,
+        app: &AppHandle,
+        update: impl FnOnce(&mut AssistantPreferences) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.update(app, |candidate| update(&mut candidate.assistant))
+    }
+
+    pub(crate) fn screenshot(&self) -> Result<ScreenshotPreferences, String> {
+        self.read(|current| current.screenshot.clone())
+    }
+
+    pub(crate) fn update_screenshot<T>(
+        &self,
+        app: &AppHandle,
+        update: impl FnOnce(&mut ScreenshotPreferences) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.update(app, |candidate| update(&mut candidate.screenshot))
+    }
+
+    // The pet can move every animation frame. Its last position is kept in memory
+    // between the pet module's explicitly scheduled saves.
+    pub(crate) fn track_pet_position(&self, position: Point) -> Result<(), String> {
+        let mut current = self.0.lock().map_err(|_| "settings lock poisoned")?;
+        current.pet.last_position = Some(position);
+        Ok(())
+    }
+
+    pub(crate) fn persist_tracked_position(&self, app: &AppHandle) -> Result<(), String> {
+        self.read(|settings| storage::save(app, settings))?
+    }
+}
+
+pub(crate) fn model_preferences(app: &AppHandle) -> Result<ModelPreferences, String> {
+    app.state::<PreferencesState>()
+        .read(|settings| settings.model.clone())
+        .map_err(|_| "无法读取模型服务设置".into())
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,9 +108,8 @@ struct LegacyFocusTimerPreferences {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Settings {
-    pub(crate) pet_size: PetSize,
-    pub(crate) activity_level: ActivityLevel,
-    pub(crate) always_on_top: bool,
+    #[serde(flatten)]
+    pub(crate) pet: PetPreferences,
     #[serde(default)]
     pub(crate) countdown: CountdownPreferences,
     #[serde(default, rename = "focusTimer", skip_serializing)]
@@ -36,35 +118,19 @@ pub(crate) struct Settings {
     pub(crate) screenshot: ScreenshotPreferences,
     #[serde(default)]
     pub(crate) model: ModelPreferences,
-    #[serde(default)]
-    pub(crate) assistant_trace_enabled: bool,
-    #[serde(default = "default_system_prompt")]
-    pub(crate) assistant_system_prompt: String,
-    #[serde(default, deserialize_with = "ToolPermissions::deserialize_stored")]
-    pub(crate) assistant_tool_permissions: ToolPermissions,
-    pub(crate) pet_visible: bool,
-    pub(crate) movement_paused: bool,
-    pub(crate) custom_activity_area: Option<Rect>,
-    pub(crate) last_position: Option<Point>,
+    #[serde(flatten)]
+    pub(crate) assistant: AssistantPreferences,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            pet_size: PetSize::default(),
-            activity_level: ActivityLevel::default(),
-            always_on_top: true,
+            pet: PetPreferences::default(),
             countdown: CountdownPreferences::default(),
             legacy_focus_timer: None,
             screenshot: ScreenshotPreferences::default(),
             model: ModelPreferences::default(),
-            assistant_trace_enabled: false,
-            assistant_system_prompt: default_system_prompt(),
-            assistant_tool_permissions: ToolPermissions::default(),
-            pet_visible: true,
-            movement_paused: false,
-            custom_activity_area: None,
-            last_position: None,
+            assistant: AssistantPreferences::default(),
         }
     }
 }
@@ -100,30 +166,29 @@ fn nullable_patch<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 pub(crate) fn apply_preferences_patch(
-    current: &Settings,
+    updated: &mut Settings,
     patch: UserPreferencesPatch,
-) -> Result<Settings, String> {
-    let mut updated = current.clone();
+) -> Result<(), String> {
     if let Some(patch) = patch.assistant_tool_permissions {
-        patch.apply(&mut updated.assistant_tool_permissions)?;
+        patch.apply(&mut updated.assistant.tool_permissions)?;
     }
     if let Some(value) = patch.assistant_system_prompt {
-        updated.assistant_system_prompt = value.unwrap_or_else(default_system_prompt);
+        updated.assistant.set_system_prompt(value);
     }
     if let Some(value) = patch.pet_size {
-        updated.pet_size = value;
+        updated.pet.pet_size = value;
     }
     if let Some(value) = patch.activity_level {
-        updated.activity_level = value;
+        updated.pet.activity_level = value;
     }
     if let Some(value) = patch.always_on_top {
-        updated.always_on_top = value;
+        updated.pet.always_on_top = value;
     }
     if let Some(value) = patch.countdown {
         updated.countdown = value.validated()?;
     }
     if let Some(value) = patch.custom_activity_area {
-        updated.custom_activity_area = value;
+        updated.pet.custom_activity_area = value;
     }
     if let Some(screenshot) = patch.screenshot {
         if let Some(value) = screenshot.save_directory {
@@ -132,60 +197,29 @@ pub(crate) fn apply_preferences_patch(
         if let Some(value) = screenshot.shortcut {
             updated.screenshot.shortcut = value;
         }
-        updated.screenshot = updated.screenshot.normalized();
+        updated.screenshot = std::mem::take(&mut updated.screenshot).normalized();
     }
-    Ok(updated)
-}
-
-pub(crate) fn load_settings(app: &AppHandle) -> Settings {
-    let Ok(path) = settings_path(app) else {
-        return Settings::default();
-    };
-    let mut settings: Settings = fs::read_to_string(path)
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .unwrap_or_default();
-    if let Some(legacy) = settings.legacy_focus_timer.take() {
-        settings.countdown = migrate_legacy_countdown(legacy);
-    }
-    settings.countdown = settings.countdown.validated().unwrap_or_default();
-    settings.screenshot = settings.screenshot.normalized();
-    settings
-}
-
-pub(crate) fn save_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
-    let path = settings_path(app)?;
-    let json = serde_json::to_string_pretty(settings).map_err(|err| err.to_string())?;
-    atomic_file::replace(&path, Access::Standard, |file| {
-        file.write_all(json.as_bytes())
-    })
-    .map_err(|err| err.to_string())
-}
-
-fn migrate_legacy_countdown(legacy: LegacyFocusTimerPreferences) -> CountdownPreferences {
-    let mut valid = legacy
-        .focus_minutes
-        .into_iter()
-        .filter(|minutes| MINUTES_RANGE.contains(*minutes))
-        .collect::<Vec<_>>();
-    valid.sort_unstable();
-    let minutes = valid
-        .get(valid.len().saturating_sub(1) / 2)
-        .copied()
-        .unwrap_or_else(|| CountdownPreferences::default().minutes);
-    CountdownPreferences { minutes }
-}
-
-fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_config_dir().map_err(|err| err.to_string())?;
-    fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-    Ok(dir.join(SETTINGS_FILE))
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::storage::migrate_legacy_countdown;
     use super::*;
-    use crate::model::DEFAULT_SYSTEM_PROMPT;
+    use crate::{
+        assistant::DEFAULT_SYSTEM_PROMPT,
+        platform::atomic_file::{self, Access},
+    };
+    use std::{fs, path::PathBuf};
+
+    fn apply_preferences_patch(
+        current: &Settings,
+        patch: UserPreferencesPatch,
+    ) -> Result<Settings, String> {
+        let mut updated = current.clone();
+        super::apply_preferences_patch(&mut updated, patch)?;
+        Ok(updated)
+    }
 
     #[test]
     fn file_permission_levels_persist_partial_changes_and_normalize_directory_paths() {
@@ -204,7 +238,7 @@ mod tests {
         let saved = apply_preferences_patch(&current, patch).unwrap();
         let stored: Settings =
             serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
-        let value = serde_json::to_value(stored.assistant_tool_permissions).unwrap();
+        let value = serde_json::to_value(stored.assistant.tool_permissions).unwrap();
         assert_eq!(
             value,
             serde_json::json!({"defaultLevel":1,"directories":[{"path":directory.path().canonicalize().unwrap(),"level":2}]})
@@ -241,11 +275,11 @@ mod tests {
         let patch=serde_json::from_value(serde_json::json!({"assistantToolPermissions":{"directories":[{"path":trusted,"level":1},{"path":extra,"level":2}]}})).unwrap();
         let saved = apply_preferences_patch(&current, patch).unwrap();
         assert_eq!(
-            saved.assistant_tool_permissions.directories[0].path,
+            saved.assistant.tool_permissions.directories[0].path,
             trusted
         );
         assert_ne!(
-            saved.assistant_tool_permissions.directories[0].path,
+            saved.assistant.tool_permissions.directories[0].path,
             outside
         );
     }
@@ -280,10 +314,10 @@ mod tests {
                 serde_json::json!({"saveDirectory":"/my/screenshots","shortcut":"Alt+F2"});
             value["assistantToolPermissions"] = permissions;
             let stored: Settings = serde_json::from_value(value).unwrap();
-            assert_eq!(stored.assistant_system_prompt, "Keep this prompt");
+            assert_eq!(stored.assistant.system_prompt, "Keep this prompt");
             assert_eq!(stored.screenshot.shortcut.as_deref(), Some("Alt+F2"));
             assert_eq!(
-                serde_json::to_value(stored.assistant_tool_permissions).unwrap(),
+                serde_json::to_value(stored.assistant.tool_permissions).unwrap(),
                 serde_json::json!({"defaultLevel":0,"directories":[]})
             );
         }
@@ -402,8 +436,8 @@ mod tests {
         let settings: Settings =
             serde_json::from_value(legacy).expect("legacy settings should load");
         assert_eq!(settings.screenshot, ScreenshotPreferences::default());
-        assert!(!settings.assistant_trace_enabled);
-        assert_eq!(settings.assistant_system_prompt, DEFAULT_SYSTEM_PROMPT);
+        assert!(!settings.assistant.trace_enabled);
+        assert_eq!(settings.assistant.system_prompt, DEFAULT_SYSTEM_PROMPT);
     }
 
     #[test]
@@ -476,18 +510,18 @@ mod tests {
         }))
         .unwrap();
         let saved = apply_preferences_patch(&current, patch).unwrap();
-        assert_eq!(saved.assistant_system_prompt, custom);
+        assert_eq!(saved.assistant.system_prompt, custom);
         let stored: Settings =
             serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
-        assert_eq!(stored.assistant_system_prompt, custom);
+        assert_eq!(stored.assistant.system_prompt, custom);
         let unchanged = apply_preferences_patch(&stored, UserPreferencesPatch::default()).unwrap();
-        assert_eq!(unchanged.assistant_system_prompt, custom);
+        assert_eq!(unchanged.assistant.system_prompt, custom);
         let reset = apply_preferences_patch(
             &unchanged,
             serde_json::from_value(serde_json::json!({"assistantSystemPrompt":null})).unwrap(),
         )
         .unwrap();
-        assert_eq!(reset.assistant_system_prompt, DEFAULT_SYSTEM_PROMPT);
-        assert_eq!(reset.always_on_top, current.always_on_top);
+        assert_eq!(reset.assistant.system_prompt, DEFAULT_SYSTEM_PROMPT);
+        assert_eq!(reset.pet.always_on_top, current.pet.always_on_top);
     }
 }

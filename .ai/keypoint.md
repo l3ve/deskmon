@@ -2,7 +2,7 @@
 
 ## Key Files
 
-- `src/pet.ts`: 桌宠控制器，负责拖拽、移动循环、单次倒计时 mood、统一提醒事件接入和原生小菜单。
+- `src/pet/index.ts`: 桌宠控制器，负责拖拽、移动循环、单次倒计时 mood、统一提醒事件接入和原生小菜单。
 - `src/pet/activityCadence.ts`: 桌宠活动节奏策略，集中管理安静/标准/活泼的速度、run 概率、休息窗口、到达阈值和状态切换节奏常量。
 - `src/pet/cursorInteraction.ts`: 鼠标互动纯逻辑状态机，负责快速移动判定、注意、短追逐、观察、冷却、边界和阻塞规则。
 - `src/pet/geometry.ts`: 桌宠前端坐标、插值、移动和矩形 clamp 工具。
@@ -11,35 +11,37 @@
 - `src/pet/reminderPresentation/dialog.ts`: 会话内部 DOM Adapter，负责最终正文高度测量、呈现、交互事件和实时悬停状态。
 - `src/pet/reminderPresentation/frame.ts`: 会话内部动态像素 SVG 外框、尖角和叠卡几何。
 - `src/pet/reminderPresentation/layout.ts`: 会话内部布局 Implementation，保持桌宠锚点并按右、左、下选择位置。
-- `src/settings.ts`: 设置窗口前端，负责桌宠、单次倒计时、截图、CLI 安装状态和活动区域配置。
+- `src/settings/`: 设置窗口入口编排面板和保存队列，独立面板负责助手、截图、CLI、倒计时和活动区域交互。
 - `src/pet/slime.ts`: 默认史莱姆 sprite sheet 加载、逐帧裁剪、锚点归一化和代码绘制兜底。
 - `src/assets/slime/*.png`: 默认史莱姆 7 个状态的 sprite sheet 素材。
-- `src-tauri/src/lib.rs`: Tauri 启动、状态注册、命令注册和桌面快照组装。
+- `src-tauri/src/lib.rs`: Tauri 启动、状态注册、事件与命令注册。
 - `src-tauri/src/pet/mod.rs`、`menus.rs`: 桌宠窗口和原生菜单。
 - `src-tauri/src/countdown/mod.rs` 和 `countdown/desktop.rs`: 单次倒计时状态规则、运行 worker 和事件发布。
 - `src-tauri/src/pet/geometry.rs`: 桌宠屏幕、活动区域、物理尺寸和可见工作区 clamp 逻辑。
 - `src-tauri/src/screenshot/mod.rs` 和 `screenshot/desktop.rs`: 区域截图会话、窗口、Tauri 命令、原生截图、识别编排和 PNG 保存。
 - `src-tauri/src/notifications/mod.rs`: 统一提醒路由、CLI 监听启动和 Tauri 命令。
 - `src-tauri/src/notifications/cli.rs`: `deskmon notify` 参数、本地 Unix Socket、端点权限和 CLI 安装归属管理。
-- `src-tauri/src/settings.rs` 和 `app_preferences.rs`: 用户偏好与本地存储，组装涉及截图热键、桌宠和文件工具权限的设置提交。
+- `src-tauri/src/settings/`: 私有偏好状态和事务提交；`storage.rs` 管设置文件及迁移，`window.rs` 管设置窗口。`app_preferences.rs` 编排跨功能设置保存和设置页快照。
 - `src-tauri/src/screenshot/shortcut.rs`: 截图热键绑定事务、录入暂停/恢复和原生回调。
 - `src-tauri/src/platform/`: 通用主线程调度、快捷键注册标识、窗口前置、对话框、剪贴板基础操作和应用数据原子替换。
-- `src-tauri/src/assistant/mod.rs`: AI 对话会话、最近完整轮次、流式状态和 Tauri 命令。
+- `src-tauri/src/assistant/`: `session.rs` 管会话和最近完整轮次，`turn.rs` 管模型与工具编排，`desktop.rs` 管窗口、命令和事件发布，`preferences.rs` 定义助手配置。
 - `src-tauri/src/model/mod.rs`: AI 对话与截图识别的模型路由、适配器接口及统一消息和工具类型。
 - `src-tauri/src/model/deepseek.rs`: DeepSeek 专属模型、端点、请求字段、图片限制及旧钥匙串标识。
 - `src-tauri/src/model/chat_transport.rs`: 通用兼容端点适配器及可复用的 HTTP/SSE 编解码。
+- `src-tauri/src/screenshot/recognition.rs` 拥有截图转写提示和文字结果规则；`src-tauri/src/model/image_upload.rs` 按适配器限制编码上传图像。
 - `src-tauri/src/model/credential.rs`: 按适配器提供的条目标识读写 macOS 钥匙串。
-- `src-tauri/src/assistant/tools/mod.rs`: Tool/PreparedOperation/Registry 通用接口、权限请求包装、统一授权与异步执行、取消提交门闩。
+- `src-tauri/src/assistant/tools/mod.rs`: Tool/PreparedOperation/Registry 通用接口、权限请求包装、统一授权与异步执行。`assistant/execution.rs` 负责取消与最终提交互斥。
+- `src-tauri/src/assistant/tools/directories.rs`: `read_dir(path)` 授权后枚举目录当前层，最多 200 项与 64 KiB，含隐藏项，链接只返回类型；macOS 用目录句柄枚举并复核身份。`tools/paths.rs` 共用本地路径展开。
 - `src-tauri/src/assistant/tools/files.rs`: 文件工具的 schema/参数、File 权限声明、路径与版本准备、授权后的读取/搜索/精确替换。
 - `src-tauri/src/assistant/permissions.rs`: 通用请求、资源规则与状态；authorize 返回 Authorization（有效期和可选审批结果），等级/范围与逐条撤销。
-- `src-tauri/src/assistant/approval.rs`: 审批预览缓存与前端卡片组装，按轮次和工具调用 ID 关联；展示数据不进入权限模块。
+- `src-tauri/src/assistant/approval.rs`: 审批预览缓存、显式卡片类型与前端投影，按轮次和工具调用 ID 关联；展示数据不进入权限模块。
 - `src-tauri/src/assistant/trace.rs`: 本地 AI 对话 JSONL 日志，负责事件关联、凭据脱敏和私有目录写入。
-- `src/assistant.ts`: AI 对话窗口、输入和流式回复呈现。
+- `src/assistant/`: AI 对话窗口、输入、流式回复及工具权限 IPC 类型。
 - `src-tauri/vendor/global-hotkey/README.deskmon.md`: global-hotkey 0.8 的 macOS 独占注册上游修复来源及升级移除条件。
 - `src-tauri/assets/tray-icon.png`: macOS 菜单栏专用 template 图标，编译进 Rust，不放进 `src-tauri/icons`。
-- `src-tauri/src/remember/mod.rs` 和 `remember/desktop.rs`: 「记忆中」临时状态、记忆链加密存储、回忆窗口、剪贴板监听和旧版数据清理。
+- `src-tauri/src/remember/`: `mod.rs` 管记忆链规则，`recent.rs` 管临时历史，`storage.rs` 管加密读写与迁移，`clipboard_monitor.rs` 管剪贴板采样基线，`desktop.rs` 管桌面适配。
 - `src-tauri/src/remember/paste.rs`: macOS 顺序粘贴，负责全局 ⌘V、应用焦点和剪贴板所有权。
-- `src/remember.ts`: 「回忆」窗口，负责搜索、记忆中和记忆链管理。
+- `src/remember/`、`src/screenshot/`: 各功能的入口与 IPC 数据类型。
 - `docs/prds/001-tauri-mac-desktop-pet.md`: V1 产品边界和交互规格。
 - `docs/prds/002-remember-clipboard-history.md`: “记忆力”剪贴板历史功能边界和实现决策。
 - `docs/prds/003-remember-variable-library.md`: “记忆力”变量库的 key/value 私密取出、搜索和自动清理边界。
@@ -68,7 +70,7 @@
 ## Important Decisions
 
 - `src-tauri/src` 中有子模块的模块使用目录内的 `mod.rs` 作为入口，单文件模块使用同名 `.rs` 文件。
-- 各功能模块定义自己的配置类型、默认值和校验，`settings.rs` 负责组装、持久化和旧格式迁移。倒计时输入范围由后端通过初始化数据提供给设置页。
+- 各功能模块定义自己的配置类型、默认值和校验，`settings/` 负责组装、持久化和迁移。设置文件继续使用原有字段，功能模块经对应的偏好接口读写。
 - Deskmon 整体使用 MIT License 发布；Node 与 Rust 包元数据统一使用 SPDX 标识 `MIT`。
 - 左键单击宠物不触发操作；右键打开宠物小菜单。
 - 鼠标悬停在宠物上时，自主移动暂停，但动画和计时器继续。
@@ -92,7 +94,7 @@
 - 桌宠动画优化的下一步边界是先调代码节奏：以标准档为主手感，同步校准安静/活泼，不新增状态、不改 PNG 素材、不加新设置。
 - 桌宠活动档位参数从 `pet.ts` 移到 `src/pet/activityCadence.ts`；到达目标后的休息会保留本轮选中的 `idle`/`sleep`，避免 `sleep` 只闪一帧。
 - 桌宠前端保持 Module 边界：`pet.ts` 只传提醒、锚点和暂停事件；统一提醒完整会话放在 `reminderPresentation/`。
-- Tauri 后端保持模块边界：`lib.rs` 组装命令、窗口和菜单；桌宠屏幕与活动区域算法放 `pet/geometry.rs`，设置类型和持久化放 `settings.rs`。
+- `lib.rs` 负责 Tauri 组装；桌宠模块负责窗口状态和活动区域约束。`get_bootstrap` 返回桌宠所需的只读快照，`get_desktop_snapshot` 返回设置页的只读快照。倒计时范围和活动区域最小尺寸由后端提供。
 - `src-tauri/icons` 只保留 `tauri.conf.json` 的 `bundle.icon` 声明项：`32x32.png`、`128x128.png`、`128x128@2x.png`、`icon.icns`、`icon.ico`。
 - `idle/sleep/timer-waiting/celebrate/dragged` 当前按 6x1 切帧，`walk/run` 按 6x2 切帧。
 - `walk/run` 的 6x2 帧表按方向分行播放：walk 第 0 行向左、第 1 行向右；run 第 0 行向右、第 1 行向左，不能把两行当连续 12 帧循环。
@@ -200,6 +202,8 @@
 - 暖白实面承载核心内容；阴影只用于宠物提醒、截图工具栏等悬浮元素，普通面板不做阴影卡片。
 - 宠物提醒统一为浅色像素框；截图保留中性遮罩；原生菜单只给主要入口增加少量像素图标。
 
+- `read_dir` 声明 Directory 资源与读取权限；目录审批候选包含本目录及上级目录，文件单项授权不能用于目录枚举。
+
 ## Known Issues
 
 - `timer-waiting` 曾出现第 5 帧左缘被切平；原因是第 5 帧左侧轮廓溢出到第 4 帧右边界，不能简单当残影删除。
@@ -207,7 +211,7 @@
 ## Things To Avoid
 
 - 不要用每秒 `set_menu` 重建原生菜单来刷新倒计时。
-- 替换 `src/assets/slime/*.png` 时不要改帧布局，除非同步更新 `src/pet.ts` 里的 `slimeSpriteSheets` 配置。
+- 替换 `src/assets/slime/*.png` 时不要改帧布局，除非同步更新 `src/pet/slime.ts` 里的 sprite sheet 配置。
 - 不要在代码里按颜色阈值主动去除 sprite 白边，边缘和透明度问题应通过素材本身解决。
 - 不要在运行时做通用连通域碎片删除，避免误删庆祝粒子、沙漏等非主体元素。
 - 清理 sprite sheet 边缘组件前，要先确认它不是相邻帧溢出的真实轮廓。

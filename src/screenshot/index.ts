@@ -1,3 +1,4 @@
+import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -16,7 +17,7 @@ import {
   type ScreenshotAnnotation,
   type ScreenshotDraft,
   type ScreenshotTool,
-} from "./screenshot/annotations";
+} from "./annotations";
 import {
   clamp,
   clampPoint,
@@ -25,11 +26,11 @@ import {
   rectFromPoints,
   type ScreenshotPoint,
   type ScreenshotRect,
-} from "./screenshot/geometry";
+} from "./geometry";
 import {
   screenshotShadeState,
   type ScreenshotVisualMode,
-} from "./screenshot/visualState";
+} from "./visualState";
 
 interface ScreenshotCapturePayload {
   captureId: string;

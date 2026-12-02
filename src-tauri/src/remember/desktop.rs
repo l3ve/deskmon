@@ -1,3 +1,4 @@
+use super::{clipboard_monitor::ClipboardMonitor, storage::ChainStorage, RememberState};
 use crate::{
     notifications::{self, PetNotificationTone},
     platform::{clipboard, dialogs::confirm_dialog, show_window_in_front},
@@ -17,12 +18,24 @@ const REMEMBER_WINDOW_MIN_HEIGHT: f64 = 520.0;
 const CLIPBOARD_POLL_INTERVAL_MS: u64 = 500;
 
 pub(crate) struct RememberDesktop {
-    remember: Mutex<super::RememberState>,
+    state: Mutex<DesktopState>,
+}
+
+struct DesktopState {
+    remember: RememberState,
+    clipboard: ClipboardMonitor,
 }
 
 pub(crate) fn initialize(app: &AppHandle) {
+    let directory = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string());
     app.manage(RememberDesktop {
-        remember: Mutex::new(super::load(app)),
+        state: Mutex::new(DesktopState {
+            remember: RememberState::load(ChainStorage::new(directory)),
+            clipboard: ClipboardMonitor::default(),
+        }),
     });
 }
 
@@ -118,11 +131,8 @@ fn ensure_remember_window_size(window: &WebviewWindow) -> Result<(), String> {
 pub(crate) fn get_remember_snapshot(
     state: tauri::State<'_, RememberDesktop>,
 ) -> Result<super::RememberSnapshot, String> {
-    let remember_state = state
-        .remember
-        .lock()
-        .map_err(|_| "remember lock poisoned")?;
-    Ok(super::snapshot(&remember_state))
+    let remember_state = state.state.lock().map_err(|_| "remember lock poisoned")?;
+    Ok(super::snapshot(&remember_state.remember))
 }
 
 #[tauri::command]
@@ -141,12 +151,9 @@ pub(crate) fn remember_forget_recent(
     id: String,
 ) -> Result<super::RememberSnapshot, String> {
     let snapshot = {
-        let mut remember = state
-            .remember
-            .lock()
-            .map_err(|_| "remember lock poisoned")?;
-        remember.forget_recent(&id);
-        super::snapshot(&remember)
+        let mut desktop = state.state.lock().map_err(|_| "remember lock poisoned")?;
+        desktop.remember.recent.forget(&id);
+        super::snapshot(&desktop.remember)
     };
     emit_remember_changed(&app, &snapshot);
     Ok(snapshot)
@@ -162,12 +169,11 @@ pub(crate) fn remember_save_chain(
     values: Vec<String>,
 ) -> Result<super::RememberSnapshot, String> {
     let (saved_id, snapshot) = {
-        let mut remember = state
+        let mut desktop = state.state.lock().map_err(|_| "remember lock poisoned")?;
+        let saved_id = desktop
             .remember
-            .lock()
-            .map_err(|_| "remember lock poisoned")?;
-        let saved_id = remember.save_chain(&app, id.as_deref(), name, note, values)?;
-        (saved_id, super::snapshot(&remember))
+            .save_chain(id.as_deref(), name, note, values)?;
+        (saved_id, super::snapshot(&desktop.remember))
     };
     #[cfg(target_os = "macos")]
     super::paste::cancel(Some(&saved_id));
@@ -183,12 +189,9 @@ pub(crate) fn remember_set_chain_pinned(
     pinned: bool,
 ) -> Result<super::RememberSnapshot, String> {
     let snapshot = {
-        let mut remember = state
-            .remember
-            .lock()
-            .map_err(|_| "remember lock poisoned")?;
-        remember.set_chain_pinned(&app, &id, pinned)?;
-        super::snapshot(&remember)
+        let mut desktop = state.state.lock().map_err(|_| "remember lock poisoned")?;
+        desktop.remember.set_chain_pinned(&id, pinned)?;
+        super::snapshot(&desktop.remember)
     };
     emit_remember_changed(&app, &snapshot);
     Ok(snapshot)
@@ -201,9 +204,10 @@ pub(crate) async fn remember_delete_chain(
     id: String,
 ) -> Result<super::RememberSnapshot, String> {
     let name = state
-        .remember
+        .state
         .lock()
         .map_err(|_| "remember lock poisoned")?
+        .remember
         .chain_name(&id)?
         .to_owned();
     let confirmed = confirm_dialog(
@@ -219,12 +223,9 @@ pub(crate) async fn remember_delete_chain(
     }
 
     let snapshot = {
-        let mut remember = state
-            .remember
-            .lock()
-            .map_err(|_| "remember lock poisoned")?;
-        remember.delete_chain(&app, &id)?;
-        super::snapshot(&remember)
+        let mut desktop = state.state.lock().map_err(|_| "remember lock poisoned")?;
+        desktop.remember.delete_chain(&id)?;
+        super::snapshot(&desktop.remember)
     };
     #[cfg(target_os = "macos")]
     let _ = app.run_on_main_thread(move || super::paste::cancel(Some(&id)));
@@ -244,12 +245,9 @@ pub(crate) async fn remember_reset_chains(
         return get_remember_snapshot(state);
     }
     let snapshot = {
-        let mut remember = state
-            .remember
-            .lock()
-            .map_err(|_| "remember lock poisoned")?;
-        remember.reset_chains(&app)?;
-        super::snapshot(&remember)
+        let mut desktop = state.state.lock().map_err(|_| "remember lock poisoned")?;
+        desktop.remember.reset_chains()?;
+        super::snapshot(&desktop.remember)
     };
     #[cfg(target_os = "macos")]
     let _ = app.run_on_main_thread(|| super::paste::cancel(None));
@@ -282,9 +280,10 @@ pub(crate) fn remember_chain_values(
     id: String,
 ) -> Result<Vec<String>, String> {
     state
-        .remember
+        .state
         .lock()
         .map_err(|_| "remember lock poisoned")?
+        .remember
         .chain_values(&id)
 }
 
@@ -328,22 +327,26 @@ pub(crate) fn spawn_clipboard_worker(app: AppHandle) {
         let Ok(mut clipboard) = arboard::Clipboard::new() else {
             return;
         };
-        let mut initialized = false;
         loop {
             let Some(state) = app.try_state::<RememberDesktop>() else {
                 break;
             };
             let text = clipboard.get_text().ok();
             let snapshot = {
-                let Ok(mut remember) = state.remember.lock() else {
+                let Ok(mut desktop) = state.state.lock() else {
                     break;
                 };
-                observe_remember_clipboard(&mut remember, text, initialized)
+                desktop
+                    .clipboard
+                    .observe(text.as_deref())
+                    .map(|(text, truncated)| {
+                        desktop.remember.recent.push(text, truncated);
+                        super::snapshot(&desktop.remember)
+                    })
             };
             if let Some(snapshot) = snapshot {
                 emit_remember_changed(&app, &snapshot);
             }
-            initialized = true;
             thread::sleep(Duration::from_millis(CLIPBOARD_POLL_INTERVAL_MS));
         }
     });
@@ -361,43 +364,17 @@ fn poll_remember_clipboard(app: &AppHandle) {
         return;
     };
     let snapshot = {
-        let Ok(mut remember) = state.remember.lock() else {
+        let Ok(mut desktop) = state.state.lock() else {
             return;
         };
-        let revision = board.changeCount();
-        if remember.clipboard_revision == Some(revision) {
-            return;
-        }
-        let text = clipboard::macos::read_text(&board);
-        if board.changeCount() != revision {
-            return;
-        }
-        let initialized = remember.clipboard_revision.replace(revision).is_some();
-        observe_remember_clipboard(&mut remember, text, initialized)
+        desktop.clipboard.poll(&board).map(|(text, truncated)| {
+            desktop.remember.recent.push(text, truncated);
+            super::snapshot(&desktop.remember)
+        })
     };
     if let Some(snapshot) = snapshot {
         emit_remember_changed(app, &snapshot);
     }
-}
-
-fn observe_remember_clipboard(
-    remember: &mut super::RememberState,
-    text: Option<String>,
-    initialized: bool,
-) -> Option<super::RememberSnapshot> {
-    let Some((text, truncated)) = text.as_deref().and_then(super::normalize_text) else {
-        remember.last_clipboard_text = None;
-        return None;
-    };
-    if remember.last_clipboard_text.as_deref() == Some(text.as_str()) {
-        return None;
-    }
-    remember.last_clipboard_text = Some(text.clone());
-    if !initialized {
-        return None;
-    }
-    remember.push_recent(text, truncated);
-    Some(super::snapshot(remember))
 }
 
 fn remember_copy_recent_inner(
@@ -408,20 +385,13 @@ fn remember_copy_recent_inner(
     #[cfg(target_os = "macos")]
     super::paste::cancel(None);
     let snapshot = {
-        let mut remember = state
-            .remember
-            .lock()
-            .map_err(|_| "remember lock poisoned")?;
-        let entry = remember
-            .recent
-            .iter()
-            .find(|entry| entry.id == id)
-            .ok_or("没有找到这条记忆")?;
+        let mut desktop = state.state.lock().map_err(|_| "remember lock poisoned")?;
+        let entry = desktop.remember.recent.get(id).ok_or("没有找到这条记忆")?;
         let (text, truncated) = (entry.text.clone(), entry.truncated);
         clipboard::copy_text(&text).map_err(|error| error.to_string())?;
-        remember.last_clipboard_text = Some(text.clone());
-        remember.push_recent(text, truncated);
-        super::snapshot(&remember)
+        desktop.clipboard.record_local_copy(text.clone());
+        desktop.remember.recent.push(text, truncated);
+        super::snapshot(&desktop.remember)
     };
     emit_remember_changed(app, &snapshot);
     Ok(snapshot)
@@ -433,9 +403,10 @@ fn remember_use_chain_inner(
     id: String,
 ) -> Result<(), String> {
     let values = state
-        .remember
+        .state
         .lock()
         .map_err(|_| "remember lock poisoned")?
+        .remember
         .chain_values(&id)?;
     #[cfg(target_os = "macos")]
     {
@@ -455,11 +426,8 @@ fn emit_remember_changed(app: &AppHandle, snapshot: &super::RememberSnapshot) {
 pub(crate) fn build_submenu(app: &AppHandle) -> Result<Submenu<tauri::Wry>, String> {
     let state = app.state::<RememberDesktop>();
     let snapshot = {
-        let remember = state
-            .remember
-            .lock()
-            .map_err(|_| "remember lock poisoned")?;
-        super::snapshot(&remember)
+        let desktop = state.state.lock().map_err(|_| "remember lock poisoned")?;
+        super::snapshot(&desktop.remember)
     };
     let mut builder = SubmenuBuilder::new(app, "回忆");
     for chain in snapshot.chains {

@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import "./assistant.css";
-import type { PermissionLevel, SessionPermissionGrant } from "./types";
+import "./styles.css";
+import type { PermissionLevel, SessionPermissionGrant } from "./permissions";
 
 const PATH_QUOTES = [
   ['"', '"'],
@@ -36,6 +36,7 @@ interface Snapshot {
 interface ApprovalCard {
   id: number;
   toolName: string;
+  kind: "fileRead" | "fileEdit" | "directoryRead";
   path: string;
   oldText: string | null;
   newText: string | null;
@@ -284,8 +285,9 @@ class AssistantController {
     }
     if (this.approvalId === card.id) return;
     this.approvalId = card.id;
-    const editing = card.toolName === "edit_file";
-    const title = editing ? "文件修改授权" : "文件读取授权";
+    const editing = card.kind === "fileEdit";
+    const directoryRead = card.kind === "directoryRead";
+    const title = directoryRead ? "目录读取授权" : editing ? "文件修改授权" : "文件读取授权";
     this.approval.replaceChildren(
       element("h2", "", title),
       element("p", "assistant-approval-tool", card.toolName),
@@ -303,11 +305,11 @@ class AssistantController {
     }
     const capability = card.requiredLevel === 2 ? "读写" : "读取";
     this.approval.append(element("p", "assistant-approval-tool",
-      `本会话授权为 ${card.requiredLevel} 级，覆盖匹配范围的持久设置。${card.requiredLevel === 2 ? "读写包含覆盖、清空内容及删除文件。" : "读取包含搜索文件。"}`));
+      `本会话授权为 ${card.requiredLevel} 级，覆盖匹配范围的持久设置。${card.requiredLevel === 2 ? "读写包含覆盖、清空内容及删除文件。" : "读取包含搜索文件和列出目录。"}`));
     const actions = element("div", "assistant-actions");
-    for (const [decision, label] of [
-      ["deny", "拒绝"], ["once", "允许本次"], ["sessionFile", `本会话允许${capability}此文件`],
-    ]) {
+    const decisions = [["deny", "拒绝"], ["once", "允许本次"]];
+    if (!directoryRead) decisions.push(["sessionFile", `本会话允许${capability}此文件`]);
+    for (const [decision, label] of decisions) {
       const button = action(label);
       button.addEventListener("click", () => void this.run(
         "assistant_resolve_approval", { approvalId: card.id, decision },

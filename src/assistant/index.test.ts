@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { appendDroppedFilePaths } from "./assistant";
+import { appendDroppedFilePaths } from "./index";
 
 describe("AI 对话拖入文件", () => {
   it("把多个路径逐行追加到草稿，并为含空格的路径加引号", () => {

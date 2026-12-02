@@ -1,45 +1,59 @@
 use crate::{
-    assistant, menus,
-    model::ModelPreferences,
-    pet::{
-        self,
-        geometry::{
-            collect_monitors, default_activity_area, normalize_activity_area,
-            pet_physical_dimensions,
-        },
-    },
-    platform::{self, show_window_in_front},
+    assistant, countdown, menus, notifications,
+    pet::{self, geometry::Dimensions},
+    platform,
     screenshot::{
         desktop::effective_screenshot_directory,
         shortcut::{self, ScreenshotShortcutStatus},
     },
-    settings::{apply_preferences_patch, save_settings, Settings, UserPreferencesPatch},
+    settings::{apply_preferences_patch, PreferencesState, Settings, UserPreferencesPatch},
 };
 use serde::Serialize;
-use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager};
 
-pub(crate) const WINDOW: &str = "settings";
-
-#[derive(Default)]
-pub(crate) struct PreferencesState {
-    pub(crate) settings: Mutex<Settings>,
-}
-
-pub(crate) fn model_preferences(app: &AppHandle) -> Result<ModelPreferences, String> {
-    app.state::<PreferencesState>()
-        .settings
-        .lock()
-        .map(|settings| settings.model.clone())
-        .map_err(|_| "无法读取模型服务设置".into())
-}
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PreferencesSavePayload {
     settings: Settings,
     screenshot_directory: String,
     screenshot_shortcut_status: ScreenshotShortcutStatus,
+    pet_window_dimensions: Dimensions,
+    activity_area_minimum_dimensions: Dimensions,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DesktopSnapshot {
+    settings: Settings,
+    #[serde(flatten)]
+    layout: pet::DesktopLayout,
+    countdown: countdown::CountdownSnapshot,
+    countdown_minutes_range: countdown::MinutesRange,
+    screenshot_directory: String,
+    screenshot_shortcut_status: ScreenshotShortcutStatus,
+    cli_installation_state: notifications::CliInstallationState,
+}
+
+#[tauri::command]
+pub(crate) fn get_desktop_snapshot(
+    app: AppHandle,
+    state: tauri::State<'_, PreferencesState>,
+) -> Result<DesktopSnapshot, String> {
+    let mut settings = state.read(Clone::clone)?;
+    let layout = pet::layout(&app, &settings.pet)?;
+    settings.pet.apply_layout(&layout);
+    let screenshot_directory = effective_screenshot_directory(&app, &settings.screenshot)?
+        .to_string_lossy()
+        .into_owned();
+    Ok(DesktopSnapshot {
+        settings,
+        layout,
+        countdown: countdown::desktop::snapshot(&app),
+        countdown_minutes_range: countdown::MINUTES_RANGE,
+        screenshot_directory,
+        screenshot_shortcut_status: shortcut::screenshot_shortcut_status(&app),
+        cli_installation_state: notifications::cli_installation_state(),
+    })
 }
 
 #[tauri::command]
@@ -48,81 +62,73 @@ pub(crate) async fn save_user_preferences(
     preferences: UserPreferencesPatch,
 ) -> Result<PreferencesSavePayload, String> {
     platform::on_main_thread(app, move |app| {
-        save_user_preferences_inner(app.clone(), app.state::<PreferencesState>(), preferences)
+        save_user_preferences_inner(&app, preferences)
     })
     .await?
 }
 
 fn save_user_preferences_inner(
-    app: AppHandle,
-    state: tauri::State<'_, PreferencesState>,
+    app: &AppHandle,
     preferences: UserPreferencesPatch,
 ) -> Result<PreferencesSavePayload, String> {
+    let state = app.state::<PreferencesState>();
     let tool_permissions_touched = preferences.assistant_tool_permissions.is_some();
-    let shortcut_touched = preferences
+    let pet_layout_touched =
+        preferences.pet_size.is_some() || preferences.custom_activity_area.is_some();
+    let pet_projection_touched = pet_layout_touched || preferences.always_on_top.is_some();
+    let shortcut = preferences
         .screenshot
         .as_ref()
-        .is_some_and(|patch| patch.shortcut.is_some());
-    let current = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned")?
-        .clone();
-    let mut candidate = apply_preferences_patch(&current, preferences)?;
-    let monitors = collect_monitors(&app)?;
-    let default_area = default_activity_area(&monitors);
-    let pet_dimensions = candidate.pet_size.logical_dimensions();
-    let pet_window_dimensions = pet_physical_dimensions(pet_dimensions, &monitors, None);
-    candidate.custom_activity_area = candidate
-        .custom_activity_area
-        .and_then(|area| normalize_activity_area(area, default_area, pet_window_dimensions));
-
-    if shortcut_touched {
-        candidate.screenshot.shortcut =
-            shortcut::validate_screenshot_shortcut(candidate.screenshot.shortcut.as_deref())?
-                .map(|key| key.into_string());
-    }
-    let screenshot_directory = effective_screenshot_directory(&app, &candidate)?
-        .to_string_lossy()
-        .into_owned();
+        .and_then(|patch| patch.shortcut.as_ref())
+        .map(|value| shortcut::validate_screenshot_shortcut(value.as_deref()))
+        .transpose()?;
+    let monitors = pet::geometry::collect_monitors(app)?;
+    let saved_shortcut = shortcut.map(|value| value.map(|key| key.into_string()));
     let persist = || {
-        // Acquire the settings lock before replacing the file, so committing memory
-        // cannot subsequently fail after the atomic disk replacement.
-        let mut settings = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned")?;
-        save_settings(&app, &candidate)?;
-        *settings = candidate.clone();
-        Ok(())
+        state.update(app, |settings| {
+            apply_preferences_patch(settings, preferences)?;
+            if let Some(saved_shortcut) = saved_shortcut {
+                settings.screenshot.shortcut = saved_shortcut;
+            }
+            let layout = settings.pet.layout(monitors);
+            if pet_layout_touched {
+                settings.pet.apply_layout(&layout);
+            }
+            let screenshot_directory = effective_screenshot_directory(app, &settings.screenshot)?
+                .to_string_lossy()
+                .into_owned();
+            Ok((settings.clone(), layout, screenshot_directory))
+        })
     };
-    if shortcut_touched {
-        shortcut::update_screenshot_shortcut(
-            &app,
-            candidate.screenshot.shortcut.as_deref(),
-            persist,
-        )?;
+
+    let (settings, layout, screenshot_directory) = if let Some(shortcut) = shortcut {
+        // The shortcut adapter restores the previous binding if saving fails.
+        // The settings lock is acquired only inside the persistence callback.
+        shortcut::update_screenshot_shortcut(app, shortcut, persist)?
     } else {
-        persist()?;
-    }
+        persist()?
+    };
+
     if tool_permissions_touched {
-        if let Err(error) = assistant::tool_permissions_changed(&app) {
+        if let Err(error) = assistant::tool_permissions_changed(app) {
             eprintln!("tool permissions saved; session revocation failed: {error}");
         }
     }
-
-    if let Err(error) = pet::apply_preferences(&app, &candidate) {
-        eprintln!("preferences saved; pet projection failed: {error}");
+    if pet_projection_touched {
+        if let Err(error) = pet::apply_preferences(app, &settings.pet, &layout) {
+            eprintln!("preferences saved; pet projection failed: {error}");
+        }
     }
-    if let Err(error) = menus::update_tray_menu(&app) {
+    if let Err(error) = menus::update_tray_menu(app) {
         eprintln!("preferences saved; tray refresh failed: {error}");
     }
     let _ = app.emit("deskmon-settings-changed", ());
-    Ok(PreferencesSavePayload {
-        settings: candidate,
+    Ok(preferences_payload(
+        app,
+        settings,
+        layout,
         screenshot_directory,
-        screenshot_shortcut_status: shortcut::screenshot_shortcut_status(&app),
-    })
+    ))
 }
 
 #[tauri::command]
@@ -130,37 +136,31 @@ pub(crate) fn get_saved_preferences(
     app: AppHandle,
     state: tauri::State<'_, PreferencesState>,
 ) -> Result<PreferencesSavePayload, String> {
-    let settings = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned")?
-        .clone();
-    let screenshot_directory = effective_screenshot_directory(&app, &settings)?
+    let settings = state.read(Clone::clone)?;
+    let layout = pet::layout(&app, &settings.pet)?;
+    let screenshot_directory = effective_screenshot_directory(&app, &settings.screenshot)?
         .to_string_lossy()
         .into_owned();
-    Ok(PreferencesSavePayload {
+    Ok(preferences_payload(
+        &app,
+        settings,
+        layout,
+        screenshot_directory,
+    ))
+}
+
+fn preferences_payload(
+    app: &AppHandle,
+    mut settings: Settings,
+    layout: pet::DesktopLayout,
+    screenshot_directory: String,
+) -> PreferencesSavePayload {
+    settings.pet.apply_layout(&layout);
+    PreferencesSavePayload {
         settings,
         screenshot_directory,
-        screenshot_shortcut_status: shortcut::screenshot_shortcut_status(&app),
-    })
-}
-
-pub(crate) fn open_settings_window(app: AppHandle) -> Result<(), String> {
-    open_settings_window_at(app, "index.html#settings")
-}
-
-pub(crate) fn open_settings_window_at(app: AppHandle, route: &str) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(WINDOW) {
-        return show_window_in_front(&window);
+        screenshot_shortcut_status: shortcut::screenshot_shortcut_status(app),
+        pet_window_dimensions: layout.pet_window_dimensions,
+        activity_area_minimum_dimensions: layout.activity_area_minimum_dimensions,
     }
-
-    let window = WebviewWindowBuilder::new(&app, WINDOW, WebviewUrl::App(route.into()))
-        .title("Deskmon 设置")
-        .inner_size(920.0, 720.0)
-        .min_inner_size(620.0, 520.0)
-        .center()
-        .resizable(true)
-        .build()
-        .map_err(|err| err.to_string())?;
-    show_window_in_front(&window)
 }

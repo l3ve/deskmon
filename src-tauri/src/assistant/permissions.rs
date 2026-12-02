@@ -157,11 +157,24 @@ pub(crate) struct SessionGrant {
 #[derive(Clone, Debug)]
 pub(super) enum PermissionRequirement {
     File { path: PathBuf, access: FileAccess },
+    Directory { path: PathBuf },
 }
 impl PermissionRequirement {
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::File { path, .. } | Self::Directory { path } => path,
+        }
+    }
+    pub(super) fn access(&self) -> FileAccess {
+        match self {
+            Self::File { access, .. } => *access,
+            Self::Directory { .. } => FileAccess::Read,
+        }
+    }
     pub(super) fn session_directories(&self) -> Vec<PathBuf> {
         match self {
             Self::File { path, .. } => path.ancestors().skip(1).map(Path::to_path_buf).collect(),
+            Self::Directory { path } => path.ancestors().map(Path::to_path_buf).collect(),
         }
     }
 }
@@ -237,6 +250,9 @@ impl Permissions {
             PermissionRequirement::File { path, access } => {
                 self.check_file(turn, *access, path, settings)
             }
+            PermissionRequirement::Directory { path } => {
+                self.check_path(turn, FileAccess::Read, path, settings, ScopeKind::Directory)
+            }
         }
     }
     fn check_file(
@@ -246,6 +262,16 @@ impl Permissions {
         path: &Path,
         settings: &ToolPermissions,
     ) -> Check {
+        self.check_path(turn, access, path, settings, ScopeKind::File)
+    }
+    fn check_path(
+        &self,
+        turn: u64,
+        access: FileAccess,
+        path: &Path,
+        settings: &ToolPermissions,
+        kind: ScopeKind,
+    ) -> Check {
         if self.denied.contains(&(turn, access, path.to_owned())) {
             return Check::Deny;
         }
@@ -253,7 +279,7 @@ impl Permissions {
             .grants
             .iter()
             .filter(|rule| match rule.kind {
-                ScopeKind::File => rule.path == path,
+                ScopeKind::File => kind == ScopeKind::File && rule.path == path,
                 ScopeKind::Directory => path.starts_with(&rule.path),
             })
             .max_by_key(|rule| (rule.kind == ScopeKind::File, rule.path.components().count()));
@@ -287,7 +313,7 @@ impl Permissions {
     pub(super) fn invalidate(&mut self) {
         self.cancel_pending();
         self.denied.clear();
-        super::tools::cancel_tool_execution(&self.revision_cancel);
+        super::execution::cancel(&self.revision_cancel);
         self.revision_cancel = CancellationToken::new();
     }
     pub(super) fn clear(&mut self) {
@@ -344,12 +370,16 @@ impl Permissions {
             .as_ref()
             .filter(|p| p.authorization.id == id)
             .ok_or("这条授权请求已失效")?;
-        let PermissionRequirement::File { path, access } =
-            &pending.authorization.request.requirement;
-        let access = *access;
-        let path = path.clone();
+        let requirement = &pending.authorization.request.requirement;
+        let access = requirement.access();
+        let path = requirement.path().to_owned();
         let grant = match decision {
-            ApprovalDecision::SessionFile => Some((path.clone(), ScopeKind::File)),
+            ApprovalDecision::SessionFile => {
+                if !matches!(requirement, PermissionRequirement::File { .. }) {
+                    return Err("目录操作请选择目录授权".into());
+                }
+                Some((path.clone(), ScopeKind::File))
+            }
             ApprovalDecision::SessionDirectory => {
                 let directory = directory
                     .filter(|candidate| {
@@ -361,7 +391,7 @@ impl Permissions {
                             .iter()
                             .any(|ancestor| ancestor == *candidate)
                     })
-                    .ok_or("请选择文件所在的上级目录")?;
+                    .ok_or("请选择授权范围中列出的目录")?;
                 Some((directory.to_owned(), ScopeKind::Directory))
             }
             _ => None,
@@ -435,6 +465,65 @@ mod tests {
             )
             .unwrap();
         assert!(receiver.blocking_recv().unwrap());
+    }
+
+    #[test]
+    fn directory_reads_ignore_single_file_grants_and_honor_more_specific_directory_levels() {
+        let mut state = Permissions::default();
+        grant(&mut state, Read, "/project/folder", None);
+        let requirement = PermissionRequirement::Directory {
+            path: "/project/folder".into(),
+        };
+        assert_eq!(state.check(2, &requirement, &policy(0, &[])), Check::Ask);
+        assert_eq!(
+            state.check(2, &requirement, &policy(0, &[("/project", 1)])),
+            Check::Allow
+        );
+        assert_eq!(
+            state.check(2, &requirement, &policy(2, &[("/project/folder", 0)])),
+            Check::Ask
+        );
+        grant(&mut state, Read, "/project/other", Some("/project"));
+        assert_eq!(state.check(2, &requirement, &policy(0, &[])), Check::Allow);
+    }
+
+    #[test]
+    fn read_dir_uses_read_level_and_grants_the_selected_directory() {
+        let mut state = Permissions::default();
+        let requirement = PermissionRequirement::Directory {
+            path: "/project/folder".into(),
+        };
+        assert_eq!(state.check(1, &requirement, &policy(0, &[])), Check::Ask);
+        assert_eq!(state.check(1, &requirement, &policy(1, &[])), Check::Allow);
+        assert_eq!(state.check(1, &requirement, &policy(2, &[])), Check::Allow);
+        let mut request = file_request(Read, "/project/folder");
+        request.requirement = requirement.clone();
+        request.tool_name = "read_dir".into();
+        let allowed = state.authorize(1, request, &policy(0, &[])).unwrap();
+        let id = state.pending().unwrap().id;
+        assert!(state
+            .resolve(id, ApprovalDecision::SessionFile, None)
+            .is_err());
+        state
+            .resolve(
+                id,
+                ApprovalDecision::SessionDirectory,
+                Some(Path::new("/project/folder")),
+            )
+            .unwrap();
+        assert!(allowed.decision.unwrap().blocking_recv().unwrap());
+        assert_eq!(state.grants()[0].kind, ScopeKind::Directory);
+        assert_eq!(state.check(2, &requirement, &policy(0, &[])), Check::Allow);
+        assert_eq!(
+            state.check_file(2, Read, Path::new("/project/folder/a"), &policy(0, &[])),
+            Check::Allow
+        );
+        assert_eq!(
+            state.check_file(2, Write, Path::new("/project/folder/a"), &policy(0, &[])),
+            Check::Ask
+        );
+        state.revoke(None).unwrap();
+        assert_eq!(state.check(2, &requirement, &policy(0, &[])), Check::Ask);
     }
 
     #[test]

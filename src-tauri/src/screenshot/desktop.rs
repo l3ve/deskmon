@@ -3,10 +3,9 @@ use super::{
     ScreenshotCoordinator,
 };
 use crate::{
-    app_preferences::{model_preferences, PreferencesState, WINDOW as SETTINGS_WINDOW},
     notifications::{self, PetNotificationTone},
     platform,
-    settings::{save_settings, Settings},
+    settings::{model_preferences, window::WINDOW as SETTINGS_WINDOW, PreferencesState},
 };
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
@@ -148,10 +147,9 @@ pub(crate) async fn choose_screenshot_directory(app: AppHandle) -> Result<Option
 
 pub(crate) fn effective_screenshot_directory(
     app: &AppHandle,
-    settings: &Settings,
+    settings: &super::ScreenshotPreferences,
 ) -> Result<PathBuf, String> {
     settings
-        .screenshot
         .save_directory
         .as_ref()
         .map(PathBuf::from)
@@ -167,15 +165,10 @@ fn update_screenshot_directory(app: &AppHandle, directory: Option<&Path>) -> Res
     let state = app
         .try_state::<PreferencesState>()
         .ok_or("app state is not available")?;
-    let mut settings = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned")?;
-    let mut candidate = settings.clone();
-    candidate.screenshot.save_directory = directory.map(|path| path.to_string_lossy().into_owned());
-    save_settings(app, &candidate)?;
-    *settings = candidate;
-    drop(settings);
+    state.update_screenshot(app, |settings| {
+        settings.save_directory = directory.map(|path| path.to_string_lossy().into_owned());
+        Ok(())
+    })?;
     let _ = app.emit("deskmon-settings-changed", ());
     Ok(())
 }
@@ -384,28 +377,14 @@ pub(crate) async fn extract_screenshot_text(
     if app.get_webview_window(window.label()).is_none() {
         return Err("截图选区已失效".into());
     }
-    let capture = Arc::clone(&recognition.capture);
     let text = tokio::select! {
         biased;
         _ = recognition.cancellation().cancelled() => return Err("已取消文字提取".into()),
         result = async {
             let model = model_preferences(&app)?.screenshot_model()?;
-            let limits = model.image_limits();
-            let provider_name = model.provider_name().to_owned();
-            let image_url = tauri::async_runtime::spawn_blocking(move || {
-                capture.recognition_data_url(
-                    limits.max_side,
-                    limits.max_bytes,
-                    limits.allow_webp,
-                    &provider_name,
-                )
-            })
-            .await
-            .map_err(|_| "无法处理截图，请重试")??;
-            model.extract_screenshot_text(image_url).await
+            super::recognition::transcribe(model, &recognition.capture).await
         } => result?,
-    }
-    .ok_or("未识别到文字，可重试或丢弃后重新框选")?;
+    };
 
     let on_text_copied = state.on_text_copied;
     platform::on_main_thread(app, move |app| {
@@ -462,15 +441,13 @@ pub(crate) async fn save_screenshot_png(
             message: "截图编辑会话已失效".into(),
             directory_unavailable: false,
         })?;
-    let settings = app
-        .state::<PreferencesState>()
-        .settings
-        .lock()
-        .map_err(|_| ScreenshotSaveError {
-            message: "无法读取截图设置".into(),
-            directory_unavailable: true,
-        })?
-        .clone();
+    let settings =
+        app.state::<PreferencesState>()
+            .screenshot()
+            .map_err(|_| ScreenshotSaveError {
+                message: "无法读取截图设置".into(),
+                directory_unavailable: true,
+            })?;
     let directory =
         effective_screenshot_directory(&app, &settings).map_err(|message| ScreenshotSaveError {
             message,
@@ -537,11 +514,7 @@ pub(crate) async fn repair_screenshot_directory(
             let state = app
                 .try_state::<PreferencesState>()
                 .ok_or("app state is not available")?;
-            let settings = state
-                .settings
-                .lock()
-                .map_err(|_| "settings lock poisoned")?
-                .clone();
+            let settings = state.screenshot()?;
             let directory = effective_screenshot_directory(&app, &settings)?;
             super::ensure_save_directory(&directory)?;
             Ok(Some(directory.to_string_lossy().into_owned()))

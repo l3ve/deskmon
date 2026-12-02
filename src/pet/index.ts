@@ -1,3 +1,4 @@
+import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
@@ -9,13 +10,13 @@ import {
   near,
   pointInsideRect,
   randomBetween,
-} from "./pet/geometry";
+} from "./geometry";
 import {
   activityProfiles,
   chooseRestMood,
   petCadence,
   type RestMood,
-} from "./pet/activityCadence";
+} from "./activityCadence";
 import {
   advanceCursorInteraction,
   cancelCursorInteraction,
@@ -27,25 +28,18 @@ import {
   sampleCursorInteraction,
   type CursorInteractionPhase,
   type CursorInteractionState,
-} from "./pet/cursorInteraction";
+} from "./cursorInteraction";
 import {
   createReminderPresentationSession,
   type ReminderPayload,
   type ReminderPresentationEnvironment,
   type ReminderPresentationSession,
   type ReminderPresentationStatus,
-} from "./pet/reminderPresentation/session";
-import { spriteSlimeSkin, type PetFacing, type PetMood, type PetSkin } from "./pet/slime";
-import type {
-  BootstrapPayload,
-  CountdownSnapshot,
-  Dimensions,
-  MonitorPayload,
-  Point,
-  Rect,
-  Settings,
-  WindowFramePayload,
-} from "./types";
+} from "./reminderPresentation/session";
+import { spriteSlimeSkin, type PetFacing, type PetMood, type PetSkin } from "./slime";
+import type { CountdownSnapshot } from "../countdown/types";
+import type { Dimensions, Point, Rect } from "../geometry";
+import type { MonitorPayload, PetBootstrapPayload, PetWindowPreferences, WindowFramePayload } from "./types";
 
 interface DragState {
   pointerId: number;
@@ -96,7 +90,7 @@ class PetController {
   private restMood: RestMood = "idle";
   private restUntil = 0;
   private screenshotActive = false;
-  private settings: Settings | null = null;
+  private settings: PetWindowPreferences | null = null;
   private skin: PetSkin = spriteSlimeSkin;
   private target: Point | null = null;
   private cursorInteraction: CursorInteractionState = createCursorInteractionState();
@@ -143,7 +137,7 @@ class PetController {
   }
 
   async start(): Promise<void> {
-    this.applyBootstrap(await invoke<BootstrapPayload>("get_bootstrap"));
+    this.applyBootstrap(await invoke<PetBootstrapPayload>("get_bootstrap"));
     void ensureNotificationPermission();
     this.installListeners();
     this.resizeCanvas();
@@ -179,13 +173,13 @@ class PetController {
       this.syncReminderAnchor();
     });
     void listen("deskmon-settings-changed", async () => {
-      this.applyBootstrap(await invoke<BootstrapPayload>("get_desktop_snapshot"));
+      this.applyBootstrap(await invoke<PetBootstrapPayload>("get_bootstrap"));
       this.resizeCanvas();
       this.pickTarget();
     });
   }
 
-  private applyBootstrap(bootstrap: BootstrapPayload): void {
+  private applyBootstrap(bootstrap: PetBootstrapPayload): void {
     this.settings = bootstrap.settings;
     this.monitors = bootstrap.monitors;
     this.activityArea = bootstrap.activityArea;

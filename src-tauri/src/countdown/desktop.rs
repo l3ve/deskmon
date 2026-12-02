@@ -2,6 +2,7 @@ use super::{Countdown, CountdownSnapshot};
 use crate::{
     notifications::{self, PetNotificationTone},
     platform::now_ms,
+    settings::PreferencesState,
 };
 use std::{sync::Mutex, thread, time::Duration};
 use tauri::{AppHandle, Emitter, Manager};
@@ -107,6 +108,11 @@ fn spawn_countdown_worker(app: AppHandle, countdown_id: u64, on_change: OnChange
         }
         break;
     });
+}
+
+pub(crate) fn configured_minutes(app: &AppHandle) -> Result<u64, String> {
+    app.state::<PreferencesState>()
+        .read(|settings| settings.countdown.minutes)
 }
 
 pub(crate) fn snapshot(app: &AppHandle) -> CountdownSnapshot {

@@ -1,17 +1,14 @@
 pub(crate) mod desktop;
+mod recognition;
 pub(crate) mod shortcut;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Local;
-use image::{
-    codecs::{png::PngDecoder, webp::WebPEncoder},
-    ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageResult,
-};
 use rand::random;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
-    io::{Cursor, ErrorKind, Write},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
@@ -252,7 +249,7 @@ pub(crate) fn logical_capture_region(
 #[derive(Debug)]
 pub(crate) struct CapturedPng {
     pub(crate) id: String,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: Arc<Vec<u8>>,
     pub(crate) pixel_width: u32,
     pub(crate) pixel_height: u32,
     pub(crate) captured_at: String,
@@ -260,59 +257,11 @@ pub(crate) struct CapturedPng {
 
 impl CapturedPng {
     pub(crate) fn data_url(&self) -> String {
-        format!("data:image/png;base64,{}", STANDARD.encode(&self.bytes))
+        format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(self.bytes.as_slice())
+        )
     }
-
-    pub(crate) fn recognition_data_url(
-        &self,
-        max_side: u32,
-        max_bytes: usize,
-        allow_webp: bool,
-        provider_name: &str,
-    ) -> Result<String, String> {
-        if self.pixel_width.max(self.pixel_height) > max_side {
-            return Err(format!(
-                "截图尺寸超过 {provider_name} 限制，请缩小选区后重试"
-            ));
-        }
-        let webp = allow_webp
-            .then(|| lossless_webp(&self.bytes).ok().flatten())
-            .flatten();
-        let (mime, bytes) = match webp.as_deref() {
-            Some(bytes) if bytes.len() < self.bytes.len() => ("image/webp", bytes),
-            _ => ("image/png", self.bytes.as_slice()),
-        };
-        if bytes.len() > max_bytes {
-            return Err(format!(
-                "截图文件超过 {provider_name} 限制，请缩小选区后重试"
-            ));
-        }
-        Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
-    }
-}
-
-fn lossless_webp(png: &[u8]) -> ImageResult<Option<Vec<u8>>> {
-    let mut decoder = PngDecoder::new(Cursor::new(png))?;
-    if !matches!(decoder.color_type(), ColorType::Rgb8 | ColorType::Rgba8) {
-        return Ok(None);
-    }
-
-    let profile = decoder.icc_profile()?;
-    let image = DynamicImage::from_decoder(decoder)?;
-    let mut webp = Vec::new();
-    let mut encoder = WebPEncoder::new_lossless(&mut webp);
-    if let Some(profile) = profile {
-        encoder
-            .set_icc_profile(profile)
-            .map_err(image::ImageError::Unsupported)?;
-    }
-    encoder.write_image(
-        image.as_bytes(),
-        image.width(),
-        image.height(),
-        image.color().into(),
-    )?;
-    Ok(Some(webp))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -361,7 +310,7 @@ pub(crate) fn capture_region(
                 Ok(bytes) => png_dimensions(&bytes)
                     .map(|(pixel_width, pixel_height)| CapturedPng {
                         id: format!("{:032x}", random::<u128>()),
-                        bytes,
+                        bytes: Arc::new(bytes),
                         pixel_width,
                         pixel_height,
                         captured_at,
@@ -543,7 +492,7 @@ mod tests {
                 "screenshot-1",
                 Arc::new(CapturedPng {
                     id: "captured-selection".into(),
-                    bytes: tiny_png(10, 10),
+                    bytes: Arc::new(tiny_png(10, 10)),
                     pixel_width: 10,
                     pixel_height: 10,
                     captured_at: "2026-07-15_12-34-56".into(),
@@ -571,7 +520,7 @@ mod tests {
                     label,
                     Arc::new(CapturedPng {
                         id: id.into(),
-                        bytes: tiny_png(10, 10),
+                        bytes: Arc::new(tiny_png(10, 10)),
                         pixel_width: 10,
                         pixel_height: 10,
                         captured_at: "2026-12-01_10-00-00".into(),
@@ -597,74 +546,6 @@ mod tests {
         drop(stale);
         assert!(coordinator.begin_recognition(label, "second").is_err());
         current.commit(|| Ok(())).unwrap();
-    }
-
-    #[test]
-    fn upload_uses_smaller_lossless_webp_and_falls_back_to_png() {
-        use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder, ImageFormat};
-
-        for (color, pixels, expected_format) in [
-            (
-                ExtendedColorType::Rgb8,
-                [30, 60, 90].repeat(128 * 64),
-                ImageFormat::WebP,
-            ),
-            (
-                ExtendedColorType::L16,
-                1234_u16.to_ne_bytes().repeat(128 * 64),
-                ImageFormat::Png,
-            ),
-        ] {
-            let (width, height) = (128, 64);
-            let mut png = Vec::new();
-            PngEncoder::new(&mut png)
-                .write_image(&pixels, width, height, color)
-                .unwrap();
-            let capture = CapturedPng {
-                id: "encoding-fixture".into(),
-                bytes: png,
-                pixel_width: width,
-                pixel_height: height,
-                captured_at: String::new(),
-            };
-            let url = capture
-                .recognition_data_url(128, capture.bytes.len(), true, "测试模型")
-                .unwrap();
-            let (prefix, data) = url.split_once(',').unwrap();
-            let encoded = STANDARD.decode(data).unwrap();
-            assert_eq!(
-                prefix,
-                format!("data:{};base64", expected_format.to_mime_type())
-            );
-            assert_eq!(image::guess_format(&encoded).unwrap(), expected_format);
-            let decoded = image::load_from_memory(&encoded).unwrap();
-            assert_eq!((decoded.width(), decoded.height()), (width, height));
-            assert_eq!(decoded.as_bytes(), pixels);
-            if expected_format == ImageFormat::WebP {
-                assert!(encoded.len() < capture.bytes.len());
-            }
-        }
-    }
-
-    #[test]
-    fn recognition_respects_the_selected_models_image_limits_and_formats() {
-        let capture = CapturedPng {
-            id: "recognition-fixture".into(),
-            bytes: tiny_png(12, 8),
-            pixel_width: 12,
-            pixel_height: 8,
-            captured_at: String::new(),
-        };
-        let png = capture.recognition_data_url(12, capture.bytes.len(), false, "测试模型");
-        assert_eq!(png.unwrap(), capture.data_url());
-        assert_eq!(
-            capture.recognition_data_url(11, capture.bytes.len(), false, "测试模型"),
-            Err("截图尺寸超过 测试模型 限制，请缩小选区后重试".into()),
-        );
-        assert_eq!(
-            capture.recognition_data_url(12, capture.bytes.len() - 1, false, "测试模型"),
-            Err("截图文件超过 测试模型 限制，请缩小选区后重试".into()),
-        );
     }
 
     #[test]
