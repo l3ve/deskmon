@@ -1,21 +1,23 @@
 use super::{
     approval::{ApprovalCard, ApprovalPreview, ApprovalPreviews},
+    attachment_edit::{ConflictCard, ConflictDecision, Conflicts},
+    attachments::{Attachment, Shelf},
     execution,
     permissions::{
-        ApprovalDecision, Authorization, PermissionRequest, Permissions, SessionGrant,
+        ApprovalDecision, Authorization, FileAccess, PermissionRequest, Permissions, SessionGrant,
         ToolPermissions,
     },
     trace::{TraceContext, TraceLog},
-    turn::{TurnContext, TurnResult},
+    turn::{ModelRequests, TurnContext, TurnResult},
 };
 use crate::model::ChatMessage;
 use serde::Serialize;
 use serde_json::json;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 const MAX_CONTEXT_TURNS: usize = 12;
-const MAX_MESSAGE_BYTES: usize = 24_000;
+pub(super) const MAX_MESSAGE_BYTES: usize = 24_000;
 
 #[derive(Default)]
 pub(super) struct Session {
@@ -25,7 +27,9 @@ pub(super) struct Session {
     next_id: u64,
     key_status: Option<KeyStatus>,
     messages: Vec<Message>,
-    history: Vec<Vec<ChatMessage>>,
+    history: Vec<HistoryTurn>,
+    pub(super) attachments: Shelf,
+    attachment_conflicts: Conflicts,
     permissions: Permissions,
     approval_previews: ApprovalPreviews,
     reply: Option<Reply>,
@@ -45,6 +49,11 @@ struct Reply {
     id: u64,
     cancel: CancellationToken,
     display_index: Option<usize>,
+}
+
+struct HistoryTurn {
+    messages: Vec<ChatMessage>,
+    has_attachment_reference: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -75,6 +84,8 @@ pub(crate) struct Snapshot {
     error: Option<String>,
     approval: Option<ApprovalCard>,
     session_grants: Vec<SessionGrant>,
+    attachments: Vec<Attachment>,
+    attachment_conflict: Option<ConflictCard>,
 }
 
 #[derive(Clone, Serialize)]
@@ -114,12 +125,15 @@ impl Session {
                 .pending()
                 .map(|pending| self.approval_previews.card(&pending)),
             session_grants: self.permissions.grants(),
+            attachments: self.attachments.all(),
+            attachment_conflict: self.attachment_conflicts.card(),
         }
     }
 
     pub(super) fn cancel_reply(&mut self) {
         self.permissions.cancel_pending();
         self.approval_previews.clear();
+        self.attachment_conflicts.clear();
         if let Some(reply) = self.reply.take() {
             if let Some(index) = reply.display_index {
                 self.messages[index].completed = true;
@@ -140,6 +154,7 @@ impl Session {
         self.scope_id += 1;
         self.messages.clear();
         self.history.clear();
+        self.attachments.clear();
         self.error = None;
     }
 
@@ -171,12 +186,32 @@ impl Session {
         });
         Ok(TurnContext {
             id,
+            requests: Arc::new(ModelRequests::new(trace.clone())),
             trace,
             text,
             system_prompt,
-            history: self.history.iter().flatten().cloned().collect(),
+            history: self
+                .history
+                .iter()
+                .flat_map(|turn| &turn.messages)
+                .cloned()
+                .collect(),
             cancel,
+            user_content: None,
+            user_reference: None,
+            has_attachment_history: self
+                .history
+                .iter()
+                .any(|turn| turn.has_attachment_reference),
         })
+    }
+
+    pub(super) fn scope_id(&self) -> u64 {
+        self.scope_id
+    }
+
+    pub(super) fn history_bytes(&self) -> usize {
+        message_bytes(self.history.iter().flat_map(|turn| &turn.messages))
     }
 
     fn active_reply(&mut self, id: u64) -> Result<&mut Reply, String> {
@@ -184,6 +219,36 @@ impl Session {
             .as_mut()
             .filter(|reply| reply.id == id)
             .ok_or_else(|| "请求已结束".into())
+    }
+
+    pub(super) fn begin_attachment_conflict(
+        &mut self,
+        turn: u64,
+        path: &Path,
+        can_force: bool,
+    ) -> Result<(u64, tokio::sync::oneshot::Receiver<ConflictDecision>), String> {
+        self.active_reply(turn)?;
+        self.attachment_conflicts.begin(path, can_force)
+    }
+
+    pub(super) fn resolve_attachment_conflict(
+        &mut self,
+        id: u64,
+        decision: ConflictDecision,
+    ) -> Result<(), String> {
+        let turn = self.reply.as_ref().ok_or("这条文件冲突已失效")?.id;
+        let path = self.attachment_conflicts.resolve(id, decision)?;
+        if decision == ConflictDecision::Cancel {
+            self.permissions
+                .record_denial(turn, FileAccess::Write, path);
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_attachment_conflict(&mut self, turn: u64) {
+        if self.active_reply(turn).is_ok() {
+            self.attachment_conflicts.clear();
+        }
     }
 
     pub(super) fn append_reply(&mut self, id: u64, text: &str) -> Result<(), String> {
@@ -285,6 +350,7 @@ impl Session {
     ) -> Result<(), String> {
         let display_index = self.active_reply(id)?.display_index;
         self.reply = None;
+        self.attachment_conflicts.clear();
         if let Some(index) = display_index {
             self.messages[index].completed = true;
         }
@@ -293,7 +359,10 @@ impl Session {
                 if let Some(index) = display_index {
                     self.messages[index].total_tokens = turn.total_tokens;
                 }
-                self.history.push(turn.messages);
+                self.history.push(HistoryTurn {
+                    messages: turn.messages,
+                    has_attachment_reference: turn.has_attachment_reference,
+                });
                 if self.history.len() > MAX_CONTEXT_TURNS {
                     self.history.remove(0);
                 }
@@ -307,12 +376,22 @@ impl Session {
     }
 }
 
-pub(super) fn validate_message(text: &str) -> Result<&str, String> {
-    let text = text.trim();
-    if text.is_empty() || text.len() > MAX_MESSAGE_BYTES {
-        return Err("请输入消息，或缩短后再发送".into());
-    }
-    Ok(text)
+pub(super) fn message_bytes<'a>(messages: impl IntoIterator<Item = &'a ChatMessage>) -> usize {
+    use ChatMessage::*;
+    messages.into_iter().fold(0usize, |total, message| {
+        let size = match message {
+            System(text) | User(text) | Assistant(text) => text.len(),
+            UserWithImages { content, .. } => content.len(),
+            AssistantToolCalls { content, calls } => {
+                calls.iter().fold(content.len(), |size, call| {
+                    size.saturating_add(call.arguments.len())
+                        .saturating_add(call.name.len())
+                })
+            }
+            ToolResult { content, .. } => content.len(),
+        };
+        total.saturating_add(size).saturating_add(32)
+    })
 }
 
 #[cfg(test)]

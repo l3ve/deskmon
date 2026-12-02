@@ -3,7 +3,7 @@ use super::{
     credential,
     image_upload::{self, ImageLimits},
     AdapterFuture, ChatRequest, Completion, ImageRequest, ImageRequestError, ModelAdapter,
-    Provider,
+    Provider, UNKNOWN_ATTACHMENT_TEXT_BUDGET_BYTES,
 };
 use reqwest::Url;
 use serde_json::json;
@@ -11,7 +11,14 @@ use std::sync::Arc;
 
 const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
 const DEFAULT_MODEL: &str = "deepseek-flash";
+const LEGACY_VISION_MODEL: &str = "deepseek-v4-flash-vision-exp";
+const PRO_MODEL: &str = "deepseek-v4-pro";
 const MAX_TOKENS: u32 = 8192;
+const LARGE_IMAGE_BATCH: usize = 15;
+const LARGE_IMAGE_BATCH_MAX_SIDE: u32 = 4096;
+// Both advertised models have a 1,048,576-token context window. A conservative
+// UTF-8 byte budget leaves room for output, image tokens, and protocol overhead.
+const ATTACHMENT_TEXT_BUDGET_BYTES: usize = 1_000_000;
 
 pub(super) fn provider() -> Provider {
     provider_at(Url::parse(ENDPOINT).expect("built-in HTTPS endpoint"), true)
@@ -43,7 +50,31 @@ fn provider_at(endpoint: Url, https_only: bool) -> Provider {
 
 struct DeepSeek(Transport);
 
+fn image_limits() -> ImageLimits {
+    ImageLimits {
+        allow_webp: true,
+        ..ImageLimits::default()
+    }
+}
+
 impl ModelAdapter for DeepSeek {
+    fn attachment_image_limits(&self, model: &str, image_count: usize) -> Option<ImageLimits> {
+        matches!(model, DEFAULT_MODEL | LEGACY_VISION_MODEL).then(|| {
+            let mut limits = image_limits();
+            if image_count >= LARGE_IMAGE_BATCH {
+                limits.max_side = LARGE_IMAGE_BATCH_MAX_SIDE;
+            }
+            limits
+        })
+    }
+
+    fn attachment_text_budget_bytes(&self, model: &str) -> usize {
+        match model {
+            DEFAULT_MODEL | LEGACY_VISION_MODEL | PRO_MODEL => ATTACHMENT_TEXT_BUDGET_BYTES,
+            _ => UNKNOWN_ATTACHMENT_TEXT_BUDGET_BYTES,
+        }
+    }
+
     fn complete<'a>(
         &'a self,
         model: &'a str,
@@ -65,11 +96,7 @@ impl ModelAdapter for DeepSeek {
         request: ImageRequest<'a>,
     ) -> AdapterFuture<'a, String, ImageRequestError> {
         Box::pin(async move {
-            let limits = ImageLimits {
-                allow_webp: true,
-                ..ImageLimits::default()
-            };
-            let url = image_upload::data_url(request.image, limits).await?;
+            let url = image_upload::data_url(request.image, image_limits()).await?;
             let mut body = image_body(
                 model,
                 request.system,

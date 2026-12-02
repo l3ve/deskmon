@@ -1,12 +1,14 @@
 use super::{
+    attachment_edit::{ConflictDecision, EditModel, TurnEdits},
+    attachments::{self, AddedAttachments, DraftFailure, DraftPart, DropPreflight},
     permissions::{ApprovalDecision, PermissionRequest},
-    session::{validate_message, KeyStatus, PermissionSnapshot, Session, Snapshot},
+    session::{KeyStatus, PermissionSnapshot, Session, Snapshot},
     tools,
     trace::TraceStatus,
     turn::{self, TurnContext},
 };
 use crate::{
-    model::{ChatClient, Provider, ToolCall},
+    model::{ChatClient, ChatMessage, Provider, ToolCall},
     platform::{dialogs::pick_folder, show_window_in_front},
     settings::{
         model_preferences,
@@ -14,7 +16,11 @@ use crate::{
         PreferencesState,
     },
 };
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use tauri::{
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
     WindowEvent,
@@ -104,6 +110,18 @@ pub(crate) fn assistant_resolve_approval(
     require_window(&window, WINDOW)?;
     update(window.app_handle(), |state| {
         state.resolve_approval(approval_id, decision, directory.as_deref())
+    })
+}
+
+#[tauri::command]
+pub(crate) fn assistant_resolve_attachment_conflict(
+    window: WebviewWindow,
+    id: u64,
+    decision: ConflictDecision,
+) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    update(window.app_handle(), |state| {
+        state.resolve_attachment_conflict(id, decision)
     })
 }
 
@@ -323,38 +341,197 @@ pub(crate) fn assistant_stop_reply(window: WebviewWindow) -> Result<(), String> 
 }
 
 #[tauri::command]
-pub(crate) fn assistant_send(window: WebviewWindow, text: String) -> Result<(), String> {
+pub(crate) async fn assistant_add_attachments(
+    window: WebviewWindow,
+    paths: Vec<PathBuf>,
+) -> Result<AddedAttachments, String> {
     require_window(&window, WINDOW)?;
-    let text = validate_message(&text)?;
     let app = window.app_handle().clone();
-    let system_prompt = app
-        .state::<PreferencesState>()
+    let scope = with_state(&app, Session::scope_id)?;
+    let supports_images = model_preferences(&app)?
+        .chat_model()?
+        .supports_attachment_images();
+    let preflight = tauri::async_runtime::spawn_blocking(move || {
+        DropPreflight::inspect(paths, supports_images)
+    })
+    .await
+    .map_err(|_| "暂时无法检查附件")?;
+    update(&app, |state| {
+        require_scope(state, scope)?;
+        Ok(state.attachments.accept(preflight))
+    })
+}
+
+#[tauri::command]
+pub(crate) fn assistant_remove_attachment(
+    window: WebviewWindow,
+    id: u64,
+    only_unsent: Option<bool>,
+) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    update(window.app_handle(), |state| {
+        state.attachments.remove(id, only_unsent.unwrap_or(false));
+        Ok(())
+    })
+}
+
+fn assistant_system_prompt(app: &AppHandle) -> Result<String, String> {
+    app.state::<PreferencesState>()
         .read_assistant(|settings| settings.system_prompt.clone())
-        .map_err(|_| "无法读取 AI 对话设置")?;
-    let context = update(&app, |state| state.begin_reply(text.into(), system_prompt))?;
-    tauri::async_runtime::spawn(run_reply(app, context));
+        .map_err(|_| "无法读取 AI 对话设置".into())
+}
+
+fn require_scope(state: &Session, scope: u64) -> Result<(), String> {
+    if scope != state.scope_id() {
+        return Err("对话已切换，请重新添加附件".into());
+    }
     Ok(())
 }
 
-async fn run_reply(app: AppHandle, context: TurnContext) {
+fn attachment_failure(app: &AppHandle, scope: u64, failure: DraftFailure) -> String {
+    let _ = update(app, |state| {
+        require_scope(state, scope)?;
+        state.attachments.failure(&failure);
+        Ok(())
+    });
+    failure.message
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_check_attachments(
+    window: WebviewWindow,
+    parts: Vec<DraftPart>,
+) -> Result<Option<String>, String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle().clone();
+    let (history_bytes, draft) = with_state(&app, |state| {
+        (state.history_bytes(), state.attachments.resolve(parts))
+    })?;
+    let draft = match draft {
+        Ok(draft) if draft.has_attachments() => draft,
+        Ok(_) => return Ok(None),
+        Err(error) => return Ok(Some(error)),
+    };
+    let client = model_preferences(&app)?.chat_model()?;
+    let supports_images = client.supports_attachment_images();
+    let budget = client
+        .attachment_text_budget_bytes()
+        .saturating_sub(assistant_system_prompt(&app)?.len())
+        .saturating_sub(history_bytes);
+    let result = tauri::async_runtime::spawn_blocking(move || draft.check(supports_images, budget))
+        .await
+        .map_err(|_| "暂时无法检查附件")?;
+    Ok(result.err().map(|failure| failure.message))
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_send(
+    window: WebviewWindow,
+    parts: Vec<DraftPart>,
+) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle().clone();
+    let system_prompt = assistant_system_prompt(&app)?;
+    let client = Arc::new(model_preferences(&app)?.chat_model()?);
+    let (scope, history_bytes, draft) = with_state(&app, |state| {
+        (
+            state.scope_id(),
+            state.history_bytes(),
+            state.attachments.resolve(parts),
+        )
+    })?;
+    let draft = draft?;
+    let items = draft.items.clone();
+    let supports_images = client.supports_attachment_images();
+    let budget = client
+        .attachment_text_budget_bytes()
+        .saturating_sub(system_prompt.len())
+        .saturating_sub(history_bytes);
+    let loaded = tauri::async_runtime::spawn_blocking(move || draft.load(supports_images, budget))
+        .await
+        .map_err(|_| "暂时无法读取附件")?
+        .map_err(|failure| attachment_failure(&app, scope, failure))?;
+    let images = attachments::encode_images(&client, loaded.images)
+        .await
+        .map_err(|failure| attachment_failure(&app, scope, failure))?;
+    let context = update(&app, |state| {
+        require_scope(state, scope)?;
+        if !state.attachments.contains(&items) {
+            return Err("发送期间附件已移除，请检查后重试".into());
+        }
+        let mut context = state.begin_reply(loaded.display, system_prompt)?;
+        state.attachments.mark_sent(&items);
+        if !items.is_empty() {
+            context.user_reference = Some(loaded.reference);
+            context.user_content = Some(if images.is_empty() {
+                ChatMessage::User(loaded.prompt)
+            } else {
+                ChatMessage::UserWithImages {
+                    content: loaded.prompt,
+                    images,
+                }
+            });
+        }
+        Ok(context)
+    })?;
+    tauri::async_runtime::spawn(run_reply(app, context, client, loaded.text_edits));
+    Ok(())
+}
+
+async fn run_reply(
+    app: AppHandle,
+    context: TurnContext,
+    client: Arc<ChatClient>,
+    text_edits: BTreeMap<usize, tools::TextSnapshot>,
+) {
     let id = context.id;
     let app = &app;
+    let connection = read_required_key(app, client.provider()).await;
+    let attachment_edits = TurnEdits {
+        files: text_edits,
+        intent: context.text.clone(),
+        system_prompt: context.system_prompt.clone(),
+        history: context.history.clone(),
+    };
+    let tool_key = connection.as_ref().ok().cloned();
+    let connection = std::future::ready(connection.map(|key| (client.clone(), key)));
+    let client = client.as_ref();
+    let attachment_edits = &attachment_edits;
+    let tool_key = tool_key.as_deref();
+    let requests = context.requests.clone();
+    let requests = requests.as_ref();
     let result = turn::run(
         context,
-        connect_model(app),
+        connection,
         |text| {
             let _ = update(app, |state| state.append_reply(id, text));
         },
-        |call, cancel| async move { execute_tool(app, id, &call, &cancel).await },
+        |call, cancel| async move {
+            if let Some(content) = attachment_edits.read(&call)? {
+                Ok(content)
+            } else if let Some(edit) = tools::attachment_edit(&call)? {
+                let key = tool_key.ok_or("暂时无法读取 API Key")?;
+                execute_attachment_edit(
+                    app,
+                    id,
+                    &call.id,
+                    edit,
+                    &cancel,
+                    attachment_edits,
+                    EditModel {
+                        client,
+                        key,
+                        requests,
+                    },
+                )
+                .await
+            } else {
+                execute_tool(app, id, &call, &cancel).await
+            }
+        },
     )
     .await;
     let _ = update(app, |state| state.finish_reply(id, result));
-}
-
-async fn connect_model(app: &AppHandle) -> Result<(ChatClient, String), String> {
-    let client = model_preferences(app)?.chat_model()?;
-    let key = read_required_key(app, client.provider()).await?;
-    Ok((client, key))
 }
 
 async fn read_required_key(app: &AppHandle, provider: &Provider) -> Result<String, String> {
@@ -388,19 +565,65 @@ async fn execute_tool(
                 state.register_approval_preview(turn, invocation, preview)
             })
         },
-        |request: PermissionRequest| async move {
-            app.state::<PreferencesState>()
-                .read_assistant(|settings| {
-                    update(app, |state| {
-                        state.authorize_tool(turn, request, &settings.tool_permissions)
-                    })
-                })
-                .map_err(|_| "无法读取工具权限")?
-        },
+        |request| async move { tool_authorization(app, turn, request) },
     )
     .await;
     let _ = update(app, |state| {
         state.remove_approval_preview(turn, &call.id);
+        Ok(())
+    });
+    result
+}
+
+fn tool_authorization(
+    app: &AppHandle,
+    turn: u64,
+    request: PermissionRequest,
+) -> Result<super::permissions::Authorization, String> {
+    app.state::<PreferencesState>()
+        .read_assistant(|settings| {
+            update(app, |state| {
+                state.authorize_tool(turn, request, &settings.tool_permissions)
+            })
+        })
+        .map_err(|_| "无法读取工具权限")?
+}
+
+async fn execute_attachment_edit(
+    app: &AppHandle,
+    turn: u64,
+    invocation: &str,
+    edit: tools::AttachmentEdit,
+    cancel: &CancellationToken,
+    edits: &TurnEdits,
+    model: EditModel<'_>,
+) -> Result<String, String> {
+    let request = edit.permission(edits.file(&edit)?.path.clone(), invocation);
+    update(app, |state| {
+        state.register_approval_preview(turn, invocation, edit.preview())
+    })?;
+    let permission = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(tools::CANCELLED.into()),
+        result = tools::authorize_tool(request, |request| async move {
+            tool_authorization(app, turn, request)
+        }) => result,
+    };
+    let _ = update(app, |state| {
+        state.remove_approval_preview(turn, invocation);
+        Ok(())
+    });
+    let permission = permission?;
+    let result = edits
+        .apply(edit, model, cancel, &permission, |path, can_force| {
+            update(app, |state| {
+                state.begin_attachment_conflict(turn, path, can_force)
+            })
+            .map(|(_, receive)| receive)
+        })
+        .await;
+    let _ = update(app, |state| {
+        state.clear_attachment_conflict(turn);
         Ok(())
     });
     result

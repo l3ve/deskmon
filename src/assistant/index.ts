@@ -1,18 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
+import { DraftComposer } from "./composer";
+import { attachmentIds, prepareDraft, type DraftPart } from "./draft";
 import "./styles.css";
 import type { PermissionLevel, SessionPermissionGrant } from "./permissions";
-
-const PATH_QUOTES = [
-  ['"', '"'],
-  ["`", "`"],
-  ["'", "'"],
-  ["“", "”"],
-  ["‘", "’"],
-  ["「", "」"],
-  ["『", "』"],
-] as const;
 
 interface Message {
   role: "user" | "assistant";
@@ -31,6 +24,8 @@ interface Snapshot {
   error: string | null;
   approval?: ApprovalCard | null;
   sessionGrants?: SessionPermissionGrant[];
+  attachments: Attachment[];
+  attachmentConflict: AttachmentConflict | null;
 }
 
 interface ApprovalCard {
@@ -49,29 +44,24 @@ export function mountAssistant(root: HTMLElement): void {
   void controller.start();
 }
 
-export function appendDroppedFilePaths(draft: string, paths: readonly string[]): string {
-  if (paths.length === 0) return draft;
-
-  const lines = paths.map(path => {
-    if (/\p{Cc}/u.test(path)) throw new Error("文件路径包含无法插入的字符");
-    if (!/\s/u.test(path)) return path;
-
-    const quotes = PATH_QUOTES.find(([, closing]) => !path.includes(closing));
-    if (!quotes) throw new Error("文件路径包含无法插入的字符");
-    return `${quotes[0]}${path}${quotes[1]}`;
-  });
-  const separator = draft && !draft.endsWith("\n") ? "\n" : "";
-  return `${draft}${separator}${lines.join("\n")}`;
-}
-
 class AssistantController {
   private snapshot: Snapshot | null = null;
   private operation: string | null = null;
   private feedback: string | null = null;
-  private composing = false;
-  private draftVersion = 0;
   private approvalId: number | null = null;
   private grantsKey = "";
+  private attachments: Attachment[] = [];
+  private attachmentKey = "";
+  private conflictKey = "";
+  private readonly pendingAttachmentItems = new Map<number, Attachment>();
+  private readonly removingAttachments = new Set<number>();
+  private readonly unreferencedAttachments = new Set<number>();
+  private dropQueue = Promise.resolve();
+  private pendingDrops = 0;
+  private checkingDraft = 0;
+  private checkTimer: number | undefined;
+  private checkFeedback: string | null = null;
+  private readingAttachments = false;
 
   private readonly sessionPermissions = element("details", "assistant-session-permissions");
   private readonly sessionSummary = element("summary", "", "本会话授权 (0)");
@@ -82,10 +72,16 @@ class AssistantController {
   private readonly keyCopy = element("p", "");
   private readonly messages = element("section", "assistant-messages");
   private readonly approval = element("section", "assistant-approval");
+  private readonly conflict = element("section", "assistant-approval");
   private readonly emptyState = element("p", "assistant-empty");
   private readonly replyStatus = element("p", "assistant-reply-status");
-  private readonly input = element("textarea", "assistant-input");
+  private readonly composer = element("form", "assistant-composer");
+  private readonly editor = new DraftComposer(previous => this.draftChanged(previous), () => void this.submit());
+  private readonly shelf = new AttachmentShelf(
+    id => this.editor.insertAttachment(id), id => void this.removeAttachment(id, false),
+  );
   private readonly inputHint = element("small", "assistant-hint");
+  private readonly attachmentStatus = element("small", "assistant-hint assistant-attachment-status");
   private readonly send = action("发送", "assistant-primary");
   private readonly stopReply = action("停止回复");
   private readonly reset = action("新建对话");
@@ -111,42 +107,30 @@ class AssistantController {
     this.stream.tabIndex = 0;
     this.approval.hidden = true;
     this.approval.setAttribute("aria-label", "文件操作授权");
-    this.stream.append(this.emptyState, this.messages, this.approval, this.replyStatus);
+    this.conflict.hidden = true;
+    this.conflict.setAttribute("aria-label", "附件修改冲突");
+    this.stream.append(this.emptyState, this.messages, this.approval, this.conflict, this.replyStatus);
     const workspace = element("section", "assistant-workspace");
     this.sessionPermissions.append(this.sessionSummary, this.sessionList);
-    workspace.append(this.keyPrompt, this.sessionPermissions, this.stream);
+    workspace.append(this.keyPrompt, this.sessionPermissions, this.shelf.root, this.stream);
 
-    const composer = element("form", "assistant-composer");
-    this.input.rows = 3;
-    this.input.spellcheck = false;
-    this.input.placeholder = "输入消息，或拖入文件插入路径";
-    this.input.setAttribute("aria-label", "消息");
-    this.input.setAttribute("aria-describedby", "assistant-input-hint");
     this.send.type = "submit";
 
     const composerBar = element("div", "assistant-composer-bar");
-    this.inputHint.textContent = "Enter 发送 · Shift + Enter 换行";
+    this.inputHint.textContent = "Enter 发送 · Shift + Enter 换行 · @ 引用附件";
     this.inputHint.id = "assistant-input-hint";
+    this.attachmentStatus.setAttribute("role", "status");
+    this.attachmentStatus.hidden = true;
     const composerActions = element("div", "assistant-actions");
     composerActions.append(this.stopReply, this.send);
-    composerBar.append(this.inputHint, composerActions);
-    composer.append(this.error, this.input, composerBar);
-    shell.append(header, workspace, composer);
+    const composerHints = element("div", "assistant-composer-hints");
+    composerHints.append(this.inputHint, this.attachmentStatus);
+    composerBar.append(composerHints, composerActions);
+    this.composer.append(this.error, this.editor.root, composerBar);
+    shell.append(header, workspace, this.composer);
     root.append(shell);
 
-    this.input.addEventListener("input", () => {
-      this.draftVersion += 1;
-      this.renderControls();
-    });
-    this.input.addEventListener("compositionstart", () => { this.composing = true; });
-    this.input.addEventListener("compositionend", () => { this.composing = false; });
-    this.input.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter" || event.shiftKey || event.metaKey
-        || event.ctrlKey || event.altKey || event.isComposing || event.keyCode === 229 || this.composing) return;
-      event.preventDefault();
-      void this.submit();
-    });
-    composer.addEventListener("submit", (event) => {
+    this.composer.addEventListener("submit", (event) => {
       event.preventDefault();
       void this.submit();
     });
@@ -161,7 +145,8 @@ class AssistantController {
       await Promise.all([
         listen<Snapshot>("deskmon-assistant-state", ({ payload }) => this.accept(payload)),
         getCurrentWebview().onDragDropEvent(({ payload }) => {
-          if (payload.type === "drop") this.appendDroppedPaths(payload.paths);
+          this.composer.classList.toggle("is-dropping", payload.type === "enter" || payload.type === "over");
+          if (payload.type === "drop") this.dropAttachments(payload.paths);
         }),
       ]);
     } catch (error) {
@@ -169,30 +154,54 @@ class AssistantController {
       this.renderError();
     }
     await this.refresh();
-    window.addEventListener("focus", () => void this.refresh());
+    window.addEventListener("focus", () => void this.refresh().then(() => this.scheduleDraftCheck()));
   }
 
-  private appendDroppedPaths(paths: string[]): void {
-    try {
-      const draft = appendDroppedFilePaths(this.input.value, paths);
-      if (draft === this.input.value) return;
-      this.input.value = draft;
-      this.input.dispatchEvent(new Event("input"));
-      this.input.focus();
-      this.input.setSelectionRange(draft.length, draft.length);
-      this.feedback = null;
-    } catch (error) {
-      this.feedback = error instanceof Error ? error.message : String(error);
-    }
-    this.renderError();
+  private dropAttachments(paths: string[]): void {
+    if (!paths.length) return;
+    const origin = this.editor.dropTarget();
+    const scope = this.snapshot?.scopeId;
+    this.pendingDrops += 1;
+    this.renderControls();
+    this.dropQueue = this.dropQueue.then(async () => {
+      if (scope !== undefined && scope !== this.snapshot?.scopeId) return;
+      try {
+        const result = await invoke<AddAttachmentsResult>("assistant_add_attachments", { paths });
+        if (scope !== undefined && scope !== this.snapshot?.scopeId) return;
+        for (const item of result.attachments) {
+          if (!this.snapshot?.attachments?.some(existing => existing.id === item.id)) {
+            this.pendingAttachmentItems.set(item.id, item);
+          }
+        }
+        this.syncAttachments();
+        this.editor.insertDropped(result.attachments.map(item => item.id), origin);
+        this.feedback = result.errors.length ? result.errors.join("\n") : null;
+        this.renderError();
+        const refreshed = await this.refresh();
+        if (refreshed && scope === this.snapshot?.scopeId) {
+          for (const item of result.attachments) this.pendingAttachmentItems.delete(item.id);
+          this.syncAttachments();
+        }
+      } catch (error) {
+        if (scope !== undefined && scope !== this.snapshot?.scopeId) return;
+        this.feedback = String(error);
+        this.renderError();
+      }
+    }).finally(() => {
+      this.pendingDrops -= 1;
+      this.renderControls();
+      this.removeUnusedAttachments();
+    });
   }
 
-  private async refresh(): Promise<void> {
+  private async refresh(): Promise<boolean> {
     try {
       this.accept(await invoke<Snapshot>("assistant_snapshot"));
+      return true;
     } catch (error) {
       this.feedback = String(error);
       this.renderError();
+      return false;
     }
   }
 
@@ -207,8 +216,15 @@ class AssistantController {
     const scopeChanged = previous && previous.scopeId !== snapshot.scopeId;
     this.snapshot = snapshot;
     if (scopeChanged) {
-      this.input.value = "";
-      this.draftVersion += 1;
+      this.attachments = [];
+      this.pendingAttachmentItems.clear();
+      this.removingAttachments.clear();
+      this.unreferencedAttachments.clear();
+      this.editor.clear();
+    }
+    this.syncAttachments();
+    if (snapshot.providerName !== previous?.providerName || snapshot.keyConfigured !== previous?.keyConfigured) {
+      this.scheduleDraftCheck();
     }
 
     const messagesChanged = snapshot.messages.length !== previous?.messages.length ||
@@ -220,20 +236,114 @@ class AssistantController {
     this.render();
     if (scopeChanged) {
       this.stream.scrollTop = 0;
-    } else if ((messagesChanged || snapshot.approval?.id !== previous?.approval?.id) && (atEnd || followingReply)) {
-      (snapshot.approval ? this.approval : this.replyStatus).scrollIntoView({ block: "nearest" });
+    } else if ((messagesChanged || snapshot.approval?.id !== previous?.approval?.id
+      || snapshot.attachmentConflict?.id !== previous?.attachmentConflict?.id) && (atEnd || followingReply)) {
+      const next = snapshot.attachmentConflict ? this.conflict : snapshot.approval ? this.approval : this.replyStatus;
+      next.scrollIntoView({ block: "nearest" });
     }
   }
 
   private async submit(): Promise<void> {
-    if (this.send.disabled || this.composing) return;
-    const draft = this.input.value;
-    const version = this.draftVersion;
-    this.input.focus();
-    if (await this.run("assistant_send", { text: draft.trim() }) && this.draftVersion === version) {
-      this.input.value = "";
-      this.renderControls();
+    if (this.send.disabled || this.editor.isComposing) return;
+    const parts = prepareDraft(this.editor.draft);
+    const version = this.editor.version;
+    const scope = this.snapshot?.scopeId;
+    this.editor.focus();
+    this.readingAttachments = attachmentIds(parts).size > 0;
+    this.cancelDraftCheck();
+    const sent = await this.run("assistant_send", { parts });
+    this.readingAttachments = false;
+    if (sent && this.snapshot?.scopeId === scope && this.editor.version === version && !this.editor.isComposing) {
+      this.editor.clear();
     }
+    this.scheduleDraftCheck();
+    this.removeUnusedAttachments();
+    this.renderControls();
+  }
+
+  private draftChanged(previous: readonly DraftPart[]): void {
+    const current = attachmentIds(this.editor.draft);
+    for (const id of attachmentIds(previous)) {
+      if (!current.has(id) && this.attachments.some(item => item.id === id && !item.sent)) {
+        this.unreferencedAttachments.add(id);
+      }
+    }
+    this.scheduleDraftCheck();
+    this.renderControls();
+    this.removeUnusedAttachments();
+  }
+
+  private syncAttachments(): void {
+    const confirmed = this.snapshot?.attachments ?? [];
+    for (const item of confirmed) this.pendingAttachmentItems.delete(item.id);
+    this.attachments = [...confirmed, ...this.pendingAttachmentItems.values()];
+    const key = JSON.stringify([this.attachments, [...this.removingAttachments]]);
+    if (this.attachmentKey === key) return;
+    this.attachmentKey = key;
+    this.editor.setAttachments(this.attachments, this.removingAttachments);
+    this.renderControls();
+    this.scheduleDraftCheck();
+  }
+
+  private removeUnusedAttachments(): void {
+    if (this.operation === "assistant_send" || this.pendingDrops) return;
+    const current = attachmentIds(this.editor.draft);
+    for (const id of this.unreferencedAttachments) {
+      this.unreferencedAttachments.delete(id);
+      if (!current.has(id) && this.attachments.some(item => item.id === id && !item.sent)) {
+        void this.removeAttachment(id, true);
+      }
+    }
+  }
+
+  private async removeAttachment(id: number, onlyUnsent: boolean): Promise<void> {
+    const scope = this.snapshot?.scopeId;
+    if (scope === undefined || this.removingAttachments.has(id) || this.operation === "assistant_send") return;
+    this.removingAttachments.add(id);
+    this.syncAttachments();
+    try {
+      await invoke<void>("assistant_remove_attachment", { id, onlyUnsent });
+      if (scope !== this.snapshot?.scopeId) return;
+      this.pendingAttachmentItems.delete(id);
+      await this.refresh();
+    } catch (error) {
+      if (scope !== this.snapshot?.scopeId) return;
+      this.feedback = String(error);
+      this.renderError();
+    } finally {
+      if (scope === this.snapshot?.scopeId) {
+        this.removingAttachments.delete(id);
+        this.syncAttachments();
+        this.renderControls();
+      }
+    }
+  }
+
+  private cancelDraftCheck(): void {
+    this.checkingDraft += 1;
+    window.clearTimeout(this.checkTimer);
+    this.checkFeedback = null;
+    this.renderError();
+  }
+
+  private scheduleDraftCheck(): void {
+    this.cancelDraftCheck();
+    const parts = prepareDraft(this.editor.draft);
+    if (!this.snapshot || this.operation === "assistant_send" || !attachmentIds(parts).size) return;
+    const checkId = this.checkingDraft;
+    this.checkTimer = window.setTimeout(() => void this.checkDraft(checkId, parts), 180);
+  }
+
+  private async checkDraft(checkId: number, parts: DraftPart[]): Promise<void> {
+    let error: string | null;
+    try {
+      error = await invoke<string | null>("assistant_check_attachments", { parts });
+    } catch (reason) {
+      error = String(reason);
+    }
+    if (checkId !== this.checkingDraft) return;
+    this.checkFeedback = error;
+    this.renderError();
   }
 
   private async run(command: string, args?: Record<string, unknown>): Promise<boolean> {
@@ -262,11 +372,13 @@ class AssistantController {
     setText(this.keyCopy, `先在偏好设置里配置 ${this.providerName()} API Key。`);
     this.emptyState.hidden = Boolean(snapshot && (!snapshot.keyConfigured || snapshot.messages.length));
     setText(this.emptyState, snapshot ? "输入消息开始对话。" : "正在读取对话…");
-    setText(this.replyStatus, snapshot?.replyRunning
-      ? (snapshot.approval ? "等待文件授权…" : "正在回复…") : "");
+    const reply = snapshot?.attachmentConflict ? "等待处理附件修改冲突…"
+      : snapshot?.approval ? "等待文件授权…" : "正在回复…";
+    setText(this.replyStatus, snapshot?.replyRunning ? reply : "");
     this.replyStatus.classList.toggle("is-responding", Boolean(snapshot?.replyRunning));
     this.renderMessages(snapshot?.messages ?? []);
     this.renderApproval(snapshot?.approval ?? null);
+    this.renderAttachmentConflict(snapshot?.attachmentConflict ?? null);
     this.renderSessionPermissions(snapshot?.sessionGrants ?? []);
     this.renderControls();
     this.renderError();
@@ -274,6 +386,30 @@ class AssistantController {
 
   private providerName(): string {
     return this.snapshot?.providerName ?? "模型服务";
+  }
+
+  private renderAttachmentConflict(conflict: AttachmentConflict | null): void {
+    this.conflict.hidden = !conflict;
+    const key = JSON.stringify(conflict);
+    if (key === this.conflictKey) return;
+    this.conflictKey = key;
+    this.conflict.replaceChildren();
+    if (!conflict) return;
+    const controls = element("div", "assistant-actions");
+    const choices = [["reread", "重新读取"], ["cancel", "取消修改"]];
+    if (conflict.canForce) choices.unshift(["force", "强制覆盖"]);
+    for (const [decision, label] of choices) {
+      const button = action(label);
+      button.addEventListener("click", () => void this.run(
+        "assistant_resolve_attachment_conflict", { id: conflict.id, decision },
+      ));
+      controls.append(button);
+    }
+    this.conflict.append(
+      element("h2", "", "附件已发生变化"),
+      element("p", "assistant-approval-path", conflict.path),
+      controls,
+    );
   }
 
   private renderApproval(card: ApprovalCard | null): void {
@@ -391,7 +527,7 @@ class AssistantController {
   }
 
   private renderError(): void {
-    const error = this.feedback ?? this.snapshot?.error;
+    const error = this.feedback ?? this.snapshot?.error ?? this.checkFeedback;
     setText(this.error, error ?? "");
     this.error.hidden = !error;
   }
@@ -399,12 +535,18 @@ class AssistantController {
   private renderControls(): void {
     const snapshot = this.snapshot;
     const busy = Boolean(this.operation);
-    this.send.disabled = !snapshot?.keyConfigured || snapshot.replyRunning || busy || !this.input.value.trim();
+    const draft = prepareDraft(this.editor.draft);
+    this.send.disabled = !snapshot?.keyConfigured || snapshot.replyRunning || busy || this.pendingDrops > 0
+      || !draft.length || draft.some(part => part.type === "attachment" && this.removingAttachments.has(part.id));
+    this.attachmentStatus.hidden = !this.readingAttachments && !this.pendingDrops;
+    setText(this.attachmentStatus, this.readingAttachments ? "正在读取附件…" : "正在添加附件…");
+    this.shelf.render(this.attachments, this.removingAttachments, this.readingAttachments || this.operation === "assistant_send");
     this.stopReply.hidden = !snapshot?.replyRunning;
     this.stopReply.disabled = busy;
     this.reset.disabled = !snapshot || busy;
     this.openSettings.disabled = busy;
     this.approval.querySelectorAll("button, select").forEach(control => { (control as HTMLButtonElement | HTMLSelectElement).disabled = busy; });
+    this.conflict.querySelectorAll("button").forEach(button => { button.disabled = busy; });
     this.sessionPermissions.querySelectorAll("button").forEach(button => { button.disabled = busy; });
   }
 }

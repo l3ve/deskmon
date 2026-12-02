@@ -699,8 +699,8 @@ async fn a_folder_request_starts_an_ordinary_chat_turn() {
         assert_eq!(body["tools"][3]["function"]["name"], "read_dir");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
         assert_eq!(
-            body["tools"][0]["function"]["parameters"]["required"],
-            json!(["path"])
+            body["tools"][0]["function"]["parameters"]["oneOf"],
+            json!([{"required":["path"]},{"required":["attachment"]}])
         );
         assert_eq!(
             body["messages"],
@@ -715,10 +715,13 @@ async fn a_folder_request_starts_an_ordinary_chat_turn() {
     });
 
     let mut state = Session::default();
-    state.history.push(vec![
-        ChatMessage::User("你好".into()),
-        ChatMessage::Assistant("有什么可以帮你？".into()),
-    ]);
+    state.history.push(HistoryTurn {
+        messages: vec![
+            ChatMessage::User("你好".into()),
+            ChatMessage::Assistant("有什么可以帮你？".into()),
+        ],
+        has_attachment_reference: false,
+    });
     let context = state
         .begin_reply(text.into(), default_system_prompt())
         .unwrap();
@@ -841,5 +844,518 @@ async fn execute_unchecked_tool(
         biased;
         _ = cancel.cancelled() => Err(CANCELLED.into()),
         result = worker => result.map_err(|_| "暂时无法执行工具")?,
+    }
+}
+
+#[test]
+fn attached_text_is_read_at_send_time_and_referenced_once() {
+    use super::super::attachments::{DraftPart, Shelf};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.md");
+    std::fs::write(&path, "old draft").unwrap();
+    let mut shelf = Shelf::default();
+    let added = shelf.add(vec![path.clone()], false);
+    assert!(added.errors.is_empty());
+    let id = added.attachments[0].id;
+    let parts = vec![
+        DraftPart::Text {
+            text: "比较 ".into(),
+        },
+        DraftPart::Attachment { id },
+        DraftPart::Text {
+            text: " 和 ".into(),
+        },
+        DraftPart::Attachment { id },
+    ];
+    std::fs::write(&path, "updated at send").unwrap();
+
+    let draft = shelf.resolve(parts).unwrap();
+    let loaded = draft.load(false, 32_000).unwrap();
+    assert_eq!(loaded.text_edits.len(), 1);
+    assert_eq!(loaded.text_edits[&1].text, "updated at send");
+    assert_eq!(loaded.display.matches("[附件 1：note.md]").count(), 2);
+    assert_eq!(loaded.prompt.matches("updated at send").count(), 1);
+    assert!(!loaded.display.contains("updated at send"));
+    assert!(!loaded.prompt.contains("old draft"));
+}
+
+#[tokio::test]
+async fn attachment_conflict_decisions_are_bound_to_the_active_reply() {
+    use super::super::attachment_edit::ConflictDecision;
+    let mut state = Session::default();
+    let turn = state.begin_reply("edit".into(), "prompt".into()).unwrap();
+    let path = std::path::Path::new("/tmp/notes.md");
+    let (id, mut decision) = state
+        .begin_attachment_conflict(turn.id, path, false)
+        .unwrap();
+    assert!(state
+        .resolve_attachment_conflict(id, ConflictDecision::Force)
+        .is_err());
+    assert!(decision.try_recv().is_err());
+    state
+        .resolve_attachment_conflict(id, ConflictDecision::Reread)
+        .unwrap();
+    assert_eq!(decision.await.unwrap(), ConflictDecision::Reread);
+
+    let (id, decision) = state
+        .begin_attachment_conflict(turn.id, path, true)
+        .unwrap();
+    state
+        .resolve_attachment_conflict(id, ConflictDecision::Cancel)
+        .unwrap();
+    assert_eq!(decision.await.unwrap(), ConflictDecision::Cancel);
+    let settings: ToolPermissions = serde_json::from_value(json!({"defaultLevel":2})).unwrap();
+    let edit = tools::AttachmentEdit {
+        attachment: 1,
+        old_text: "old".into(),
+        new_text: "new".into(),
+    };
+    assert!(state
+        .authorize_tool(turn.id, edit.permission(path.into(), "retry"), &settings)
+        .is_err());
+    assert!(state
+        .authorize_tool(
+            turn.id,
+            edit.permission("/tmp/other.md".into(), "unrelated"),
+            &settings
+        )
+        .is_ok());
+
+    let (id, decision) = state
+        .begin_attachment_conflict(turn.id, path, true)
+        .unwrap();
+    state.reset_chat();
+    assert!(state
+        .resolve_attachment_conflict(id, ConflictDecision::Cancel)
+        .is_err());
+    assert!(decision.await.is_err());
+}
+
+#[tokio::test]
+async fn attachment_body_is_sent_once_then_retained_as_a_reference_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (socket, body) = recv_request(&listener);
+        let current = body["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(current.matches("attachment body test data").count(), 1);
+        assert!(current.starts_with("[附件 1：notes.md]"));
+        let arguments =
+            json!({"attachment":1,"old_text":"attachment body test data","new_text":"changed"})
+                .to_string();
+        reply(
+            socket,
+            json!({"tool_calls":[{"index":0,"id":"edit_attachment","type":"function","function":{"name":"edit_file","arguments":arguments}}]}),
+            "tool_calls",
+        );
+
+        let (socket, body) = recv_request(&listener);
+        assert_eq!(
+            body["messages"][2]["tool_calls"][0]["id"],
+            "edit_attachment"
+        );
+        assert_eq!(body["messages"][3]["role"], "tool");
+        reply(socket, json!({"content":"收到"}), "stop");
+
+        let (socket, body) = recv_request(&listener);
+        assert_eq!(body["messages"][1]["content"], "[附件 1：notes.md]");
+        assert!(!body.to_string().contains("attachment body test data"));
+        assert_eq!(body["messages"][3]["content"], "继续");
+        reply(socket, json!({"content":"好的"}), "stop");
+    });
+    let client = ChatClient::for_test(endpoint).unwrap();
+    let mut state = Session::default();
+    let mut context = state
+        .begin_reply("[附件 1：notes.md]".into(), "prompt".into())
+        .unwrap();
+    context.user_content = Some(ChatMessage::User(
+        "[附件 1：notes.md]\nattachment body test data".into(),
+    ));
+    let id = context.id;
+    let reply = turn::complete_turn(
+        &client,
+        "sk-test",
+        context,
+        |_| {},
+        |call, _| async move {
+            assert_eq!(call.name, "edit_file");
+            Ok("changed".into())
+        },
+    )
+    .await;
+    state.finish_reply(id, reply).unwrap();
+    let context = state.begin_reply("继续".into(), "prompt".into()).unwrap();
+    complete_turn(&client, "sk-test", context, |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn unavailable_sent_attachment_is_preserved_and_prevents_multi_file_send() {
+    use super::super::attachments::{DraftPart, Shelf};
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.md");
+    let second = dir.path().join("second.md");
+    std::fs::write(&first, "first body").unwrap();
+    std::fs::write(&second, "second body").unwrap();
+    let mut shelf = Shelf::default();
+    let added = shelf.add(vec![first.clone(), second.clone()], true);
+    shelf.mark_sent(&added.attachments[..1]);
+    let one = added.attachments[0].id;
+    let two = added.attachments[1].id;
+    std::fs::remove_file(&first).unwrap();
+    let draft = shelf
+        .resolve(vec![
+            DraftPart::Attachment { id: one },
+            DraftPart::Attachment { id: two },
+        ])
+        .unwrap();
+    let failure = draft.load(true, 32_000).err().unwrap();
+    assert_eq!(failure.message, "first.md：找不到原文件");
+    shelf.failure(&failure);
+    let items = serde_json::to_value(shelf.all()).unwrap();
+    assert_eq!(items[0]["unavailable"], true);
+    assert_eq!(items[1]["unavailable"], false);
+    assert_eq!(items[1]["sent"], false);
+}
+
+#[tokio::test]
+async fn rereading_after_a_conflict_regenerates_and_applies_the_edit_within_one_operation() {
+    use super::super::attachment_edit::{ConflictDecision, EditModel, TurnEdits};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    std::fs::write(&path, "old heading\noriginal note").unwrap();
+    let snapshot = tools::read_attachment_text(&path).unwrap();
+    std::fs::write(&path, "updated heading\nkeep this newer note").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (socket, body) = recv_request(&listener);
+        let request = body["messages"][1]["content"].as_str().unwrap();
+        assert!(request.contains("updated heading"));
+        assert!(request.contains("keep this newer note"));
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        let args = json!({"attachment":1,"old_text":"updated heading","new_text":"final heading"})
+            .to_string();
+        reply(
+            socket,
+            json!({"tool_calls":[{"index":0,"id":"retry_1","type":"function","function":{"name":"edit_file","arguments":args}}]}),
+            "tool_calls",
+        );
+    });
+
+    let client = ChatClient::for_test(endpoint).unwrap();
+    let edit = tools::AttachmentEdit {
+        attachment: 1,
+        old_text: "old heading".into(),
+        new_text: "first try".into(),
+    };
+    let edits = TurnEdits {
+        files: [(1, snapshot)].into(),
+        intent: "替换标题".into(),
+        system_prompt: "prompt".into(),
+        history: Vec::new(),
+    };
+    let mut prompts = 0;
+    let requests = ModelRequests::new(TraceLog::default().scope(0));
+    edits
+        .apply(
+            edit,
+            EditModel {
+                client: &client,
+                key: "sk-test",
+                requests: &requests,
+            },
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+            |_, can_force| {
+                assert!(!can_force);
+                prompts += 1;
+                let (send, receive) = tokio::sync::oneshot::channel();
+                send.send(ConflictDecision::Reread).unwrap();
+                Ok(receive)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(prompts, 1);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "final heading\nkeep this newer note"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn drop_and_early_check_only_use_metadata_and_invalid_new_text_is_removed_on_send() {
+    use super::super::attachments::{DraftPart, Shelf};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.md");
+    std::fs::write(&path, [0xff, 0xfe]).unwrap();
+    let mut shelf = Shelf::default();
+    let attachment = shelf.add(vec![path], false).attachments.remove(0);
+    let draft = shelf
+        .resolve(vec![DraftPart::Attachment { id: attachment.id }])
+        .unwrap();
+    assert!(draft.check(false, 32_000).is_ok());
+    let failure = draft.load(false, 32_000).err().unwrap();
+    shelf.failure(&failure);
+    assert!(shelf.all().is_empty());
+}
+
+#[test]
+fn attachment_read_returns_sent_snapshot_without_reading_disk_or_requesting_permission() {
+    use super::super::attachment_edit::TurnEdits;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.txt");
+    std::fs::write(&path, "sent body").unwrap();
+    let snapshot = tools::read_attachment_text(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let attached = TurnEdits {
+        files: [(1, snapshot)].into(),
+        intent: "内容是什么".into(),
+        system_prompt: "prompt".into(),
+        history: vec![],
+    };
+    let read = |arguments: Value| ToolCall {
+        id: "read_1".into(),
+        name: "read_file".into(),
+        arguments: arguments.to_string(),
+    };
+    assert_eq!(
+        attached.read(&read(json!({"attachment":1}))).unwrap(),
+        Some("sent body".into())
+    );
+    assert!(attached.read(&read(json!({"attachment":2}))).is_err());
+    assert!(attached.read(&read(json!({"attachment":0}))).is_err());
+    assert!(attached
+        .read(&read(json!({"attachment":1,"path":"/tmp/other.txt"})))
+        .is_err());
+    assert_eq!(
+        attached
+            .read(&read(json!({"path":"/tmp/other.txt"})))
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn attachment_read_tool_uses_current_turn_body_for_both_directory_permission_levels() {
+    use super::super::{
+        attachment_edit::TurnEdits,
+        attachments::{DraftPart, Shelf},
+    };
+    for level in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let content = format!("body for directory level {level}");
+        std::fs::write(&path, &content).unwrap();
+        let mut shelf = Shelf::default();
+        let added = shelf.add(vec![path], false);
+        let draft = shelf
+            .resolve(vec![DraftPart::Attachment {
+                id: added.attachments[0].id,
+            }])
+            .unwrap()
+            .load(false, 32_000)
+            .unwrap();
+        let mut state = Session::default();
+        let settings: ToolPermissions = serde_json::from_value(json!({
+            "defaultLevel":0,
+            "directories":[{"path":dir.path().canonicalize().unwrap(),"level":level}]
+        }))
+        .unwrap();
+        let mut context = state.begin_reply(draft.display, "prompt".into()).unwrap();
+        context.user_content = Some(ChatMessage::User(draft.prompt));
+        let edits = TurnEdits {
+            files: draft.text_edits,
+            intent: context.text.clone(),
+            system_prompt: context.system_prompt.clone(),
+            history: vec![],
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let expected = content.clone();
+        let server = thread::spawn(move || {
+            let (socket, body) = recv_request(&listener);
+            assert!(body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("已完整提供"));
+            assert!(body["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains(&expected));
+            assert_eq!(
+                body["tools"][0]["function"]["parameters"]["properties"]["attachment"]["type"],
+                "integer"
+            );
+            reply(
+                socket,
+                json!({"tool_calls":[{"index":0,"id":"read_attached","type":"function","function":{"name":"read_file","arguments":"{\"attachment\":1}"}}]}),
+                "tool_calls",
+            );
+            let (socket, body) = recv_request(&listener);
+            assert_eq!(body["messages"][3]["content"], expected);
+            reply(socket, json!({"content":"已读到正文"}), "stop");
+        });
+        let client = ChatClient::for_test(endpoint).unwrap();
+        let id = context.id;
+        let result = turn::complete_turn(
+            &client,
+            "sk-test",
+            context,
+            |_| {},
+            |call, _| {
+                let result = edits
+                    .read(&call)
+                    .and_then(|read| read.ok_or("expected attachment".into()));
+                async move { result }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.messages.len(), 2);
+        assert!(!format!("{:?}", result.messages).contains(&content));
+        let edit = tools::AttachmentEdit {
+            attachment: 1,
+            old_text: content,
+            new_text: "new".into(),
+        };
+        let pending = state
+            .authorize_tool(
+                id,
+                edit.permission(edits.files[&1].path.clone(), "edit_check"),
+                &settings,
+            )
+            .unwrap();
+        assert!(
+            pending.decision.is_some(),
+            "read attachment must not grant write access"
+        );
+        server.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn follow_up_edit_uses_previous_attachment_path_and_still_requires_write_permission() {
+    use super::super::attachments::{DraftPart, Shelf};
+    for allowed in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.txt");
+        std::fs::write(&path, "secret body\n").unwrap();
+        let mut shelf = Shelf::default();
+        let added = shelf.add(vec![path.clone()], false);
+        let loaded = shelf
+            .resolve(vec![DraftPart::Attachment {
+                id: added.attachments[0].id,
+            }])
+            .unwrap()
+            .load(false, 32_000)
+            .unwrap();
+        let canonical = path.canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let target = canonical.clone();
+        let server = thread::spawn(move || {
+            let (socket, body) = recv_request(&listener);
+            assert!(body["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("secret body"));
+            reply(socket, json!({"content":"已读到文件"}), "stop");
+            let (socket, body) = recv_request(&listener);
+            let previous = body["messages"][1]["content"].as_str().unwrap();
+            assert!(previous.contains(target.to_str().unwrap()));
+            assert!(!previous.contains("secret body"));
+            assert_eq!(body["messages"][3]["content"], "多加一行 perfect");
+            assert!(body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("历史附件"));
+            let arguments =
+            json!({"path":target,"old_text":"secret body\n","new_text":"secret body\nperfect\n"})
+                .to_string();
+            reply(
+                socket,
+                json!({"tool_calls":[{"index":0,"id":"follow_edit","type":"function","function":{"name":"edit_file","arguments":arguments}}]}),
+                "tool_calls",
+            );
+            let (socket, body) = recv_request(&listener);
+            if allowed {
+                let result: Value =
+                    serde_json::from_str(body["messages"][5]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(result["changed"], true);
+            } else {
+                assert!(body["messages"][5]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("用户拒绝"));
+            }
+            reply(socket, json!({"content":"已取消修改"}), "stop");
+        });
+        let client = ChatClient::for_test(endpoint).unwrap();
+        let mut state = Session::default();
+        let mut context = state.begin_reply(loaded.display, "prompt".into()).unwrap();
+        context.user_reference = Some(loaded.reference);
+        context.user_content = Some(ChatMessage::User(loaded.prompt));
+        let first_id = context.id;
+        let first = complete_turn(&client, "sk-test", context, |_| {})
+            .await
+            .unwrap();
+        state.finish_reply(first_id, Ok(first)).unwrap();
+
+        let context = state
+            .begin_reply("多加一行 perfect".into(), "prompt".into())
+            .unwrap();
+        let checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        turn::complete_turn(
+            &client,
+            "sk-test",
+            context,
+            |_| {},
+            |call, cancel| {
+                let expected = canonical.clone();
+                let checked = checked.clone();
+                let result = async move {
+                    tools::execute_call(
+                        &call,
+                        &cancel,
+                        |_, _| Ok(()),
+                        |request| {
+                            assert_eq!(request.requirement.path(), expected);
+                            checked.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let (send, receive) = tokio::sync::oneshot::channel();
+                            send.send(allowed).unwrap();
+                            std::future::ready(Ok(Authorization {
+                                validity: CancellationToken::new(),
+                                decision: Some(receive),
+                            }))
+                        },
+                    )
+                    .await
+                };
+                result
+            },
+        )
+        .await
+        .unwrap();
+        assert!(checked.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            if allowed {
+                "secret body\nperfect\n"
+            } else {
+                "secret body\n"
+            }
+        );
+        server.join().unwrap();
     }
 }

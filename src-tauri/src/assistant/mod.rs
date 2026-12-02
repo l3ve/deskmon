@@ -1,4 +1,6 @@
 mod approval;
+mod attachment_edit;
+mod attachments;
 pub(crate) mod desktop;
 mod execution;
 mod permissions;

@@ -3,16 +3,16 @@ use super::super::execution::cancel as cancel_execution;
 use super::super::execution::with_commit as with_file_commit;
 use super::super::{
     approval::ApprovalPreview,
-    permissions::{FileAccess, PermissionRequirement},
+    permissions::{FileAccess, PermissionRequest, PermissionRequirement},
 };
 use super::paths::resolve_path;
 use super::{ExecutionContext, PreparedOperation, Tool, ToolFuture};
-use crate::model::ToolDefinition;
+use crate::model::{ToolCall, ToolDefinition};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     fs::{self, File, Metadata, OpenOptions},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::SystemTime,
@@ -33,7 +33,8 @@ const UNAVAILABLE: &str = "无法读取文件，请检查路径、文件权限�
 const REGULAR_FILE_REQUIRED: &str = "请提供普通文件的路径";
 const TOO_LARGE: &str = "文件超过 8 MiB，请提供较小的文本文件";
 const USER_PATH_REQUIRED: &str = "请提供完整的本地绝对路径或 ~/ 路径";
-const EDIT_ARGUMENTS_REQUIRED: &str = "edit_file 需要 path、old_text 和 new_text 三个字符串参数";
+const EDIT_ARGUMENTS_REQUIRED: &str =
+    "edit_file 需要非空 old_text、new_text，以及 path 或正整数 attachment（两者只能提供一个）";
 const WRITE_FAILED: &str = "无法保存文件，请检查文件和所在目录的权限以及可用空间";
 const FILE_CHANGED: &str = "文件内容已变化，请重新读取后再修改";
 static EDIT_LOCK: Mutex<()> = Mutex::new(());
@@ -46,10 +47,104 @@ struct ReadFileArguments {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EditFileArguments {
+struct AttachmentRead {
+    attachment: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReadTarget {
+    Path(ReadFileArguments),
+    Attachment(AttachmentRead),
+}
+
+pub(in crate::assistant) fn attachment_read(
+    call: &ToolCall,
+) -> Result<Option<usize>, &'static str> {
+    if call.name != READ_FILE {
+        return Ok(None);
+    }
+    match serde_json::from_str::<ReadTarget>(&call.arguments)
+        .map_err(|_| "read_file 需要 path 或正整数 attachment，两者只能提供一个")?
+    {
+        ReadTarget::Path(arguments) if !arguments.path.is_empty() => Ok(None),
+        ReadTarget::Path(_) => Err(USER_PATH_REQUIRED),
+        ReadTarget::Attachment(read) if read.attachment > 0 => Ok(Some(read.attachment)),
+        ReadTarget::Attachment(_) => Err("attachment 必须是本轮文本附件的正整数编号"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathEditArguments {
     path: String,
     old_text: String,
     new_text: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::assistant) struct AttachmentEdit {
+    pub(in crate::assistant) attachment: usize,
+    pub(in crate::assistant) old_text: String,
+    pub(in crate::assistant) new_text: String,
+}
+
+impl AttachmentEdit {
+    pub(in crate::assistant) fn preview(&self) -> ApprovalPreview {
+        replacement_preview(&self.old_text, &self.new_text)
+    }
+
+    pub(in crate::assistant) fn permission(
+        &self,
+        path: PathBuf,
+        invocation_id: &str,
+    ) -> PermissionRequest {
+        PermissionRequest {
+            invocation_id: invocation_id.into(),
+            tool_name: EDIT_FILE.into(),
+            requirement: PermissionRequirement::File {
+                path,
+                access: FileAccess::Write,
+            },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EditFileArguments {
+    Path(PathEditArguments),
+    Attachment(AttachmentEdit),
+}
+
+fn parse_edit_arguments(arguments: &str) -> Result<EditFileArguments, &'static str> {
+    if !arguments.trim_start().starts_with('{') {
+        return Err(EDIT_ARGUMENTS_REQUIRED);
+    }
+    let arguments = serde_json::from_str::<EditFileArguments>(arguments)
+        .map_err(|_| EDIT_ARGUMENTS_REQUIRED)?;
+    let old_text = match &arguments {
+        EditFileArguments::Path(edit) => &edit.old_text,
+        EditFileArguments::Attachment(edit) if edit.attachment > 0 => &edit.old_text,
+        EditFileArguments::Attachment(_) => return Err(EDIT_ARGUMENTS_REQUIRED),
+    };
+    if old_text.is_empty() {
+        return Err("old_text 必须非空");
+    }
+    Ok(arguments)
+}
+
+pub(in crate::assistant) fn attachment_edit(
+    call: &ToolCall,
+) -> Result<Option<AttachmentEdit>, &'static str> {
+    if call.name != EDIT_FILE {
+        return Ok(None);
+    }
+    match parse_edit_arguments(&call.arguments)? {
+        EditFileArguments::Path(_) => Ok(None),
+        EditFileArguments::Attachment(edit) => Ok(Some(edit)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -64,30 +159,18 @@ fn definitions() -> [ToolDefinition; 3] {
     [
         ToolDefinition {
             name: READ_FILE,
-            description: "读取不超过 8 MiB 的本地 UTF-8 文本文件全文。局部查找或定位修改内容时优先调用 search_file。使用用户提供或会话中已授权的文件路径，Deskmon 会在执行前检查权限。用户拒绝后按其决定继续。",
+            description: "读取 UTF-8 文本。当前用户消息的附件正文已随消息完整提供，可以直接回答。需要再次查看同一正文时使用 attachment 编号，无需路径或再次授权。其他本地文件使用 path（绝对路径或 ~/ 路径），Deskmon 会检查读取权限，单文件不超过 8 MiB。用户拒绝后按其决定继续。",
             parameters: json!({
                 "type":"object",
                 "properties":{
-                    "path":{"type":"string","description":"目标文件的绝对路径或 ~/ 路径，执行前由 Deskmon 确认授权。"}
+                    "path":{"type":"string","description":"附件以外的本地文件绝对路径或 ~/ 路径，执行前由 Deskmon 确认授权。"},
+                    "attachment":{"type":"integer","minimum":1,"description":"当前用户消息中的文本附件编号，返回本次发送已读取的完整正文。"}
                 },
-                "required":["path"],
+                "oneOf":[{"required":["path"]},{"required":["attachment"]}],
                 "additionalProperties":false
             }),
         },
-        ToolDefinition {
-            name: EDIT_FILE,
-            description: "按用户要求修改已有的本地 UTF-8 文本文件。通过读取或搜索获取原文，再将唯一匹配的 old_text 精确替换为 new_text。Deskmon 会检查写入权限并按设置请求用户确认修改。old_text 应包含足够上下文；匹配失败时重新读取或搜索。new_text 可以为空字符串以删除该段。用户拒绝后按其决定继续。",
-            parameters: json!({
-                "type":"object",
-                "properties":{
-                    "path":{"type":"string","description":"目标文件的绝对路径或 ~/ 路径，执行前由 Deskmon 确认授权。"},
-                    "old_text":{"type":"string","description":"文件中要被替换的完整原文，必须非空且唯一匹配。"},
-                    "new_text":{"type":"string","description":"替换后的完整文本，可为空字符串。"}
-                },
-                "required":["path","old_text","new_text"],
-                "additionalProperties":false
-            }),
-        },
+        edit_definition(false),
         ToolDefinition {
             name: SEARCH_FILE,
             description: "在用户提供或会话中已授权的 UTF-8 文件中按区分大小写的字面文本搜索 query。Deskmon 会在执行前检查读取权限。每个匹配行返回一项，附带行号、列号和前后各两行。默认最多返回 20 项，max_results=1 只取第一项。长行及过大的结果会截断并标记，搜索结果中的省略号不能直接作为修改原文。用户拒绝后按其决定继续。",
@@ -105,6 +188,39 @@ fn definitions() -> [ToolDefinition; 3] {
     ]
 }
 
+fn edit_definition(attachment_only: bool) -> ToolDefinition {
+    let mut parameters = json!({
+        "type":"object",
+        "properties":{
+            "attachment":{"type":"integer","minimum":1,"description":"本条用户消息中的文本附件编号，从 1 开始。"},
+            "old_text":{"type":"string","minLength":1,"description":"文件中要被替换的完整原文，必须非空且唯一匹配。"},
+            "new_text":{"type":"string","description":"替换后的完整文本，可为空字符串。"}
+        },
+        "required":["old_text","new_text"],
+        "additionalProperties":false
+    });
+    let description = if attachment_only {
+        parameters["required"] = json!(["attachment", "old_text", "new_text"]);
+        "根据刚重新读取的正文，为同一个文本附件重新生成一次精确替换。old_text 必须在最新正文中唯一匹配，new_text 可以为空字符串以删除该段。"
+    } else {
+        parameters["properties"]["path"] = json!({
+            "type":"string",
+            "description":"目标文件的绝对路径或 ~/ 路径，执行前由 Deskmon 确认授权。"
+        });
+        parameters["oneOf"] = json!([{"required":["attachment"]}, {"required":["path"]}]);
+        "按用户要求修改已有的本地 UTF-8 文本文件。修改本条用户消息中的文本附件时提供附件编号 attachment，否则提供 path。根据文件原文将唯一匹配的 old_text 精确替换为 new_text。old_text 应包含足够上下文，new_text 可以为空字符串以删除该段。Deskmon 会检查写入权限并按设置请求用户确认，用户拒绝后按其决定继续。"
+    };
+    ToolDefinition {
+        name: EDIT_FILE,
+        description,
+        parameters,
+    }
+}
+
+pub(in crate::assistant) fn attachment_edit_definition() -> ToolDefinition {
+    edit_definition(true)
+}
+
 struct PreparedFile {
     path: PathBuf,
     version: FileVersion,
@@ -112,7 +228,7 @@ struct PreparedFile {
 }
 
 // Metadata only: preparing an approval must never open or read the file body.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct FileVersion {
     length: u64,
     modified: SystemTime,
@@ -142,12 +258,51 @@ impl FileVersion {
         Self::from_metadata(&metadata)
     }
     fn verify(&self, file: &File) -> Result<(), &'static str> {
-        let current = Self::from_metadata(&file.metadata().map_err(|_| FILE_CHANGED)?)?;
-        if *self != current {
+        if !self.matches_file(file)? {
             return Err("审批后的文件内容已变化，请重新读取后重试");
         }
         Ok(())
     }
+    fn matches_file(&self, file: &File) -> Result<bool, &'static str> {
+        Ok(*self == Self::from_metadata(&file.metadata().map_err(|_| UNAVAILABLE)?)?)
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::assistant) struct TextSnapshot {
+    pub(crate) path: PathBuf,
+    pub(crate) text: String,
+    version: FileVersion,
+}
+
+pub(in crate::assistant) fn read_attachment_text(
+    path: &Path,
+) -> Result<TextSnapshot, &'static str> {
+    let (canonical_path, version) = canonical_file_version(path)?;
+    let file = open_regular_file(&canonical_path, false)?;
+    version.verify(&file)?;
+    let text = read_text(&file);
+    if !version.matches_file(&file)?
+        || version != FileVersion::at(&canonical_path)?
+        || version != FileVersion::at(path)?
+        || path.canonicalize().map_err(|_| UNAVAILABLE)? != canonical_path
+    {
+        return Err(FILE_CHANGED);
+    }
+    Ok(TextSnapshot {
+        path: canonical_path,
+        text: text?,
+        version,
+    })
+}
+
+fn canonical_file_version(path: &Path) -> Result<(PathBuf, FileVersion), &'static str> {
+    let version = FileVersion::at(path)?;
+    let canonical_path = path.canonicalize().map_err(|_| UNAVAILABLE)?;
+    if version != FileVersion::at(&canonical_path)? || version != FileVersion::at(path)? {
+        return Err(FILE_CHANGED);
+    }
+    Ok((canonical_path, version))
 }
 
 enum PreparedAction {
@@ -166,10 +321,7 @@ impl PreparedFile {
 
     fn approval_preview(&self) -> ApprovalPreview {
         match &self.action {
-            PreparedAction::Edit { old_text, new_text } => ApprovalPreview::TextReplacement {
-                old_text: old_text.clone(),
-                new_text: new_text.clone(),
-            },
+            PreparedAction::Edit { old_text, new_text } => replacement_preview(old_text, new_text),
             _ => ApprovalPreview::None,
         }
     }
@@ -193,11 +345,19 @@ impl PreparedFile {
                 &self.path,
                 &old_text,
                 &new_text,
-                Some(&self.version),
+                EditBaseline::Path(Some(&self.version)),
                 cancel,
                 permission_cancel,
-            ),
+            )
+            .map_err(AttachmentEditError::message),
         }
+    }
+}
+
+fn replacement_preview(old_text: &str, new_text: &str) -> ApprovalPreview {
+    ApprovalPreview::TextReplacement {
+        old_text: old_text.into(),
+        new_text: new_text.into(),
     }
 }
 
@@ -317,8 +477,9 @@ impl FileTool {
                 (arguments.path, PreparedAction::Read)
             }
             FileToolKind::Edit => {
-                let arguments = serde_json::from_str::<EditFileArguments>(arguments)
-                    .map_err(|_| EDIT_ARGUMENTS_REQUIRED)?;
+                let EditFileArguments::Path(arguments) = parse_edit_arguments(arguments)? else {
+                    return Err("attachment 只能用于本条用户消息中的文本附件");
+                };
                 (
                     arguments.path,
                     PreparedAction::Edit {
@@ -341,20 +502,13 @@ impl FileTool {
                 )
             }
         };
-        if matches!(&action,PreparedAction::Edit {old_text,..} if old_text.is_empty()) {
-            return Err("old_text 必须非空");
-        }
         let home = if raw_path.starts_with("~/") {
             (self.home_directory)()
         } else {
             None
         };
         let resolved = resolve_path(&raw_path, home.as_deref())?;
-        let version = FileVersion::at(&resolved)?;
-        let path = resolved.canonicalize().map_err(|_| UNAVAILABLE)?;
-        if version != FileVersion::at(&path)? || version != FileVersion::at(&resolved)? {
-            return Err(FILE_CHANGED);
-        }
+        let (path, version) = canonical_file_version(&resolved)?;
         Ok(PreparedFile {
             path,
             version,
@@ -495,44 +649,74 @@ fn search_line_preview(line: &str, focus: usize) -> (String, bool) {
 #[cfg(test)]
 fn edit_file(path: &Path, old_text: &str, new_text: &str) -> Result<String, &'static str> {
     let cancel = CancellationToken::new();
-    edit_file_checked(path, old_text, new_text, None, &cancel, &cancel)
+    edit_file_checked(
+        path,
+        old_text,
+        new_text,
+        EditBaseline::Path(None),
+        &cancel,
+        &cancel,
+    )
+    .map_err(AttachmentEditError::message)
 }
 
-fn edit_file_checked(
-    path: &Path,
-    old_text: &str,
-    new_text: &str,
-    expected: Option<&FileVersion>,
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::assistant) enum AttachmentEditError {
+    Conflict,
+    Other(&'static str),
+}
+
+impl AttachmentEditError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Conflict => FILE_CHANGED,
+            Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<&'static str> for AttachmentEditError {
+    fn from(message: &'static str) -> Self {
+        Self::Other(message)
+    }
+}
+
+pub(in crate::assistant) fn try_edit_attachment(
+    snapshot: &TextSnapshot,
+    edit: &AttachmentEdit,
     cancel: &CancellationToken,
     permission_cancel: &CancellationToken,
-) -> Result<String, &'static str> {
-    if old_text.is_empty() {
-        return Err("old_text 必须非空，请先读取文件并提供要替换的原文");
-    }
-    let _guard = EDIT_LOCK.lock().map_err(|_| "文件修改暂不可用")?;
-    let parent = path
-        .parent()
-        .ok_or(WRITE_FAILED)?
-        .canonicalize()
-        .map_err(|_| WRITE_FAILED)?;
-    let path = parent.join(path.file_name().ok_or(WRITE_FAILED)?);
-    let original = open_regular_file(&path, true)?;
-    let metadata = original.metadata().map_err(|_| UNAVAILABLE)?;
-    if let Some(version) = expected {
-        version.verify(&original)?;
-    }
-    let content = read_text(&original)?;
-    let version = FileVersion::from_metadata(&metadata)?;
-    version.verify(&original)?;
+) -> Result<String, AttachmentEditError> {
+    edit_file_checked(
+        &snapshot.path,
+        &edit.old_text,
+        &edit.new_text,
+        EditBaseline::Attachment(snapshot),
+        cancel,
+        permission_cancel,
+    )
+}
+
+pub(in crate::assistant) fn can_apply_attachment_edit(
+    snapshot: &TextSnapshot,
+    edit: &AttachmentEdit,
+) -> bool {
+    exact_replacement_start(&snapshot.text, &edit.old_text, &edit.new_text).is_ok()
+}
+
+fn exact_replacement_start(
+    content: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<usize, &'static str> {
+    let first = old_text
+        .chars()
+        .next()
+        .ok_or("old_text 必须非空，请先读取文件并提供要替换的原文")?;
     let start = content
         .find(old_text)
         .ok_or("原文未找到，请重新读取文件后再修改")?;
-    let next = start
-        + old_text
-            .chars()
-            .next()
-            .ok_or(EDIT_ARGUMENTS_REQUIRED)?
-            .len_utf8();
+    let next = start + first.len_utf8();
     if content[next..].contains(old_text) {
         return Err("原文匹配了多处，请提供更多上下文以定位唯一位置");
     }
@@ -540,7 +724,92 @@ fn edit_file_checked(
     if output_len as u64 > MAX_FILE_BYTES {
         return Err("修改后的文件超过 8 MiB，请缩小修改内容");
     }
+    Ok(start)
+}
+
+enum EditBaseline<'a> {
+    Path(Option<&'a FileVersion>),
+    Attachment(&'a TextSnapshot),
+}
+
+fn verify_edit_path(
+    path: &Path,
+    expected: &FileVersion,
+    require_canonical: bool,
+) -> Result<(), AttachmentEditError> {
+    let path_error = |error: std::io::Error| match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => AttachmentEditError::Conflict,
+        _ => AttachmentEditError::Other(UNAVAILABLE),
+    };
+    let metadata = fs::symlink_metadata(path).map_err(path_error)?;
+    if !metadata.is_file()
+        || *expected != FileVersion::from_metadata(&metadata)?
+        || (require_canonical && path.canonicalize().map_err(path_error)? != path)
+    {
+        return Err(AttachmentEditError::Conflict);
+    }
+    Ok(())
+}
+
+fn edit_file_checked(
+    path: &Path,
+    old_text: &str,
+    new_text: &str,
+    baseline: EditBaseline<'_>,
+    cancel: &CancellationToken,
+    permission_cancel: &CancellationToken,
+) -> Result<String, AttachmentEditError> {
+    let _guard = EDIT_LOCK.lock().map_err(|_| "文件修改暂不可用")?;
+    if cancel.is_cancelled() || permission_cancel.is_cancelled() {
+        return Err("工具执行已取消".into());
+    }
+    let (expected_version, expected_text) = match baseline {
+        EditBaseline::Path(version) => (version, None),
+        EditBaseline::Attachment(snapshot) => {
+            (Some(&snapshot.version), Some(snapshot.text.as_str()))
+        }
+    };
+    let is_attachment = expected_text.is_some();
+    if let Some(version) = expected_version {
+        verify_edit_path(path, version, is_attachment)?;
+    }
+    let parent = path
+        .parent()
+        .ok_or(WRITE_FAILED)?
+        .canonicalize()
+        .map_err(|_| WRITE_FAILED)?;
+    let resolved = parent.join(path.file_name().ok_or(WRITE_FAILED)?);
+    if is_attachment && resolved != path {
+        return Err(AttachmentEditError::Conflict);
+    }
+    let path = resolved;
+    let original = match open_regular_file(&path, true) {
+        Ok(file) => file,
+        Err(message) => {
+            if let Some(version) = expected_version {
+                verify_edit_path(&path, version, is_attachment)?;
+            }
+            return Err(message.into());
+        }
+    };
+    let metadata = original.metadata().map_err(|_| UNAVAILABLE)?;
+    let version = FileVersion::from_metadata(&metadata)?;
+    if expected_version.is_some_and(|expected| *expected != version) {
+        return Err(AttachmentEditError::Conflict);
+    }
+    let content = read_text(&original);
+    if !version.matches_file(&original)? {
+        return Err(AttachmentEditError::Conflict);
+    }
+    let content = content?;
+    if expected_text.is_some_and(|expected| expected != content) {
+        return Err(AttachmentEditError::Conflict);
+    }
+    let start = exact_replacement_start(&content, old_text, new_text)?;
     if old_text == new_text {
+        with_file_commit(cancel, permission_cancel, || {
+            Ok(verify_edit_path(&path, &version, is_attachment))
+        })??;
         return Ok(json!({"path":path,"changed":false,"replacements":0}).to_string());
     }
     let mut output = content.clone();
@@ -564,7 +833,7 @@ fn edit_file_checked(
             )
         } != 0
         {
-            return Err(WRITE_FAILED);
+            return Err(WRITE_FAILED.into());
         }
     }
     temporary
@@ -584,21 +853,36 @@ fn edit_file_checked(
             )
         };
         if copied != 0 {
-            return Err(WRITE_FAILED);
+            return Err(WRITE_FAILED.into());
         }
     }
     temporary.as_file().sync_all().map_err(|_| WRITE_FAILED)?;
 
     // Recheck the current target before committing the completed replacement.
-    let current = open_regular_file(&path, false)?;
-    version.verify(&current)?;
-    if read_text(&current)? != content {
-        return Err(FILE_CHANGED);
+    verify_edit_path(&path, &version, is_attachment)?;
+    let current = match open_regular_file(&path, false) {
+        Ok(file) => file,
+        Err(message) => {
+            verify_edit_path(&path, &version, is_attachment)?;
+            return Err(message.into());
+        }
+    };
+    if !version.matches_file(&current)? {
+        return Err(AttachmentEditError::Conflict);
     }
+    let current_content = read_text(&current);
+    if !version.matches_file(&current)? || current_content? != content {
+        return Err(AttachmentEditError::Conflict);
+    }
+
     with_file_commit(cancel, permission_cancel, || {
-        temporary.persist(&path).map_err(|_| WRITE_FAILED)?;
-        Ok(())
-    })?;
+        Ok(
+            verify_edit_path(&path, &version, is_attachment).and_then(|()| {
+                temporary.persist(&path).map_err(|_| WRITE_FAILED)?;
+                Ok(())
+            }),
+        )
+    })??;
     Ok(json!({"path":path,"changed":true,"replacements":1}).to_string())
 }
 
@@ -606,6 +890,158 @@ fn edit_file_checked(
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn attachment_edit_accepts_only_a_positive_attachment_number_or_a_path() {
+        let call = |arguments: &str| crate::model::ToolCall {
+            id: "edit_attachment".into(),
+            name: EDIT_FILE.into(),
+            arguments: arguments.into(),
+        };
+        let edit = attachment_edit(&call(
+            r#"{"attachment":2,"old_text":"before","new_text":"after"}"#,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(edit.attachment, 2);
+        assert_eq!(edit.old_text, "before");
+        assert_eq!(edit.new_text, "after");
+        assert!(attachment_edit(&call(
+            r#"{"path":"/notes.txt","old_text":"before","new_text":""}"#,
+        ))
+        .unwrap()
+        .is_none());
+        for args in [
+            r#"{"attachment":0,"old_text":"before","new_text":"after"}"#,
+            r#"{"attachment":"2","old_text":"before","new_text":"after"}"#,
+            r#"{"attachment":1.5,"old_text":"before","new_text":"after"}"#,
+            r#"{"attachment":2,"path":"/notes.txt","old_text":"before","new_text":"after"}"#,
+            r#"{"attachment":2,"path":null,"old_text":"before","new_text":"after"}"#,
+            r#"{"attachment":2,"old_text":"","new_text":"after"}"#,
+            r#"{"attachment":2,"old_text":"before"}"#,
+            r#"{"old_text":"before","new_text":"after"}"#,
+            r#"[2,"before","after"]"#,
+        ] {
+            assert!(attachment_edit(&call(args)).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn attachment_edit_compares_the_sent_snapshot_and_can_apply_to_a_fresh_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        fs::write(&path, "original header\nold body\n").unwrap();
+        let sent = read_attachment_text(&path).unwrap();
+        assert_eq!(sent.path, path.canonicalize().unwrap());
+        assert_eq!(sent.text, "original header\nold body\n");
+        let edit = AttachmentEdit {
+            attachment: 1,
+            old_text: "old body".into(),
+            new_text: "new body".into(),
+        };
+        let token = CancellationToken::new();
+        fs::write(&path, "edited header\nold body\n").unwrap();
+        assert!(matches!(
+            try_edit_attachment(&sent, &edit, &token, &token),
+            Err(AttachmentEditError::Conflict)
+        ));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "edited header\nold body\n"
+        );
+
+        let latest = read_attachment_text(&sent.path).unwrap();
+        assert!(can_apply_attachment_edit(&latest, &edit));
+        try_edit_attachment(&latest, &edit, &token, &token).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "edited header\nnew body\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attachment_edit_catches_identity_replacement_even_with_identical_contents() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        let replacement = directory.path().join("replacement.txt");
+        fs::write(&path, "old text").unwrap();
+        let sent = read_attachment_text(&path).unwrap();
+        fs::write(&replacement, "old text").unwrap();
+        fs::rename(replacement, &path).unwrap();
+
+        let token = CancellationToken::new();
+        let edit = AttachmentEdit {
+            attachment: 1,
+            old_text: "old text".into(),
+            new_text: "new text".into(),
+        };
+        assert!(matches!(
+            try_edit_attachment(&sent, &edit, &token, &token),
+            Err(AttachmentEditError::Conflict)
+        ));
+        assert_eq!(fs::read_to_string(path).unwrap(), "old text");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attachment_edits_and_snapshot_reads_never_follow_a_terminal_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        let other = directory.path().join("other.txt");
+        fs::write(&path, "old").unwrap();
+        fs::write(&other, "old").unwrap();
+        let sent = read_attachment_text(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+
+        let token = CancellationToken::new();
+        let edit = AttachmentEdit {
+            attachment: 1,
+            old_text: "old".into(),
+            new_text: "new".into(),
+        };
+        assert!(matches!(
+            try_edit_attachment(&sent, &edit, &token, &token),
+            Err(AttachmentEditError::Conflict)
+        ));
+        assert_eq!(
+            read_attachment_text(&path).err(),
+            Some(REGULAR_FILE_REQUIRED)
+        );
+        assert_eq!(fs::read_to_string(other).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attachment_edit_rejects_a_redirected_parent_even_if_the_file_identity_matches() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("original");
+        let redirected = directory.path().join("redirected");
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(&redirected).unwrap();
+        let path = parent.join("notes.txt");
+        let other = redirected.join("notes.txt");
+        fs::write(&path, "old").unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        let sent = read_attachment_text(&path).unwrap();
+        fs::rename(&parent, directory.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(redirected, &parent).unwrap();
+
+        let token = CancellationToken::new();
+        let edit = AttachmentEdit {
+            attachment: 1,
+            old_text: "old".into(),
+            new_text: "new".into(),
+        };
+        assert_eq!(FileVersion::at(&path).unwrap(), sent.version);
+        assert_eq!(
+            try_edit_attachment(&sent, &edit, &token, &token),
+            Err(AttachmentEditError::Conflict)
+        );
+        assert_eq!(fs::read_to_string(other).unwrap(), "old");
+    }
+
     #[test]
     fn file_tool_owns_home_resolution_and_only_uses_it_for_tilde_paths() {
         use std::sync::{

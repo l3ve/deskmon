@@ -2,6 +2,11 @@ mod directories;
 mod files;
 mod paths;
 
+pub(super) use files::{
+    attachment_edit, attachment_edit_definition, attachment_read, can_apply_attachment_edit,
+    read_attachment_text, try_edit_attachment, AttachmentEdit, AttachmentEditError, TextSnapshot,
+};
+
 use super::{
     approval::ApprovalPreview,
     permissions::{Authorization, PermissionRequest, PermissionRequirement},
@@ -92,7 +97,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
 
 // This gate belongs to the tool execution use case. Its context supplies a
 // policy result; application state access and UI delivery stay outside.
-async fn authorize_tool<R, F, Fut>(
+pub(super) async fn authorize_tool<R, F, Fut>(
     request: PermissionRequest<R>,
     request_authorization: F,
 ) -> Result<CancellationToken, String>

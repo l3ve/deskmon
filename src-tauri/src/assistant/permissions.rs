@@ -342,6 +342,9 @@ impl Permissions {
     pub(super) fn pending_turn(&self) -> Option<u64> {
         self.pending.as_ref().map(|p| p.authorization.turn_id)
     }
+    pub(super) fn record_denial(&mut self, turn: u64, access: FileAccess, path: PathBuf) {
+        self.denied.insert((turn, access, path));
+    }
     pub(super) fn request(
         &mut self,
         turn_id: u64,
@@ -402,8 +405,7 @@ impl Permissions {
             .send(!matches!(decision, ApprovalDecision::Deny))
             .map_err(|_| "这条授权请求已失效")?;
         if matches!(decision, ApprovalDecision::Deny) {
-            self.denied
-                .insert((pending.authorization.turn_id, access, path));
+            self.record_denial(pending.authorization.turn_id, access, path);
         }
         if let Some((path, kind)) = grant {
             let level = PermissionLevel::from(access);

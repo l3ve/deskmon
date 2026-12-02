@@ -24,21 +24,39 @@ const OVERSIZED: &str = "回复数据超过大小限制";
 const SERVER_ERROR: &str = "服务未能完成回复，请重试";
 const TIMED_OUT: &str = "回复超时，请重试";
 
-pub(super) fn provider(configured: &str) -> Result<Provider, String> {
+pub(super) fn provider(
+    configured: &str,
+    screenshot_model: Option<&str>,
+) -> Result<Provider, String> {
     let endpoint = parse_endpoint(configured)?;
-    provider_at(&endpoint, endpoint.clone(), true)
+    provider_at(&endpoint, endpoint.clone(), screenshot_model, true)
 }
 
 #[cfg(test)]
-pub(super) fn test_provider(configured: &str, endpoint: Url) -> Result<Provider, String> {
-    provider_at(&parse_endpoint(configured)?, endpoint, false)
+pub(super) fn test_provider(
+    configured: &str,
+    screenshot_model: Option<&str>,
+    endpoint: Url,
+) -> Result<Provider, String> {
+    provider_at(
+        &parse_endpoint(configured)?,
+        endpoint,
+        screenshot_model,
+        false,
+    )
 }
 
-fn provider_at(configured: &Url, endpoint: Url, https_only: bool) -> Result<Provider, String> {
+fn provider_at(
+    configured: &Url,
+    endpoint: Url,
+    screenshot_model: Option<&str>,
+    https_only: bool,
+) -> Result<Provider, String> {
     let mut host = configured.host_str().ok_or(INVALID_SETTINGS)?.to_owned();
     if let Some(port) = configured.port() {
         host.push_str(&format!(":{port}"));
     }
+    let screenshot_model = screenshot_model.map(str::trim).map(str::to_owned);
     Ok(Provider {
         name: format!("Chat Completions（{host}）"),
         credential: credential::Item {
@@ -48,25 +66,32 @@ fn provider_at(configured: &Url, endpoint: Url, https_only: bool) -> Result<Prov
         default_chat_model: None,
         default_screenshot_model: None,
         connect: Arc::new(move |name| {
-            Ok(Box::new(Compatible(Transport::new(
-                endpoint.clone(),
-                name,
-                https_only,
-            )?)))
+            Ok(Box::new(Compatible {
+                transport: Transport::new(endpoint.clone(), name, https_only)?,
+                screenshot_model: screenshot_model.clone(),
+            }))
         }),
     })
 }
 
-struct Compatible(Transport);
+struct Compatible {
+    transport: Transport,
+    screenshot_model: Option<String>,
+}
 
 impl ModelAdapter for Compatible {
+    fn attachment_image_limits(&self, model: &str, _image_count: usize) -> Option<ImageLimits> {
+        // Treat the configured screenshot model as the endpoint's declared visual model.
+        (self.screenshot_model.as_deref() == Some(model)).then(ImageLimits::default)
+    }
+
     fn complete<'a>(
         &'a self,
         model: &'a str,
         request: ChatRequest<'a>,
     ) -> AdapterFuture<'a, Completion> {
         Box::pin(
-            self.0
+            self.transport
                 .complete(request, |request| chat_body(model, request)),
         )
     }
@@ -85,7 +110,7 @@ impl ModelAdapter for Compatible {
                 request.instruction,
                 json!({"url":url}),
             );
-            self.0.complete_image(key, body).await
+            self.transport.complete_image(key, body).await
         })
     }
 }
@@ -317,6 +342,14 @@ fn encode_message(message: &ChatMessage) -> Value {
     match message {
         ChatMessage::System(content) => json!({"role":"system","content":content}),
         ChatMessage::User(content) => json!({"role":"user","content":content}),
+        ChatMessage::UserWithImages { content, images } => {
+            let mut parts = vec![json!({"type":"text","text":content})];
+            for image in images {
+                parts.push(json!({"type":"text","text":image.label}));
+                parts.push(json!({"type":"image_url","image_url":{"url":image.data_url}}));
+            }
+            json!({"role":"user","content":parts})
+        }
         ChatMessage::Assistant(content) => {
             json!({"role":"assistant","content":content})
         }
@@ -651,7 +684,9 @@ impl Stream<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Capability, ChatClient, ModelPreferences, PngImage, ScreenshotModel};
+    use crate::model::{
+        Capability, ChatClient, ChatImage, ModelPreferences, PngImage, ScreenshotModel,
+    };
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -824,6 +859,33 @@ mod tests {
         assert_eq!(
             content,
             json!({"text":"    第一行\n  let x = 1;\n"}).to_string()
+        );
+    }
+
+    #[test]
+    fn encodes_user_attachment_images_as_ordered_content_parts() {
+        let message = ChatMessage::UserWithImages {
+            content: "比较两张图片".into(),
+            images: vec![
+                ChatImage {
+                    label: "第一张".into(),
+                    data_url: "data:image/png;base64,AA==".into(),
+                },
+                ChatImage {
+                    label: "第二张".into(),
+                    data_url: "data:image/jpeg;base64,AQ==".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            encode_message(&message),
+            json!({"role":"user","content":[
+                {"type":"text","text":"比较两张图片"},
+                {"type":"text","text":"第一张"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},
+                {"type":"text","text":"第二张"},
+                {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,AQ=="}},
+            ]})
         );
     }
 

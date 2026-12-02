@@ -25,6 +25,7 @@
 - `src-tauri/src/screenshot/shortcut.rs`: 截图热键绑定事务、录入暂停/恢复和原生回调。
 - `src-tauri/src/platform/`: 通用主线程调度、快捷键注册标识、窗口前置、对话框、剪贴板基础操作和应用数据原子替换。
 - `src-tauri/src/assistant/`: `session.rs` 管会话和最近完整轮次，`turn.rs` 管模型与工具编排，`desktop.rs` 管窗口、命令和事件发布，`preferences.rs` 定义助手配置。
+- `src-tauri/src/assistant/attachments.rs` 管结构化草稿、会话附件引用、元数据预检和发送时读取；`attachment_edit.rs` 管写回附件的冲突和同一授权下重试。
 - `src-tauri/src/model/mod.rs`: AI 对话与截图识别的模型路由、适配器接口及统一消息和工具类型。
 - `src-tauri/src/model/deepseek.rs`: DeepSeek 专属模型、端点、请求字段、图片限制及旧钥匙串标识。
 - `src-tauri/src/model/chat_transport.rs`: 通用兼容端点适配器及可复用的 HTTP/SSE 编解码。
@@ -56,6 +57,7 @@
 - `docs/prds/012-memory-chain.md`: 「回忆」与记忆链的顺序粘贴、退场规则和验收条件。
 - `docs/prds/013-ai-file-tool-permissions.md`: AI 文件工具权限等级、作用范围、审批与撤销的需求和验收条件。
 - `docs/prds/014-screenshot-ai-text-extraction.md`: 截图文字识别、无损上传、完整原文复制、通知预览和取消规则。
+- `docs/prds/015-ai-conversation-attachments.md`: 对话附件的最终需求，包含光标引用、附件栏、发送时读取、单次授权、跨轮来源和写回冲突，补充 013。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
 - `.ai/logs/`: 按日期保存工程日志；历史日志保持原貌。
@@ -169,7 +171,10 @@
 - `edit_file(path, old_text, new_text)` 精确替换唯一且非空的原文，空 new_text 删除该段。临时文件同目录原子替换，保留 POSIX 权限、所有权、macOS ACL 和扩展属性。
 - 文件编辑在进程内串行，提交前重读目标检测变化。工具参数流式累积上限为 128 KiB。
 - `search_file(path, query, max_results?)` 区分大小写字面搜索，每个匹配行一项，默认 20 项、最多 100 项。返回行列号及前后两行，长行预览和 64 KiB 返回预算均有截断标记。
-- AI 对话通过 Tauri 原生拖放事件把绝对路径逐行追加到草稿，给含空格的路径加引号。拖放只修改输入框。
+- AI 对话附件栏保存会话内本地引用。原生拖放检查元数据，显式引用后点击发送只读取本轮文件的最新内容。带附件的历史轮次保留用户引用、来源路径和最终回复，避免工具参数或结果再次传出原附件。
+- 后续普通消息可用历史附件的来源路径调用文件工具，按当前读写权限执行；历史编号仅用于原消息，不跨轮推断文件。HistoryTurn 记录是否含附件来源，独立于界面显示文本。
+- 附件正文随当前用户消息完整发送。read_file 的 attachment 编号仅返回本轮已加载的文本，无需再次访问磁盘或审批；其他文件通过 path 走原有读取权限。提示词须明确正文已提供，防止模型误称缺少内容或路径。
+- 附件写回把本轮文本快照绑定到原文件和现有写入授权。强行写入仅替换最新版中仍唯一匹配的原文；重新读取复用本次授权；取消后本轮对该路径的写入被拒绝。
 - AI 对话日志由用户在偏好设置主动开启，默认关闭。每个会话独立写入本地 JSONL，记录实际请求及 SSE，API Key 和认证头排除。见 `docs/assistant-trace.md`。
 - AI 对话日志文件名使用 `ai-log-年月日时分-会话标识.jsonl`，取会话首次写日志时的本地时间并固定到会话结束。
 - `deskmon notify` 只公开 macOS 本地 CLI；应用未运行时静默成功，不自动启动应用。

@@ -2,10 +2,12 @@ use super::{ImageRequestError, PngImage};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{
     codecs::{png::PngDecoder, webp::WebPEncoder},
-    ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageResult,
+    ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageError, ImageFormat, ImageReader,
+    ImageResult, Limits,
 };
 use std::io::Cursor;
 
+#[derive(Clone, Copy)]
 pub(super) struct ImageLimits {
     pub(super) max_side: u32,
     pub(super) max_bytes: usize,
@@ -31,19 +33,64 @@ pub(super) async fn data_url(
         .map_err(|_| ImageRequestError::Preparation)?
 }
 
+pub(super) async fn attachment_data_url(
+    bytes: Vec<u8>,
+    limits: ImageLimits,
+) -> Result<String, ImageRequestError> {
+    tauri::async_runtime::spawn_blocking(move || encode_attachment_data_url(&bytes, limits))
+        .await
+        .map_err(|_| ImageRequestError::Preparation)?
+}
+
+fn encode_attachment_data_url(
+    bytes: &[u8],
+    limits: ImageLimits,
+) -> Result<String, ImageRequestError> {
+    if bytes.len() > limits.max_bytes {
+        return Err(ImageRequestError::Bytes);
+    }
+    let format = image::guess_format(bytes).map_err(|_| ImageRequestError::Preparation)?;
+    if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
+        return Err(ImageRequestError::Preparation);
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut decode_limits = Limits::default();
+    decode_limits.max_image_width = Some(limits.max_side);
+    decode_limits.max_image_height = Some(limits.max_side);
+    reader.limits(decode_limits);
+    // Validate the full image before serializing the original bytes or compressing PNG.
+    reader.decode().map_err(|error| match error {
+        ImageError::Limits(_) => ImageRequestError::Dimensions,
+        _ => ImageRequestError::Preparation,
+    })?;
+
+    match format {
+        ImageFormat::Png => encode_png_data_url(bytes, limits),
+        _ => encode_bytes(bytes, format.to_mime_type(), limits.max_bytes),
+    }
+}
+
 fn encode_data_url(image: &PngImage, limits: ImageLimits) -> Result<String, ImageRequestError> {
     if image.width.max(image.height) > limits.max_side {
         return Err(ImageRequestError::Dimensions);
     }
+    encode_png_data_url(&image.bytes, limits)
+}
+
+fn encode_png_data_url(png: &[u8], limits: ImageLimits) -> Result<String, ImageRequestError> {
     let webp = limits
         .allow_webp
-        .then(|| lossless_webp(&image.bytes).ok().flatten())
+        .then(|| lossless_webp(png).ok().flatten())
         .flatten();
     let (mime, bytes) = match webp.as_deref() {
-        Some(bytes) if bytes.len() < image.bytes.len() => ("image/webp", bytes),
-        _ => ("image/png", image.bytes.as_slice()),
+        Some(bytes) if bytes.len() < png.len() => ("image/webp", bytes),
+        _ => ("image/png", png),
     };
-    if bytes.len() > limits.max_bytes {
+    encode_bytes(bytes, mime, limits.max_bytes)
+}
+
+fn encode_bytes(bytes: &[u8], mime: &str, max_bytes: usize) -> Result<String, ImageRequestError> {
+    if bytes.len() > max_bytes {
         return Err(ImageRequestError::Bytes);
     }
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))

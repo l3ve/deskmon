@@ -3,12 +3,14 @@ mod credential;
 mod deepseek;
 mod image_upload;
 
+use image_upload::ImageLimits;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 const INVALID_SETTINGS: &str = "模型服务配置无效，请检查 settings.json 中的 model 设置";
+const UNKNOWN_ATTACHMENT_TEXT_BUDGET_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -60,6 +62,12 @@ struct ChatRequest<'a> {
 type AdapterFuture<'a, T, E = String> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
 trait ModelAdapter: Send + Sync {
+    fn attachment_image_limits(&self, model: &str, image_count: usize) -> Option<ImageLimits>;
+
+    fn attachment_text_budget_bytes(&self, _model: &str) -> usize {
+        UNKNOWN_ATTACHMENT_TEXT_BUDGET_BYTES
+    }
+
     fn complete<'a>(
         &'a self,
         model: &'a str,
@@ -98,10 +106,20 @@ pub(crate) enum ImageRequestError {
     Malformed,
 }
 
+#[derive(Debug)]
+pub(crate) struct AttachmentImageError {
+    pub(crate) message: String,
+    pub(crate) invalid_file: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ChatMessage {
     System(String),
     User(String),
+    UserWithImages {
+        content: String,
+        images: Vec<ChatImage>,
+    },
     Assistant(String),
     AssistantToolCalls {
         content: String,
@@ -111,6 +129,12 @@ pub(crate) enum ChatMessage {
         call_id: String,
         content: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChatImage {
+    pub(crate) label: String,
+    pub(crate) data_url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,8 +245,9 @@ impl ModelPreferences {
             ProviderPreferences::DeepSeek { .. } => deepseek::test_provider(endpoint),
             ProviderPreferences::ChatCompletions {
                 endpoint: configured,
+                screenshot_model,
                 ..
-            } => chat_transport::test_provider(configured, endpoint)?,
+            } => chat_transport::test_provider(configured, screenshot_model.as_deref(), endpoint)?,
         };
         preferences.route(provider, capability)
     }
@@ -232,7 +257,11 @@ impl ProviderPreferences {
     fn provider(&self) -> Result<Provider, String> {
         match self {
             Self::DeepSeek { .. } => Ok(deepseek::provider()),
-            Self::ChatCompletions { endpoint, .. } => chat_transport::provider(endpoint),
+            Self::ChatCompletions {
+                endpoint,
+                screenshot_model,
+                ..
+            } => chat_transport::provider(endpoint, screenshot_model.as_deref()),
         }
     }
 
@@ -298,6 +327,47 @@ impl ChatClient {
 
     pub(crate) fn provider(&self) -> &Provider {
         &self.route.provider
+    }
+
+    fn attachment_image_limits(&self, image_count: usize) -> Option<ImageLimits> {
+        self.adapter
+            .attachment_image_limits(&self.route.model, image_count)
+    }
+
+    pub(crate) fn supports_attachment_images(&self) -> bool {
+        self.attachment_image_limits(1).is_some()
+    }
+
+    pub(crate) fn attachment_text_budget_bytes(&self) -> usize {
+        self.adapter.attachment_text_budget_bytes(&self.route.model)
+    }
+
+    pub(crate) async fn prepare_attachment_image(
+        &self,
+        bytes: Vec<u8>,
+        image_count: usize,
+    ) -> Result<String, AttachmentImageError> {
+        let limits =
+            self.attachment_image_limits(image_count)
+                .ok_or_else(|| AttachmentImageError {
+                    message: "当前对话模型不支持图片".into(),
+                    invalid_file: false,
+                })?;
+        image_upload::attachment_data_url(bytes, limits)
+            .await
+            .map_err(|error| AttachmentImageError {
+                invalid_file: error == ImageRequestError::Preparation,
+                message: match error {
+                    ImageRequestError::Dimensions => format!(
+                        "图片尺寸或解码内存过大，最长边上限为 {} 像素",
+                        limits.max_side
+                    ),
+                    ImageRequestError::Bytes => {
+                        format!("图片大小超过 {} MiB", limits.max_bytes / (1024 * 1024))
+                    }
+                    _ => "无法读取图片，请确认文件是完整的 PNG 或 JPEG 图片".into(),
+                },
+            })
     }
 
     pub(crate) async fn complete(
@@ -376,6 +446,94 @@ mod tests {
     use super::*;
     use crate::settings::Settings;
     use serde_json::{json, to_value};
+
+    #[test]
+    fn chat_attachment_capability_comes_from_the_selected_chat_model() {
+        for (preferences, expected) in [
+            (json!({"provider":"deepSeek"}), true),
+            (
+                json!({"provider":"deepSeek","chatModel":"deepseek-v4-pro","screenshotModel":"deepseek-v4-pro"}),
+                false,
+            ),
+            (
+                json!({"provider":"deepSeek","chatModel":"deepseek-v4-flash-vision-exp"}),
+                true,
+            ),
+            (
+                json!({"provider":"chatCompletions","endpoint":"https://provider.example/v1/chat/completions","chatModel":"configured-vision"}),
+                false,
+            ),
+            (ModelPreferences::compatible_for_test().0, false),
+            (
+                json!({"provider":"chatCompletions","endpoint":"https://provider.example/v1/chat/completions","chatModel":"configured-vision","screenshotModel":" configured-vision "}),
+                true,
+            ),
+        ] {
+            let client = ModelPreferences(preferences.clone()).chat_model().unwrap();
+            assert_eq!(
+                client.supports_attachment_images(),
+                expected,
+                "{preferences}"
+            );
+        }
+    }
+
+    #[test]
+    fn attachment_text_budget_uses_the_selected_models_context_information() {
+        let flash = ModelPreferences::default().chat_model().unwrap();
+        let pro = ModelPreferences(json!({"provider":"deepSeek","chatModel":"deepseek-v4-pro"}))
+            .chat_model()
+            .unwrap();
+        let unknown = ModelPreferences(json!({"provider":"deepSeek","chatModel":"alternate"}))
+            .chat_model()
+            .unwrap();
+        let compatible = ModelPreferences::compatible_for_test()
+            .chat_model()
+            .unwrap();
+        assert_eq!(flash.attachment_text_budget_bytes(), 1_000_000);
+        assert_eq!(pro.attachment_text_budget_bytes(), 1_000_000);
+        assert_eq!(unknown.attachment_text_budget_bytes(), 16 * 1024);
+        assert_eq!(compatible.attachment_text_budget_bytes(), 16 * 1024);
+    }
+
+    #[tokio::test]
+    async fn prepares_decodable_jpeg_and_rejects_corrupt_image_data() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
+
+        let client = ModelPreferences::default().chat_model().unwrap();
+        let mut jpeg = Vec::new();
+        JpegEncoder::new(&mut jpeg)
+            .encode(&[30, 60, 90], 1, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        let url = client
+            .prepare_attachment_image(jpeg.clone(), 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            url,
+            format!("data:image/jpeg;base64,{}", STANDARD.encode(&jpeg))
+        );
+        jpeg.truncate(16);
+        assert!(client.prepare_attachment_image(jpeg, 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn observes_deepseek_dimension_limit_for_many_images() {
+        use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+
+        let client = ModelPreferences::default().chat_model().unwrap();
+        let width = 4097;
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&vec![0; width as usize], width, 1, ExtendedColorType::L8)
+            .unwrap();
+        assert!(client
+            .prepare_attachment_image(png.clone(), 14)
+            .await
+            .is_ok());
+        assert!(client.prepare_attachment_image(png, 15).await.is_err());
+    }
 
     #[test]
     fn compatible_credential_is_bound_to_the_full_normalized_endpoint() {

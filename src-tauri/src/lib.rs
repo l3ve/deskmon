@@ -63,7 +63,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             assistant::desktop::assistant_snapshot,
+            assistant::desktop::assistant_add_attachments,
+            assistant::desktop::assistant_remove_attachment,
+            assistant::desktop::assistant_check_attachments,
             assistant::desktop::assistant_send,
+            assistant::desktop::assistant_resolve_attachment_conflict,
             assistant::desktop::assistant_stop_reply,
             assistant::desktop::assistant_reset,
             assistant::desktop::assistant_resolve_approval,
