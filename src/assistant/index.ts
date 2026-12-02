@@ -112,7 +112,7 @@ class AssistantController {
     this.stream.append(this.emptyState, this.messages, this.approval, this.conflict, this.replyStatus);
     const workspace = element("section", "assistant-workspace");
     this.sessionPermissions.append(this.sessionSummary, this.sessionList);
-    workspace.append(this.keyPrompt, this.sessionPermissions, this.shelf.root, this.stream);
+    workspace.append(this.keyPrompt, this.sessionPermissions, this.stream, this.shelf.root);
 
     this.send.type = "submit";
 
