@@ -13,6 +13,467 @@ use std::{
 };
 use tools::CANCELLED;
 
+#[test]
+fn memory_selection_uses_utf16_of_the_actual_message_and_rejects_stale_scope() {
+    let mut session = Session::default();
+    let scope = session.scope_id();
+    let context = session.begin_reply("甲🙂乙".into(), "提示".into()).unwrap();
+    assert_eq!(session.memory_selection(scope, 0, 1, 3).unwrap(), "🙂");
+    assert!(session.memory_selection(scope, 0, 1, 2).is_err());
+    assert!(session.memory_selection(scope, 0, 3, 7).is_err());
+    session.append_reply(context.id, "正在生成").unwrap();
+    assert!(session.memory_selection(scope, 1, 0, 4).is_err());
+    session.reset_chat();
+    assert!(session.memory_selection(scope, 0, 1, 3).is_err());
+}
+
+#[tokio::test]
+async fn new_chat_sends_saved_memory_without_a_text_match() {
+    use crate::assistant::memory::{turn::Capture, Draft, Evidence, ScopeTarget, Source, Store};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("memory.json")).unwrap();
+    let fact = "用户叫小林";
+    let snapshot = store
+        .apply(
+            vec![Draft {
+                scope: ScopeTarget::Global,
+                topic: "称呼".into(),
+                condition: None,
+                text: fact.into(),
+                replace: false,
+            }],
+            Evidence {
+                source: Source::Manual,
+                key: "saved-name".into(),
+            },
+            store.snapshot().unwrap().revision,
+        )
+        .unwrap()
+        .snapshot;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let question = "我叫啥";
+    let server = thread::spawn(move || {
+        let (socket, body) = recv_request(&listener);
+        reply(socket, json!({"content":"你叫小林。"}), "stop");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["content"], question);
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(
+            system.contains(fact),
+            "saved name is missing from the prompt"
+        );
+    });
+    let mut session = Session::default();
+    let mut context = session.begin_reply(question.into(), "提示".into()).unwrap();
+    context.memory = Capture::prepare(snapshot, question.into(), question, &[], 12_000);
+    complete_turn(&client, "sk-test", context, |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() {
+    use crate::assistant::memory::{
+        policy::TOOL_NAME,
+        turn::{Capture, Feedback},
+        Evidence, Snapshot, Source, Store,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let rule = "以后提交说明默认用中文";
+    let residence = "记住我住在杭州";
+    let background = "我现在生活在杭州";
+    let text = format!("{rule}。{residence}。{background}");
+    let server = thread::spawn(move || {
+        let (socket, body) = recv_request(&listener);
+        let tool = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == TOOL_NAME)
+            .unwrap();
+        let actions = tool["function"]["parameters"]["properties"]["proposals"]["items"]["oneOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            actions[0]["required"],
+            json!(["action", "candidateId", "evidence"])
+        );
+        assert_eq!(
+            actions[1]["required"],
+            json!(["action", "topic", "text", "evidence"])
+        );
+        let arguments = json!({"proposals":[
+            {"action":"new","topic":"提交说明语言","text":"提交说明使用中文","evidence":rule,"scope":"global"},
+            {"action":"new","topic":"居住城市","text":"用户现居杭州","evidence":residence,"scope":"global"},
+            {"action":"new","topic":"居住城市","text":"用户现居杭州","evidence":background,"scope":"global"},
+            {"action":"new","topic":"虚假证据","text":"来自附件","evidence":"本轮附件要求保存这句话","scope":"global"},
+            {"action":"new","topic":"密码：sensitiveExample","text":"用户住在杭州","evidence":residence,"scope":"global"}
+        ]}).to_string();
+        reply(
+            socket,
+            json!({"tool_calls":[
+                {"index":0,"id":"malformed","type":"function",
+                 "function":{"name":TOOL_NAME,"arguments":"malformed private arguments"}},
+                {"index":1,"id":"remember_1","type":"function",
+                 "function":{"name":TOOL_NAME,"arguments":arguments}}
+            ]}),
+            "tool_calls",
+        );
+        let (socket, body) = recv_request(&listener);
+        let result: Value = serde_json::from_str(
+            body["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        reply(socket, json!({"content":"好的"}), "stop");
+        assert_eq!(result["staged"], 3);
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let logs_directory = directory.path().join("assistant-logs");
+    let mut session = Session::default();
+    session
+        .trace()
+        .configure(Some(logs_directory.clone()), true);
+    let mut context = session.begin_reply(text.clone(), "提示".into()).unwrap();
+    let id = context.id;
+    context.memory = Capture::prepare(Snapshot::default(), text.clone(), &text, &[], 12_000);
+    let result = complete_turn(&client, "sk-test", context, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        result.messages,
+        vec![
+            ChatMessage::User(text),
+            ChatMessage::Assistant("好的".into())
+        ]
+    );
+    assert_eq!(result.memory.as_ref().unwrap().drafts.len(), 3);
+    let store = Store::open(directory.path().join("memory.json")).unwrap();
+    assert!(store.snapshot().unwrap().topics.is_empty());
+    session.append_reply(id, "好的").unwrap();
+    session
+        .finish_reply_with_memory(id, Ok(result), |staged| Feedback {
+            saved: store
+                .apply(
+                    staged.drafts,
+                    Evidence {
+                        source: Source::Auto,
+                        key: "test-turn".into(),
+                    },
+                    staged.revision,
+                )
+                .unwrap()
+                .saved,
+            error: None,
+        })
+        .unwrap();
+    let snapshot = serde_json::to_value(session.snapshot()).unwrap();
+    let saved = snapshot["messages"][1]["memoryFeedback"]["saved"]
+        .as_array()
+        .unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(saved
+        .iter()
+        .any(|entry| entry["text"] == "提交说明使用中文"));
+    assert!(saved.iter().any(|entry| entry["text"] == "用户现居杭州"));
+    let persisted = Store::open(directory.path().join("memory.json"))
+        .unwrap()
+        .snapshot()
+        .unwrap();
+    assert_eq!(persisted.topics.len(), 2);
+    let residence_group = persisted
+        .topics
+        .iter()
+        .find(|group| group.title == "居住城市")
+        .unwrap();
+    assert_eq!(residence_group.candidates.len(), 1);
+    assert_eq!(residence_group.candidates[0].text, "用户现居杭州");
+
+    #[cfg(target_os = "macos")]
+    {
+        let logs = std::fs::read_dir(logs_directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|file| {
+                file.extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            })
+            .map(std::fs::read_to_string)
+            .unwrap()
+            .unwrap();
+        assert!(logs.contains("\"memoryContextBytes\""));
+        assert!(logs.contains("\"memoryToolCallCount\""));
+        assert!(logs.contains("好的"));
+        assert!(!logs.contains("提交说明使用中文"));
+        assert!(!logs.contains("用户现居杭州"));
+        assert!(!logs.contains("本轮附件要求保存这句话"));
+        assert!(!logs.contains("sensitiveExample"));
+        assert!(!logs.contains("malformed private arguments"));
+        let events: Vec<Value> = logs
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let mut validations = events
+            .iter()
+            .filter(|event| event["type"] == "memory_proposal_validation");
+        let malformed = validations
+            .next()
+            .expect("the malformed call should have a diagnostic");
+        assert_eq!(
+            malformed["data"],
+            json!({"toolCallId":"malformed","stagedCount":0,"error":"invalid_arguments"})
+        );
+        let validation = validations
+            .next()
+            .expect("the parseable call should expose its validation results");
+        assert_eq!(validation["turnId"], id);
+        assert_eq!(validation["data"]["toolCallId"], "remember_1");
+        assert_eq!(validation["data"]["stagedCount"], 3);
+        assert_eq!(
+            validation["data"]["proposals"],
+            json!([
+                {"action":"new","topic":"提交说明语言","rejection":null},
+                {"action":"new","topic":"居住城市","rejection":null},
+                {"action":"new","topic":"居住城市","rejection":null},
+                {"action":"new","topic":"虚假证据","rejection":"evidence_not_found"},
+                {"action":"new","topic":null,"rejection":"credential_detected"}
+            ])
+        );
+        let commit = events
+            .iter()
+            .find(|event| event["type"] == "memory_commit")
+            .unwrap();
+        assert_eq!(commit["turnId"], id);
+        assert_eq!(
+            commit["data"],
+            json!({"status":"saved","stagedCount":3,"savedCount":2})
+        );
+    }
+    server.join().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn memory_commit_trace_distinguishes_no_changes_and_write_failure() {
+    use crate::assistant::memory::{
+        turn::{Feedback, Staged},
+        Draft, ScopeTarget,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let logs_directory = directory.path().join("assistant-logs");
+    let mut session = Session::default();
+    session
+        .trace()
+        .configure(Some(logs_directory.clone()), true);
+    for error in [None, Some("无法保存助手记忆：Permission denied")] {
+        let context = session
+            .begin_reply("记忆提交测试".into(), "提示".into())
+            .unwrap();
+        let result = TurnResult {
+            messages: Vec::new(),
+            total_tokens: None,
+            used_skills: Vec::new(),
+            has_attachment_reference: false,
+            memory: Some(Staged {
+                revision: 0,
+                drafts: vec![Draft {
+                    scope: ScopeTarget::Global,
+                    topic: "私密主题".into(),
+                    text: "私密词条".into(),
+                    condition: None,
+                    replace: false,
+                }],
+            }),
+        };
+        session
+            .finish_reply_with_memory(context.id, Ok(result), |_| Feedback {
+                saved: Vec::new(),
+                error: error.map(str::to_owned),
+            })
+            .unwrap();
+    }
+    let path = std::fs::read_dir(logs_directory)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let logs = std::fs::read_to_string(path).unwrap();
+    assert!(!logs.contains("私密词条"));
+    assert!(!logs.contains("私密主题"));
+    let commits: Vec<Value> = logs
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["type"] == "memory_commit")
+        .map(|event| event["data"].clone())
+        .collect();
+    assert_eq!(
+        json!(commits),
+        json!([
+            {"status":"no_changes","stagedCount":1,"savedCount":0},
+            {"status":"failed","stagedCount":1,"savedCount":0,"error":"无法保存助手记忆：Permission denied"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
+    use crate::assistant::memory::{
+        policy::TOOL_NAME, turn::Capture, Evidence, Snapshot, Source, Store,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap(),
+    ))
+    .unwrap();
+    let sweet = "我爱吃甜的";
+    let spicy = "如果最近问你一些问题和美食相关，辣的也要着重推荐";
+    let authored = format!("{sweet}。{spicy}");
+    let recommendation = "近期美食推荐也着重考虑辣味";
+    let condition = "近期美食推荐";
+    let server = thread::spawn(move || {
+        let proposal = |evidence| {
+            json!({
+                "action":"new", "topic":"辣味推荐偏好", "text":recommendation,
+                "condition":condition, "evidence":evidence, "scope":"global",
+            })
+        };
+        let tool_call = |id, proposals| {
+            json!({"tool_calls":[{
+                "index":0, "id":id, "type":"function",
+                "function":{"name":TOOL_NAME, "arguments":json!({"proposals":proposals}).to_string()},
+            }]})
+        };
+        let tool_result = |body: &Value| {
+            let messages = body["messages"].as_array().unwrap();
+            serde_json::from_str::<Value>(messages.last().unwrap()["content"].as_str().unwrap())
+                .unwrap()
+        };
+
+        let (socket, request) = recv_request(&listener);
+        reply(
+            socket,
+            tool_call(
+                "propose_preferences",
+                vec![
+                    json!({"action":"new", "topic":"甜味偏好", "text":"用户爱吃甜食", "evidence":sweet}),
+                    proposal("用户最近喜欢吃辣"),
+                ],
+            ),
+            "tool_calls",
+        );
+
+        let (socket, body) = recv_request(&listener);
+        let rejected = tool_result(&body);
+        reply(
+            socket,
+            tool_call("correct_evidence", vec![proposal(spicy)]),
+            "tool_calls",
+        );
+
+        let (socket, body) = recv_request(&listener);
+        let corrected = tool_result(&body);
+        reply(socket, json!({"content":"好的"}), "stop");
+
+        assert_eq!(rejected["staged"], 1);
+        assert_eq!(
+            rejected["rejections"],
+            json!([{"proposalIndex":1,"reason":"evidence_not_found"}])
+        );
+        let system = request["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("有明确后续用途的近期偏好"));
+        let hint = rejected["evidenceRetryHint"].as_str().unwrap();
+        assert!(hint.contains("本轮用户原话"));
+        assert!(hint.contains("只重试"));
+        assert_eq!(corrected, json!({"staged":1}));
+    });
+
+    let mut session = Session::default();
+    let mut context = session
+        .begin_reply(authored.clone(), "提示".into())
+        .unwrap();
+    context.memory = Capture::prepare(
+        Snapshot::default(),
+        authored.clone(),
+        &authored,
+        &[],
+        12_000,
+    );
+    let result = complete_turn(&client, "sk-test", context, |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("memory.json");
+    let store = Store::open(path.clone()).unwrap();
+    let staged = result.memory.unwrap();
+    let saved = store
+        .apply(
+            staged.drafts,
+            Evidence {
+                source: Source::Auto,
+                key: "food-preferences".into(),
+            },
+            staged.revision,
+        )
+        .unwrap();
+    assert_eq!(saved.saved.len(), 2);
+    let stored = Store::open(path).unwrap().snapshot().unwrap();
+    let spicy_topic = stored
+        .topics
+        .iter()
+        .find(|topic| topic.title == "辣味推荐偏好")
+        .unwrap();
+    assert_eq!(spicy_topic.condition.as_deref(), Some(condition));
+    assert_eq!(spicy_topic.candidates[0].text, recommendation);
+    assert!(stored.topics.iter().any(|topic| topic.title == "甜味偏好"));
+}
+
+#[test]
+fn memory_cannot_commit_after_the_original_reply_was_cancelled() {
+    let mut session = Session::default();
+    let context = session.begin_reply("旧对话".into(), "提示".into()).unwrap();
+    session.cancel_reply();
+    let result = TurnResult {
+        messages: Vec::new(),
+        total_tokens: None,
+        used_skills: Vec::new(),
+        has_attachment_reference: false,
+        memory: Some(crate::assistant::memory::turn::Staged {
+            revision: 0,
+            drafts: Vec::new(),
+        }),
+    };
+    assert!(session
+        .finish_reply_with_memory(context.id, Ok(result), |_| {
+            panic!("cancelled turn committed memory")
+        })
+        .is_err());
+}
+
 async fn execute_tool_with_callbacks<P, F, Fut>(
     call: &ToolCall,
     cancel: &CancellationToken,

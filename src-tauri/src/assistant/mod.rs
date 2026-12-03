@@ -3,6 +3,7 @@ mod attachment_edit;
 mod attachments;
 pub(crate) mod desktop;
 mod execution;
+pub(crate) mod memory;
 mod permissions;
 mod preferences;
 mod session;

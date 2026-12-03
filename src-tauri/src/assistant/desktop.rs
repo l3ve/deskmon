@@ -1,6 +1,7 @@
 use super::{
     attachment_edit::{ConflictDecision, EditModel, TurnEdits},
     attachments::{self, AddedAttachments, DraftFailure, DraftPart, DropPreflight},
+    memory::desktop as memory,
     permissions::{ApprovalDecision, PermissionRequest},
     session::{KeyStatus, PermissionSnapshot, Session, Snapshot},
     skills::{desktop as skill_desktop, SkillRegistry, TurnSkills},
@@ -133,7 +134,7 @@ pub(super) fn require_window(window: &WebviewWindow, label: &str) -> Result<(), 
     Ok(())
 }
 
-fn with_state<T>(app: &AppHandle, f: impl FnOnce(&Session) -> T) -> Result<T, String> {
+pub(super) fn with_state<T>(app: &AppHandle, f: impl FnOnce(&Session) -> T) -> Result<T, String> {
     let shared = app.state::<Assistant>();
     let state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
     Ok(f(&state))
@@ -326,8 +327,10 @@ pub(crate) fn assistant_open_settings(window: WebviewWindow) -> Result<(), Strin
 #[tauri::command]
 pub(crate) fn assistant_reset(window: WebviewWindow) -> Result<(), String> {
     require_window(&window, WINDOW)?;
-    update(window.app_handle(), |state| {
+    let app = window.app_handle();
+    update(app, |state| {
         state.reset_chat();
+        memory::clear_pending(app);
         Ok(())
     })
 }
@@ -474,8 +477,21 @@ pub(crate) async fn assistant_send(
     let app = window.app_handle().clone();
     let system_prompt = assistant_system_prompt(&app)?;
     let client = Arc::new(model_preferences(&app)?.chat_model()?);
-    let (scope, history_bytes) =
-        with_state(&app, |state| (state.scope_id(), state.history_bytes()))?;
+    let authored = parts
+        .iter()
+        .filter_map(|part| match part {
+            DraftPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (scope, history_bytes, recent) = with_state(&app, |state| {
+        (
+            state.scope_id(),
+            state.history_bytes(),
+            state.recent_memory_context(usize::MAX),
+        )
+    })?;
     let supports_images = client.supports_attachment_images();
     let budget = client
         .attachment_text_budget_bytes()
@@ -503,6 +519,9 @@ pub(crate) async fn assistant_send(
         .await
         .map_err(|failure| attachment_failure(&app, scope, failure))?;
     let remaining = attachment_budget.saturating_sub(loaded.prompt.len());
+    let memory = memory::prepare(&app, authored, &loaded.reference, &recent, remaining);
+    let remaining =
+        remaining.saturating_sub(memory.as_ref().map_or(0, |memory| memory.prompt().len()));
     let registry = skill_desktop::registry(&app)?;
     let (mut skills, catalog_bytes) = tauri::async_runtime::spawn_blocking(move || {
         let mut skills = skills;
@@ -524,7 +543,9 @@ pub(crate) async fn assistant_send(
         let mut context = state.begin_reply(loaded.display, system_prompt)?;
         state.attachments.mark_sent(&items);
         context.skills = skills;
+        context.memory = memory;
         if !items.is_empty() {
+            state.set_latest_memory_context(loaded.reference.clone());
             context.user_reference = Some(loaded.reference);
             context.user_content = Some(if images.is_empty() {
                 ChatMessage::User(loaded.prompt)
@@ -594,10 +615,15 @@ async fn run_reply(
         },
     )
     .await;
-    let _ = update(app, |state| state.finish_reply(id, result));
+    let _ = update(app, |state| {
+        state.finish_reply_with_memory(id, result, |staged| memory::commit_turn(app, id, staged))
+    });
 }
 
-async fn read_required_key(app: &AppHandle, provider: &Provider) -> Result<String, String> {
+pub(super) async fn read_required_key(
+    app: &AppHandle,
+    provider: &Provider,
+) -> Result<String, String> {
     let key_app = app.clone();
     let provider = provider.clone();
     tauri::async_runtime::spawn_blocking(move || {

@@ -4,6 +4,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
 import { DraftComposer } from "./composer";
 import { attachmentIds, prepareDraft, type DraftPart } from "./draft";
+import { AssistantMemory } from "./memory";
+import type { MemoryFeedback } from "./memory-state";
 import { listSkills, SKILLS_CHANGED_EVENT } from "./skills";
 import "./styles.css";
 import { sessionPermissionDescription, type PermissionLevel, type SessionPermissionGrant } from "./permissions";
@@ -14,6 +16,7 @@ interface Message {
   totalTokens?: number | null;
   usedSkills?: string[];
   completed?: boolean;
+  memoryFeedback?: MemoryFeedback | null;
 }
 
 interface Snapshot {
@@ -83,6 +86,7 @@ class AssistantController {
   private readonly keyPrompt = element("section", "assistant-key-prompt");
   private readonly keyCopy = element("p", "");
   private readonly messages = element("section", "assistant-messages");
+  private readonly memory = new AssistantMemory(this.messages, () => this.snapshot);
   private readonly approval = element("section", "assistant-approval");
   private readonly conflict = element("section", "assistant-approval");
   private readonly emptyState = element("p", "assistant-empty");
@@ -107,7 +111,9 @@ class AssistantController {
     const mark = element("span", "settings-app-mark");
     mark.setAttribute("aria-hidden", "true");
     title.append(mark, element("h1", "", "AI 对话"));
-    header.append(title, this.reset);
+    const headerActions = element("div", "assistant-actions");
+    headerActions.append(this.memory.selectionButton, this.memory.openButton, this.reset);
+    header.append(title, headerActions);
 
     this.keyPrompt.append(this.keyCopy, this.openSettings);
     this.error.setAttribute("role", "alert");
@@ -121,7 +127,7 @@ class AssistantController {
     this.approval.setAttribute("aria-label", "工具操作授权");
     this.conflict.hidden = true;
     this.conflict.setAttribute("aria-label", "附件修改冲突");
-    this.stream.append(this.emptyState, this.messages, this.approval, this.conflict, this.replyStatus);
+    this.stream.append(this.emptyState, this.messages, this.memory.manualFeedback, this.approval, this.conflict, this.replyStatus);
     const workspace = element("section", "assistant-workspace");
     this.sessionPermissions.append(this.sessionSummary, this.sessionList);
     workspace.append(this.keyPrompt, this.sessionPermissions, this.stream, this.shelf.root);
@@ -140,7 +146,7 @@ class AssistantController {
     composerBar.append(composerHints, composerActions);
     this.composer.append(this.error, this.editor.root, composerBar);
     shell.append(header, workspace, this.composer);
-    root.append(shell);
+    root.append(shell, this.memory.dialog);
 
     this.composer.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -247,6 +253,7 @@ class AssistantController {
     const scopeChanged = previous && previous.scopeId !== snapshot.scopeId;
     this.snapshot = snapshot;
     if (scopeChanged) {
+      this.memory.resetChat();
       this.attachments = [];
       this.pendingAttachmentItems.clear();
       this.removingAttachments.clear();
@@ -574,6 +581,7 @@ class AssistantController {
           element("p", "assistant-message-author"),
           element("p", "assistant-message-text"),
           element("p", "assistant-message-usage"),
+          element("div", "assistant-memory-message-feedback"),
         );
         this.messages.append(article);
       }
@@ -588,6 +596,7 @@ class AssistantController {
       const skills = message.usedSkills?.length ? ` · Skill：${message.usedSkills.join("、")}` : "";
       setText(usage, tokenUsage + skills);
       usage.hidden = !showUsage;
+      this.memory.renderFeedback(article.children[3] as HTMLElement, message.memoryFeedback);
       (article as HTMLElement).hidden = !message.text && !showUsage;
     });
   }

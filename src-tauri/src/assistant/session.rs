@@ -3,6 +3,7 @@ use super::{
     attachment_edit::{ConflictCard, ConflictDecision, Conflicts},
     attachments::{Attachment, Shelf},
     execution,
+    memory::turn::{Feedback as MemoryFeedback, Staged as StagedMemory},
     permissions::{
         ApprovalDecision, Authorization, FileAccess, PermissionRequest, Permissions, SessionGrant,
         ToolPermissions,
@@ -45,6 +46,10 @@ struct Message {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     used_skills: Vec<String>,
     completed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_feedback: Option<MemoryFeedback>,
+    #[serde(skip)]
+    memory_context: Option<String>,
 }
 
 struct Reply {
@@ -180,6 +185,8 @@ impl Session {
             total_tokens: None,
             used_skills: Vec::new(),
             completed: false,
+            memory_feedback: None,
+            memory_context: None,
         });
         self.error = None;
         self.reply = Some(Reply {
@@ -202,6 +209,7 @@ impl Session {
             cancel,
             user_content: None,
             user_reference: None,
+            memory: None,
             skills: Default::default(),
             has_attachment_history: self
                 .history
@@ -216,6 +224,67 @@ impl Session {
 
     pub(super) fn history_bytes(&self) -> usize {
         message_bytes(self.history.iter().flat_map(|turn| &turn.messages))
+    }
+
+    pub(super) fn recent_memory_context(&self, before: usize) -> Vec<String> {
+        let mut recent: Vec<_> = self.messages[..before.min(self.messages.len())]
+            .iter()
+            .rev()
+            .filter(|message| message.role == "user")
+            .take(MAX_CONTEXT_TURNS)
+            .map(|message| {
+                message
+                    .memory_context
+                    .as_ref()
+                    .unwrap_or(&message.text)
+                    .clone()
+            })
+            .collect();
+        recent.reverse();
+        recent
+    }
+
+    pub(super) fn set_latest_memory_context(&mut self, context: String) {
+        if let Some(message) = self
+            .messages
+            .last_mut()
+            .filter(|message| message.role == "user")
+        {
+            message.memory_context = Some(context);
+        }
+    }
+
+    pub(super) fn memory_selection(
+        &self,
+        scope: u64,
+        index: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<String, String> {
+        const MAX_SELECTION_UNITS: usize = 12_000;
+        let invalid = || "选中的对话内容已失效，请重新选取".to_string();
+        if scope != self.scope_id || start >= end || end - start > MAX_SELECTION_UNITS {
+            return Err(invalid());
+        }
+        let message = self.messages.get(index).ok_or_else(invalid)?;
+        if message.role == "assistant" && !message.completed {
+            return Err("请在回复完成后选取".into());
+        }
+        let length = end - start;
+        let selected: Vec<_> = message
+            .text
+            .encode_utf16()
+            .skip(start)
+            .take(length)
+            .collect();
+        if selected.len() != length {
+            return Err(invalid());
+        }
+        let selected = String::from_utf16(&selected).map_err(|_| invalid())?;
+        if selected.trim().is_empty() {
+            return Err("请先选取要记住的文字".into());
+        }
+        Ok(selected)
     }
 
     fn active_reply(&mut self, id: u64) -> Result<&mut Reply, String> {
@@ -267,6 +336,8 @@ impl Session {
                 total_tokens: None,
                 used_skills: Vec::new(),
                 completed: false,
+                memory_feedback: None,
+                memory_context: None,
             });
             self.active_reply(id)?.display_index = Some(index);
         }
@@ -348,10 +419,20 @@ impl Session {
         self.permissions.authorize(turn, request, settings)
     }
 
+    #[cfg(test)]
     pub(super) fn finish_reply(
         &mut self,
         id: u64,
         result: Result<TurnResult, String>,
+    ) -> Result<(), String> {
+        self.finish_reply_with_memory(id, result, |_| panic!("test must check memory commit"))
+    }
+
+    pub(super) fn finish_reply_with_memory(
+        &mut self,
+        id: u64,
+        result: Result<TurnResult, String>,
+        commit_memory: impl FnOnce(StagedMemory) -> MemoryFeedback,
     ) -> Result<(), String> {
         let display_index = self.active_reply(id)?.display_index;
         self.reply = None;
@@ -361,9 +442,32 @@ impl Session {
         }
         match result {
             Ok(turn) => {
+                let trace = self.trace_scope().turn(id);
+                let feedback = turn.memory.map(|staged| {
+                    let staged_count = staged.drafts.len();
+                    let feedback = commit_memory(staged);
+                    trace.record("memory_commit", || {
+                        let status = match (feedback.error.is_some(), feedback.saved.is_empty()) {
+                            (true, _) => "failed",
+                            (false, true) => "no_changes",
+                            (false, false) => "saved",
+                        };
+                        let mut data = json!({
+                            "status": status,
+                            "stagedCount": staged_count,
+                            "savedCount": feedback.saved.len(),
+                        });
+                        if let Some(error) = &feedback.error {
+                            data["error"] = json!(error);
+                        }
+                        data
+                    });
+                    feedback
+                });
                 if let Some(index) = display_index {
                     self.messages[index].total_tokens = turn.total_tokens;
                     self.messages[index].used_skills = turn.used_skills;
+                    self.messages[index].memory_feedback = feedback;
                 }
                 self.history.push(HistoryTurn {
                     messages: turn.messages,
@@ -372,9 +476,7 @@ impl Session {
                 if self.history.len() > MAX_CONTEXT_TURNS {
                     self.history.remove(0);
                 }
-                self.trace_scope()
-                    .turn(id)
-                    .record("turn_completed", || json!({}));
+                trace.record("turn_completed", || json!({}));
             }
             Err(error) => self.error = Some(error),
         }

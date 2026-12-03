@@ -196,6 +196,7 @@ impl TurnEdits {
                 model.key,
                 &messages,
                 &tools,
+                None,
                 cancel,
                 |_: &str| {},
             )

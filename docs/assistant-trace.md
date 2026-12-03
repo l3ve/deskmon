@@ -26,6 +26,24 @@ jq -c 'select(.type == "llm_request") | {turnId, requestId, body: .data.body}' /
 
 开启后，对话内容、模型请求和流式回复会保存在本机。模型调用 `read_file` 后，回传的文件正文会出现在下一条 `llm_request` 的 `role: "tool"` 消息中。应用读取的模型服务 API Key 与 HTTP 认证头会从日志数据中排除。
 
+助手记忆区和记忆工具的原始参数、证据、工具结果继续脱敏。`memoryContextBytes` 表示请求中省略的记忆区大小，`memoryToolCallCount` 与 `redactedToolDeltas` 分别记录记忆工具调用和脱敏的流片段数量。普通消息和其他工具仍按对话日志的原有规则记录。
+
+排查自动记忆时，通过同一个 `turnId` 查看下列事件。
+
+| 事件 | 如何判断 |
+| --- | --- |
+| `llm_request` / `llm_response` | 在请求的 `body.tools` 中查看是否提供 `propose_memory`。响应的 `memoryToolCallCount` 缺省表示未调用。 |
+| `memory_proposal_validation` | `toolCallId` 对应模型调用。每条提案记录 `action` 和 `rejection`，顺序与模型提交一致。`new` 记录模型提交的 `topic`，`reaffirm` 记录引用的 `candidateId`。`rejection` 为 `null` 表示已暂存。无法解析整批提案时记录 `error` 类别。 |
+| `memory_commit` | 提交已暂存的提案时记录 `stagedCount`、`savedCount` 和 `status`。`saved` 表示有词条入库，`no_changes` 表示提交未产生新记录，`failed` 会附上本地提交错误。取消或模型回复失败可以对照 `cancel_requested`、`turn_cancelled` 或 `turn_error`。 |
+
+`evidence_not_found` 表示本轮用户文本中找不到引用。`invalid_topic_reference` 表示主题 ID 不存在或作用域、适用条件不匹配。`invalid_candidate_reference` 表示词条 ID 不存在或已撤销。`candidate_reference_requires_reaffirmation` 表示模型在 `new` 操作中提供了用于重申的词条 ID。旧版日志中的 `topic_mismatch`、`content_mismatch` 和 `missing_durability_signal` 来自当时的本地语义校验。诊断事件只写入开启日志后的本机文件，既有日志保留写入时的字段。
+
+模型会在工具结果中收到被拒提案的序号和原因。证据找不到、为空或过长时，结果附带重新摘录本轮原话的提示。模型重提时，同一轮会出现另一条 `memory_proposal_validation`。完整工具结果继续按原规则脱敏。
+
+```sh
+jq -c 'select(.type == "memory_proposal_validation" or .type == "memory_commit") | {turnId, type, data}' /path/to/conversation.jsonl
+```
+
 ## 旧版文件夹整理日志
 
 旧版有整理目录功能。在旧日志里，可以用 `data.tool_call_id` 关联 `tool_call` 和 `tool_result`。下一条请求的 `data.body.messages` 会包含上一条工具调用和对应的 `role: "tool"` 消息。预览、用户确认、移动和撤销也记录在产生方案的对话文件里。

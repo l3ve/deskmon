@@ -1,0 +1,109 @@
+pub(crate) mod desktop;
+pub(crate) mod policy;
+mod store;
+pub(in crate::assistant) mod turn;
+
+#[cfg(test)]
+mod tests;
+
+use serde::{Deserialize, Serialize};
+
+pub(crate) use store::Store;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum Scope {
+    Global,
+    Project {
+        id: u64,
+        name: String,
+        path: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum ScopeTarget {
+    Global,
+    Project { id: u64 },
+    NewProject { name: String, path: Option<String> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Source {
+    Auto,
+    Manual,
+    Edited,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Draft {
+    pub(crate) scope: ScopeTarget,
+    pub(crate) topic: String,
+    pub(crate) condition: Option<String>,
+    pub(crate) text: String,
+    pub(crate) replace: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Evidence {
+    pub(crate) source: Source,
+    pub(crate) key: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Snapshot {
+    pub(crate) revision: u64,
+    pub(crate) scopes: Vec<Scope>,
+    pub(crate) topics: Vec<TopicView>,
+    pub(crate) can_undo: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TopicView {
+    pub(crate) id: u64,
+    pub(crate) scope: Scope,
+    pub(crate) title: String,
+    pub(crate) condition: Option<String>,
+    pub(crate) candidates: Vec<CandidateView>,
+    pub(crate) revoked: Vec<CandidateView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CandidateView {
+    pub(crate) id: u64,
+    pub(crate) text: String,
+    pub(crate) confidence: u8,
+    pub(crate) available: bool,
+    pub(crate) updated_at: u64,
+    pub(crate) source: Source,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedEntry {
+    pub(crate) topic_id: u64,
+    pub(crate) candidate_id: u64,
+    pub(crate) text: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ApplyResult {
+    pub(crate) saved: Vec<SavedEntry>,
+    pub(crate) snapshot: Snapshot,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(crate) enum Action {
+    Replace { id: u64, text: String },
+    Confidence { id: u64, value: u8 },
+    Move { id: u64, scope: ScopeTarget },
+    MoveReplace { id: u64, scope: ScopeTarget },
+    Delete { id: u64 },
+    Undo,
+}

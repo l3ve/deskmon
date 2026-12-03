@@ -28,6 +28,7 @@ pub fn run() {
         ))
         .manage(screenshot::shortcut::ScreenshotShortcut::default())
         .manage(assistant::Assistant::default())
+        .manage(assistant::memory::desktop::Runtime::default())
         .manage(countdown::desktop::CountdownDesktop::default())
         .manage(pet::PetDesktop::default())
         .manage(menus::Menus::default())
@@ -63,6 +64,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             assistant::desktop::assistant_snapshot,
+            assistant::memory::desktop::assistant_memory_snapshot,
+            assistant::memory::desktop::assistant_memory_mutate,
+            assistant::memory::desktop::assistant_memory_summarize,
+            assistant::memory::desktop::assistant_memory_cancel_summarize,
+            assistant::memory::desktop::assistant_memory_resolve,
             assistant::skills::desktop::assistant_list_skills,
             assistant::skills::desktop::assistant_import_skill,
             assistant::skills::desktop::assistant_set_skill_enabled,
