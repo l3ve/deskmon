@@ -26,7 +26,7 @@
 - `src-tauri/src/platform/`: 通用主线程调度、快捷键注册标识、窗口前置、对话框、剪贴板基础操作和应用数据原子替换。
 - `src-tauri/src/assistant/`: `session.rs` 管会话和最近完整轮次，`turn.rs` 管模型与工具编排，`desktop.rs` 管窗口、命令和事件发布，`preferences.rs` 定义助手配置。
 - `src-tauri/src/assistant/skills/` 管本地 Skill 登记、目录验证、按轮加载和管理命令。
-- `src-tauri/src/assistant/memory/` 管助手记忆。采集、作用域与检索规则从 `policy.rs` 接入，`store.rs` 拥有计分、删除、撤销与本机原子写入，`desktop.rs` 编排手动总结和管理命令。
+- `src-tauri/src/assistant/memory/` 管个性记忆。采集、作用域与检索规则从 `policy.rs` 接入，`store.rs` 拥有计分、删除、撤销与本机原子写入，`desktop.rs` 编排手动总结和管理命令。
 - `src-tauri/src/assistant/tools/bash.rs` 管 Bash 工具参数与授权声明，`platform/bash/` 管 macOS 沙箱和进程生命周期。
 - `src-tauri/src/assistant/attachments.rs` 管结构化草稿、会话附件引用、元数据预检和发送时读取；`attachment_edit.rs` 管写回附件的冲突和同一授权下重试。
 - `src-tauri/src/model/mod.rs`: AI 对话与截图识别的模型路由、适配器接口及统一消息和工具类型。
@@ -62,7 +62,8 @@
 - `docs/prds/014-screenshot-ai-text-extraction.md`: 截图文字识别、无损上传、完整原文复制、通知预览和取消规则。
 - `docs/prds/015-ai-conversation-attachments.md`: 对话附件的最终需求，包含光标引用、附件栏、发送时读取、单次授权、跨轮来源和写回冲突，补充 013。
 - `docs/prds/016-ai-skills-and-bash.md`: 本地 Skill 登记、自动匹配与 `@` 调用、通用 Bash 和全局 3 级权限需求。
-- `docs/prds/017-ai-assistant-memory.md`: 助手记忆的证据判定、作用域、候选计分、提示词组装和管理需求。
+- `docs/prds/017-ai-assistant-memory.md`: 个性记忆的证据判定、作用域、候选计分、提示词组装和管理需求。
+- `docs/designs/agent-preferences.md`: Agent 标签页、共用模型服务和个性记忆入口的设计决策。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
 - `.ai/logs/`: 按日期保存工程日志；历史日志保持原貌。
@@ -78,6 +79,7 @@
 
 - `src-tauri/src` 中有子模块的模块使用目录内的 `mod.rs` 作为入口，单文件模块使用同名 `.rs` 文件。
 - 各功能模块定义自己的配置类型、默认值和校验，`settings/` 负责组装、持久化和迁移。设置文件继续使用原有字段，功能模块经对应的偏好接口读写。
+- 偏好设置默认打开「通用」；Agent 专属配置集中在「Agent」标签页。对话和截图文字识别共用的 API Key 归入「通用 → 模型服务」，AI 对话缺 Key 时直接聚焦该输入框。
 - Deskmon 整体使用 MIT License 发布；Node 与 Rust 包元数据统一使用 SPDX 标识 `MIT`。
 - 左键单击宠物不触发操作；右键打开宠物小菜单。
 - 鼠标悬停在宠物上时，自主移动暂停，但动画和计时器继续。
@@ -153,12 +155,12 @@
 - 覆盖安装 `/Applications/Deskmon.app` 时直接替换旧版本，不创建 `Deskmon.app.codex-backup-*` 备份，避免长期留下冗余 App。
 - 截图覆盖层中的 `[hidden]` 需要专用 CSS 强制 `display: none`，避免工具栏的 `display: grid` 覆盖 HTML 隐藏属性。
 - 截图工具栏初始隐藏；有效选区完成后按下方优先、上方兜底定位，正常选区与工具栏之间保持 8px 间距。
-- MCP 试验优先作为开发期本地 stdio server，暴露 repo 状态、日志、PRD 和 QA 动作。试验涉及剪贴板或笔记本内容时默认只读或显式确认。助手记忆作为独立的 AI 对话功能按 PRD 017 实现。
+- MCP 试验优先作为开发期本地 stdio server，暴露 repo 状态、日志、PRD 和 QA 动作。试验涉及剪贴板或笔记本内容时默认只读或显式确认。个性记忆作为独立的 AI 对话功能按 PRD 017 实现。
 - AI 对话默认接入 DeepSeek，也可以配置 HTTPS Chat Completions 端点。对话和截图各有独立模型名。DeepSeek 继续使用旧钥匙串条目，兼容服务凭据按完整规范化端点隔离。
 - 模型服务接入通过 `ModelAdapter` 实现对话和截图转写，在模型配置入口注册。对话历史使用 `ChatMessage`，具体协议的消息编解码由适配器处理。
 - 每次对话模型请求发送完整工具定义。工具调用和结果作为对话轮次的一部分保存，并按调用 ID 成对回传。
 - System Prompt 在 AI 偏好设置编辑并保存到 settings.json，保存后下一轮生效。本轮发送时固定提示词供全部工具往返使用。缺失字段及恢复默认使用 `model/mod.rs` 的默认提示词。
-- 助手记忆在显式附件与 Skill 分配容量后，按存储顺序将预算内所有可用主题整组加入提示词，作用域和条件交由模型解释。自动提案仅在本轮成功后写入，记忆工具载荷退出后续历史。日志 `memoryContextBytes` 同时包含自动采集指令，验证具体词条是否注入要检查组装后的提示词，并用空历史隔离会话内回忆。
+- 个性记忆在显式附件与 Skill 分配容量后，按存储顺序将预算内所有可用主题整组加入提示词，作用域和条件交由模型解释。自动提案仅在本轮成功后写入，记忆工具载荷退出后续历史。日志 `memoryContextBytes` 同时包含自动采集指令，验证具体词条是否注入要检查组装后的提示词，并用空历史隔离会话内回忆。
 - 自动记忆由模型判断长期性和原意、生成主题与词条。程序按本轮用户原话、字段、凭据、作用域和已有主题 ID 校验；有效 ID 沿用同作用域和条件下的现有主题，明确替换单独核对用户的更正依据。
 - 自动提案 `reaffirm` 以候选 ID 和本轮原话为依据，沿用已提交的主题、条件与词条内容。`new` 仅描述本轮新增的独立事实或新值。已提交快照的版本约束贯穿暂存到写入，继续由存储处理同轮去重与冲突。
 - 有明确后续用途的近期偏好可入库，保留时间和适用场景，由模型结合更新时间使用。记忆工具按提案序号反馈拒绝原因，证据错误可由模型重新摘录本轮原话重试，完整工具载荷继续脱敏。

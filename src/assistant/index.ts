@@ -101,7 +101,7 @@ class AssistantController {
   private readonly send = action("发送", "assistant-primary");
   private readonly stopReply = action("停止回复");
   private readonly reset = action("新建对话");
-  private readonly openSettings = action("打开偏好设置");
+  private readonly openSettings = action("打开模型服务设置");
 
   constructor(root: HTMLElement) {
     root.className = "assistant-root";
@@ -407,7 +407,7 @@ class AssistantController {
   private render(): void {
     const snapshot = this.snapshot;
     this.keyPrompt.hidden = !snapshot || snapshot.keyConfigured;
-    setText(this.keyCopy, `先在偏好设置里配置 ${this.providerName()} API Key。`);
+    setText(this.keyCopy, `先在偏好设置的「模型服务」里配置 ${this.providerName()} API Key。`);
     this.emptyState.hidden = Boolean(snapshot && (!snapshot.keyConfigured || snapshot.messages.length));
     setText(this.emptyState, snapshot ? "输入消息开始对话。" : "正在读取对话…");
     const reply = snapshot?.attachmentConflict ? "等待处理附件修改冲突…"

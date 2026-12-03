@@ -14,7 +14,7 @@ use crate::{
     platform::{dialogs::pick_folder, show_window_in_front},
     settings::{
         model_preferences,
-        window::{open_settings_window_at, WINDOW as SETTINGS_WINDOW},
+        window::{open_model_service_settings, WINDOW as SETTINGS_WINDOW},
         PreferencesState,
     },
 };
@@ -318,10 +318,7 @@ pub(crate) async fn assistant_snapshot(window: WebviewWindow) -> Result<Snapshot
 #[tauri::command]
 pub(crate) fn assistant_open_settings(window: WebviewWindow) -> Result<(), String> {
     require_window(&window, WINDOW)?;
-    let app = window.app_handle();
-    open_settings_window_at(app.clone(), "index.html#settings?assistant")?;
-    let _ = app.emit_to(SETTINGS_WINDOW, "deskmon-settings-open-assistant", ());
-    Ok(())
+    open_model_service_settings(window.app_handle().clone())
 }
 
 #[tauri::command]

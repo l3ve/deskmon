@@ -284,7 +284,7 @@ fn memory_commit_trace_distinguishes_no_changes_and_write_failure() {
     session
         .trace()
         .configure(Some(logs_directory.clone()), true);
-    for error in [None, Some("无法保存助手记忆：Permission denied")] {
+    for error in [None, Some("无法保存个性记忆：Permission denied")] {
         let context = session
             .begin_reply("记忆提交测试".into(), "提示".into())
             .unwrap();
@@ -330,7 +330,7 @@ fn memory_commit_trace_distinguishes_no_changes_and_write_failure() {
         json!(commits),
         json!([
             {"status":"no_changes","stagedCount":1,"savedCount":0},
-            {"status":"failed","stagedCount":1,"savedCount":0,"error":"无法保存助手记忆：Permission denied"}
+            {"status":"failed","stagedCount":1,"savedCount":0,"error":"无法保存个性记忆：Permission denied"}
         ])
     );
 }

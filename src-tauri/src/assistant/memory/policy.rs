@@ -40,7 +40,7 @@ const SHARED_RULES: &str = concat!(
 );
 
 pub(crate) const AUTO_RULES: &str = concat!(
-    "\n\n## 助手记忆的自动采集\n",
+    "\n\n## 个性记忆的自动采集\n",
     "由你判断本轮用户本人新写的内容是否值得在后续对话复用；evidence 必须逐字引用本轮原文，",
     "topic 和 text 可以用准确的近义表达，保留原意、肯否与适用条件，不补原话未支持的事实。",
     "当前居住城市等一般个人背景可以记，即使没有要求记住或说出‘长期’，也不必与任务相关。",
@@ -169,7 +169,7 @@ pub(crate) fn definition() -> ToolDefinition {
         json!({"type":"string", "maxLength":MAX_EVIDENCE, "description":"逐字引用本轮用户原话"});
     ToolDefinition {
         name: TOOL_NAME,
-        description: "暂存本轮用户的助手记忆。重申同一候选用 reaffirm，新的独立事实或值用 new。",
+        description: "暂存本轮用户的个性记忆。重申同一候选用 reaffirm，新的独立事实或值用 new。",
         parameters: json!({
             "type": "object",
             "properties": {

@@ -144,13 +144,13 @@ impl Store {
         expected_revision: u64,
     ) -> Result<ApplyResult, String> {
         if evidence.source == Source::Edited {
-            return Err("编辑助手记忆需要使用管理入口".into());
+            return Err("编辑个性记忆需要使用管理入口".into());
         }
         if drafts.len() > MAX_BATCH_ENTRIES
             || evidence.key.is_empty()
             || evidence.key.len() > MAX_EVIDENCE_KEY_BYTES
         {
-            return Err("助手记忆提交超出允许范围".into());
+            return Err("个性记忆提交超出允许范围".into());
         }
         let mut state = self.lock()?;
         if let Some(receipt) = state
@@ -246,7 +246,7 @@ impl Store {
                     .undo
                     .as_ref()
                     .filter(|deletion| deletion.can_restore(&next))
-                    .ok_or("这次删除已无法撤销，请刷新助手记忆")?;
+                    .ok_or("这次删除已无法撤销，请刷新个性记忆")?;
                 undo.restore(&mut next);
                 self.commit(&mut state, next)?;
                 state.undo = None;
@@ -269,7 +269,7 @@ impl Store {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>, String> {
-        self.state.lock().map_err(|_| "助手记忆暂时不可用".into())
+        self.state.lock().map_err(|_| "个性记忆暂时不可用".into())
     }
 
     fn commit(&self, current: &mut State, mut next: Database) -> Result<(), String> {
@@ -306,7 +306,7 @@ impl Database {
         if self.revision == expected {
             Ok(())
         } else {
-            Err("助手记忆已更新，请刷新后重试".into())
+            Err("个性记忆已更新，请刷新后重试".into())
         }
     }
 
@@ -426,7 +426,7 @@ impl Database {
                     .position(|candidate| candidate.id == id)
                     .map(|candidate_index| (topic_index, candidate_index))
             })
-            .ok_or_else(|| "这条助手记忆已不可用".into())
+            .ok_or_else(|| "这条个性记忆已不可用".into())
     }
 
     fn saved_entries(&self, ids: &[u64]) -> Vec<SavedEntry> {
@@ -751,7 +751,7 @@ fn unambiguous_proposal(mut proposals: Vec<Proposal>) -> Option<Proposal> {
 fn manual_claim(selection: &str, group: &GroupKey, text: &str) -> Result<String, String> {
     // Fingerprinting keeps deleted memory text out of receipts.
     let parts = serde_json::to_vec(&(selection, group, folded(text)))
-        .map_err(|_| "无法编码助手记忆的手动确认".to_string())?;
+        .map_err(|_| "无法编码个性记忆的手动确认".to_string())?;
     Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(parts)))
 }
 
@@ -822,13 +822,13 @@ fn read_database(path: &Path) -> Result<Database, String> {
         Err(error) => return storage_read_error(error),
     };
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
-        return Err("助手记忆文件类型或大小无效".into());
+        return Err("个性记忆文件类型或大小无效".into());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if metadata.permissions().mode() & 0o077 != 0 {
-            return Err("助手记忆文件权限不安全".into());
+            return Err("个性记忆文件权限不安全".into());
         }
     }
     let mut data = Vec::new();
@@ -836,11 +836,11 @@ fn read_database(path: &Path) -> Result<Database, String> {
         .and_then(|file| file.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut data))
         .or_else(storage_read_error)?;
     if data.len() > MAX_FILE_BYTES {
-        return Err("助手记忆文件超出大小限制".into());
+        return Err("个性记忆文件超出大小限制".into());
     }
-    let database: Database = serde_json::from_slice(&data).map_err(|_| "助手记忆文件格式无效")?;
+    let database: Database = serde_json::from_slice(&data).map_err(|_| "个性记忆文件格式无效")?;
     if database.version != FORMAT_VERSION {
-        return Err("当前版本不支持此助手记忆文件".into());
+        return Err("当前版本不支持此个性记忆文件".into());
     }
     let project_ids: HashSet<_> = database.projects.iter().map(|project| project.id).collect();
     if project_ids.len() != database.projects.len()
@@ -849,26 +849,26 @@ fn read_database(path: &Path) -> Result<Database, String> {
             .iter()
             .any(|topic| topic.project.is_some_and(|id| !project_ids.contains(&id)))
     {
-        return Err("助手记忆文件的项目作用域无效".into());
+        return Err("个性记忆文件的项目作用域无效".into());
     }
     Ok(database)
 }
 
 fn storage_read_error<T>(error: io::Error) -> Result<T, String> {
-    Err(format!("无法读取助手记忆：{error}"))
+    Err(format!("无法读取个性记忆：{error}"))
 }
 
 fn write_database(path: &Path, database: &Database) -> Result<(), String> {
-    let data = serde_json::to_vec(database).map_err(|_| "无法编码助手记忆")?;
+    let data = serde_json::to_vec(database).map_err(|_| "无法编码个性记忆")?;
     if data.len() > MAX_FILE_BYTES {
-        return Err("助手记忆已达到存储上限".into());
+        return Err("个性记忆已达到存储上限".into());
     }
     if let Some(parent) = path
         .parent()
         .filter(|directory| !directory.as_os_str().is_empty())
     {
-        fs::create_dir_all(parent).map_err(|error| format!("无法创建助手记忆目录：{error}"))?;
+        fs::create_dir_all(parent).map_err(|error| format!("无法创建个性记忆目录：{error}"))?;
     }
     atomic_file::replace(path, Access::Private, |file| file.write_all(&data))
-        .map_err(|error| format!("无法保存助手记忆：{error}"))
+        .map_err(|error| format!("无法保存个性记忆：{error}"))
 }

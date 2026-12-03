@@ -1,6 +1,5 @@
 .settings-assistant-panel {
   flex: 0 0 auto;
-  scroll-margin-top: 2px;
 }
 
 .settings-assistant-form {
@@ -9,14 +8,8 @@
   padding: 12px 16px;
 }
 
-.settings-assistant-key-input {
-  width: 100%;
-  min-height: 32px;
-  padding: 5px 8px;
-  border: 1px solid #cbd5ca;
-  border-radius: 6px;
-  color: inherit;
-  background: #f9fbf8;
+.settings-assistant-form + .settings-assistant-form {
+  border-top: 1px solid #edf1ea;
 }
 
 .settings-assistant-prompt-input {
@@ -104,13 +97,9 @@
     color: #dfe9e2;
   }
 
-  .settings-assistant-log {
+  .settings-assistant-log,
+  .settings-assistant-form + .settings-assistant-form {
     border-top-color: #2d3931;
-  }
-
-  .settings-assistant-key-input {
-    border-color: #3b4a40;
-    background: #202821;
   }
 }
 

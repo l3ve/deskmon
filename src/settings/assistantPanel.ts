@@ -18,15 +18,6 @@ interface AssistantLogStatus {
 
 export class AssistantSettingsPanel {
   private preferences: AssistantPreferences | null = null;
-  private assistantKeyConfigured: boolean | null = null;
-  private assistantKeyBusy = false;
-  private assistantProviderName = "模型服务";
-  private readonly assistantKeyLabel = element("label", "field-label");
-  private readonly assistantKeyInput = element("input", "settings-assistant-key-input");
-  private readonly assistantKeyStatus = element("span", "cli-tool-state");
-  private readonly assistantKeyFeedback = element("p", "cli-tool-feedback");
-  private readonly assistantKeySave = element("button", "ghost-button", "保存 Key");
-  private readonly assistantKeyClear = element("button", "ghost-button", "清除 Key");
   private assistantLogStatus: AssistantLogStatus | null = null;
   private assistantLogOperation: AssistantLogOperation | null = null;
   private readonly assistantLogToggle = element("input", "");
@@ -59,6 +50,7 @@ export class AssistantSettingsPanel {
 
   async start(): Promise<void> {
     void this.skills.start();
+    void this.updateAssistantLogStatus();
     await listen<PermissionSnapshot>("deskmon-assistant-permissions", ({ payload }) => this.acceptPermissionSnapshot(payload))
       .catch(() => { /* Refresh on focus still recovers the current grants. */ });
     void this.refreshPermissionSnapshot();
@@ -75,49 +67,17 @@ export class AssistantSettingsPanel {
     this.renderAssistantPromptState();
   }
 
-  refreshConnection(): void {
-    void this.refreshAssistantKey();
-    void this.updateAssistantLogStatus();
-  }
-
   private buildAssistantPanel(): HTMLElement {
     const panel = element("section", "settings-panel settings-assistant-panel");
     panel.setAttribute("aria-labelledby", "settings-assistant-heading");
     const header = element("div", "panel-header");
     const heading = element("h2", "", "AI 对话");
     heading.id = "settings-assistant-heading";
-    header.append(heading, this.assistantKeyStatus);
-
-    const form = element("form", "settings-assistant-form");
-    const label = this.assistantKeyLabel;
-    label.htmlFor = "settings-assistant-key";
-    this.assistantKeyInput.id = label.htmlFor;
-    this.assistantKeyInput.type = "password";
-    this.assistantKeyInput.autocomplete = "off";
-    this.assistantKeyInput.spellcheck = false;
-    this.assistantKeyInput.autocapitalize = "none";
-    this.assistantKeyInput.setAttribute("aria-describedby", "settings-assistant-storage");
-    const storage = element("p", "cli-tool-description", "Key 保存在 macOS 钥匙串中。");
-    storage.id = "settings-assistant-storage";
-    const actions = element("div", "screenshot-directory-actions settings-assistant-actions");
-    this.assistantKeySave.type = "submit";
-    this.assistantKeyClear.type = "button";
-    actions.append(this.assistantKeySave, this.assistantKeyClear);
-    form.append(label, this.assistantKeyInput, storage, actions);
-    this.assistantKeyFeedback.setAttribute("role", "status");
-    this.assistantKeyFeedback.hidden = true;
+    header.append(heading);
     panel.append(
-      header, form, this.assistantKeyFeedback,
+      header,
       this.buildAssistantPromptSettings(), this.skills.element, this.buildToolPermissionSettings(), this.buildAssistantLogSettings(),
     );
-
-    this.assistantKeyInput.addEventListener("input", () => this.renderAssistantKeyState());
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      void this.updateAssistantKey(true);
-    });
-    this.assistantKeyClear.addEventListener("click", () => void this.updateAssistantKey(false));
-    this.renderAssistantKeyState();
     return panel;
   }
 
@@ -425,70 +385,5 @@ export class AssistantSettingsPanel {
   private setAssistantLogFeedback(error: string | null): void {
     this.assistantLogFeedback.textContent = error ?? "";
     this.assistantLogFeedback.hidden = !error;
-  }
-
-  focus(): void {
-    requestAnimationFrame(() => {
-      this.element.scrollIntoView({ block: "start" });
-      this.assistantKeyInput.focus({ preventScroll: true });
-    });
-  }
-
-  private async refreshAssistantKey(): Promise<void> {
-    if (this.assistantKeyBusy) return;
-    this.assistantKeyBusy = true;
-    this.renderAssistantKeyState();
-    try {
-      const status = await invoke<{ configured: boolean; providerName: string }>("assistant_key_status");
-      this.assistantKeyConfigured = status.configured;
-      this.assistantProviderName = status.providerName;
-    } catch (error) {
-      this.assistantKeyConfigured = null;
-      this.setAssistantKeyFeedback(String(error), "error");
-    } finally {
-      this.assistantKeyBusy = false;
-      this.renderAssistantKeyState();
-    }
-  }
-
-  private async updateAssistantKey(save: boolean): Promise<void> {
-    const control = save ? this.assistantKeySave : this.assistantKeyClear;
-    if (control.disabled) return;
-    this.assistantKeyBusy = true;
-    this.assistantKeyFeedback.hidden = true;
-    this.renderAssistantKeyState();
-    try {
-      if (save) {
-        await invoke<void>("assistant_save_key", { key: this.assistantKeyInput.value.trim() });
-      } else {
-        await invoke<void>("assistant_clear_key");
-      }
-      this.assistantKeyConfigured = save;
-      this.assistantKeyInput.value = "";
-      this.setAssistantKeyFeedback(`${this.assistantProviderName} API Key 已${save ? "保存" : "清除"}。`, "success");
-    } catch (error) {
-      this.setAssistantKeyFeedback(String(error), "error");
-    } finally {
-      this.assistantKeyBusy = false;
-      this.renderAssistantKeyState();
-    }
-  }
-
-  private renderAssistantKeyState(): void {
-    const configured = this.assistantKeyConfigured;
-    this.assistantKeyLabel.textContent = `${this.assistantProviderName} API Key`;
-    this.assistantKeyStatus.textContent = configured === null
-      ? (this.assistantKeyBusy ? "正在读取…" : "状态未知")
-      : configured ? "已配置" : "未配置";
-    this.assistantKeyStatus.classList.toggle("success", configured === true);
-    this.assistantKeyInput.readOnly = this.assistantKeyBusy;
-    this.assistantKeySave.disabled = this.assistantKeyBusy || !this.assistantKeyInput.value.trim();
-    this.assistantKeyClear.disabled = this.assistantKeyBusy || configured === false;
-  }
-
-  private setAssistantKeyFeedback(message: string, tone: "error" | "success"): void {
-    this.assistantKeyFeedback.className = `cli-tool-feedback ${tone}`;
-    this.assistantKeyFeedback.textContent = message;
-    this.assistantKeyFeedback.hidden = false;
   }
 }

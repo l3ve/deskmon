@@ -32,7 +32,7 @@ const SOURCES = { auto: "自动记录", manual: "手动选取", edited: "手动�
 
 export class AssistantMemory {
   readonly dialog = document.createElement("dialog");
-  readonly openButton = button("助手记忆");
+  readonly openButton = button("个性记忆");
   readonly selectionButton = button("总结并记住");
   readonly manualFeedback = element("div", "assistant-memory-manual");
   private readonly notice = element("p", "assistant-memory-notice");
@@ -58,7 +58,7 @@ export class AssistantMemory {
     this.dialog.className = "assistant-memory-dialog";
     this.dialog.setAttribute("aria-labelledby", "assistant-memory-title");
     const header = element("div", "assistant-memory-header");
-    const title = element("h2", "", "助手记忆");
+    const title = element("h2", "", "个性记忆");
     title.id = "assistant-memory-title";
     const close = button("关闭");
     close.addEventListener("click", () => this.dialog.close());

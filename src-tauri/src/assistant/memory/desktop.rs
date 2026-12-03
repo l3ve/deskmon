@@ -84,7 +84,7 @@ impl Runtime {
                 let directory = app
                     .path()
                     .app_data_dir()
-                    .map_err(|_| "无法定位助手记忆目录")?;
+                    .map_err(|_| "无法定位个性记忆目录")?;
                 Store::open(directory.join("assistant-memory.json"))
             })
             .as_ref()

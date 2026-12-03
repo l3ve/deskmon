@@ -1,6 +1,6 @@
 # AI 对话日志
 
-在 **偏好设置 → AI 对话** 开启「AI 对话日志」，再发起需要排查的对话。点「打开日志目录」在 Finder 查看文件。macOS 默认位置为 `~/Library/Logs/com.sansan.deskmon/assistant/`。开关默认关闭，关闭后停止写入，已有文件可继续查看。
+在 **偏好设置 → Agent** 开启「AI 对话日志」，再发起需要排查的对话。点「打开日志目录」在 Finder 查看文件。macOS 默认位置为 `~/Library/Logs/com.sansan.deskmon/assistant/`。开关默认关闭，关闭后停止写入，已有文件可继续查看。
 
 一个 `.jsonl` 文件对应一个对话。关窗再打开沿用同一个文件，新建对话后使用新文件。每行是一个完整 JSON 对象，便于从文件中间读取，或用脚本按事件类型筛选。
 
@@ -26,7 +26,7 @@ jq -c 'select(.type == "llm_request") | {turnId, requestId, body: .data.body}' /
 
 开启后，对话内容、模型请求和流式回复会保存在本机。模型调用 `read_file` 后，回传的文件正文会出现在下一条 `llm_request` 的 `role: "tool"` 消息中。应用读取的模型服务 API Key 与 HTTP 认证头会从日志数据中排除。
 
-助手记忆区和记忆工具的原始参数、证据、工具结果继续脱敏。`memoryContextBytes` 表示请求中省略的记忆区大小，`memoryToolCallCount` 与 `redactedToolDeltas` 分别记录记忆工具调用和脱敏的流片段数量。普通消息和其他工具仍按对话日志的原有规则记录。
+个性记忆区和记忆工具的原始参数、证据、工具结果继续脱敏。`memoryContextBytes` 表示请求中省略的记忆区大小，`memoryToolCallCount` 与 `redactedToolDeltas` 分别记录记忆工具调用和脱敏的流片段数量。普通消息和其他工具仍按对话日志的原有规则记录。
 
 排查自动记忆时，通过同一个 `turnId` 查看下列事件。
 
