@@ -91,18 +91,6 @@
   padding: 0 16px 12px;
 }
 
-@media (prefers-color-scheme: dark) {
-  .settings-assistant-form .field-label,
-  .settings-assistant-log .field-label {
-    color: #dfe9e2;
-  }
-
-  .settings-assistant-log,
-  .settings-assistant-form + .settings-assistant-form {
-    border-top-color: #2d3931;
-  }
-}
-
 .settings-permission-list { display: grid; gap: 8px; }
 .settings-permission-rule {
   display: flex;
@@ -134,4 +122,27 @@
   color: inherit;
   background: #f9fbf8;
   font: inherit;
+}
+
+@media (prefers-color-scheme: dark) {
+  .settings-assistant-prompt-input,
+  .settings-tool-permission,
+  .settings-permission-path-input {
+    border-color: #334139;
+    background: #202821;
+  }
+
+  .settings-permission-path-input::placeholder {
+    color: #a7b7ad;
+    opacity: 1;
+  }
+
+  .settings-assistant-log,
+  .settings-assistant-form + .settings-assistant-form {
+    border-top-color: #2d3931;
+  }
+
+  .settings-permission-rule {
+    border-bottom-color: #2d3931;
+  }
 }

@@ -1513,6 +1513,27 @@ button {
     background: #151a17;
   }
 
+  .settings-root {
+    color-scheme: dark;
+  }
+
+  .settings-root .field-label {
+    color: #dfe9e2;
+  }
+
+  .settings-root .segmented {
+    border-color: #334139;
+    background: #202821;
+  }
+
+  .settings-root .segmented button.selected {
+    background: #28774f;
+  }
+
+  .settings-root .switch-track {
+    background: #64766b;
+  }
+
   .settings-sidebar,
   .settings-panel,
   .remember-list-pane,
@@ -1581,7 +1602,9 @@ button {
     color: #a7b7ad;
   }
 
-  .screenshot-directory-path {
+  .screenshot-directory-path,
+  .shortcut-hint,
+  .timer-unit {
     color: #a7b7ad;
   }
 
