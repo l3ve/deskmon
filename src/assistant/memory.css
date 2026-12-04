@@ -51,6 +51,7 @@
 .assistant-memory-body {
   display: grid;
   grid-template-columns: minmax(145px, 28%) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   min-height: min(360px, 56vh);
   max-height: min(460px, 64vh);
 }

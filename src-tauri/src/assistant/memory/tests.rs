@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 use tempfile::tempdir;
 
 fn draft(text: &str) -> Draft {
@@ -520,7 +521,7 @@ fn persistence_is_private_and_a_failed_write_does_not_mutate_the_snapshot() {
 }
 
 #[test]
-fn organization_previews_renaming_and_rewriting_before_applying() {
+fn organization_previews_topic_renaming_and_keeps_original_text() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("memory.json");
     let store = Store::open(path.clone()).unwrap();
@@ -539,10 +540,9 @@ fn organization_previews_renaming_and_rewriting_before_applying() {
         }])
     );
 
-    let response = serde_json::json!({"proposals": [{
+    let response = json!({"topics": [{
         "title": "提交信息语言",
-        "sourceIds": [candidate.id],
-        "text": "使用中文撰写提交说明"
+        "candidateIds": [candidate.id]
     }]});
     let preview = store
         .preview_organization(&request.id, &response.to_string())
@@ -556,7 +556,7 @@ fn organization_previews_renaming_and_rewriting_before_applying() {
     let updated = &reloaded.topics[0];
     assert_eq!(updated.id, original.id);
     assert_eq!(updated.candidates[0].id, candidate.id);
-    assert_eq!(updated.candidates[0].text, "使用中文撰写提交说明");
+    assert_eq!(updated.candidates[0].text, candidate.text);
     assert_eq!(updated.candidates[0].updated_at, candidate.updated_at);
     assert_eq!(updated.candidates[0].confidence, 100);
 }
@@ -568,15 +568,9 @@ fn in_topic(topic: &str, text: &str) -> Draft {
     }
 }
 
-fn organization_result(
-    store: &Store,
-    rows: &[(&str, &[u64], &str)],
-) -> (String, OrganizationPreview) {
+fn organization_result(store: &Store, topics: serde_json::Value) -> (String, OrganizationPreview) {
     let request = store.start_organization(None, 16_384).unwrap();
-    let proposals: Vec<_> = rows.iter().map(|(title, ids, text)| {
-        serde_json::json!({ "title": title, "sourceIds": ids, "text": text })
-    }).collect();
-    let response = serde_json::json!({ "proposals": proposals });
+    let response = json!({ "topics": topics });
     let preview = store
         .preview_organization(&request.id, &response.to_string())
         .unwrap();
@@ -623,10 +617,11 @@ fn organization_merges_synonyms_and_groups_conflicts_with_existing_weight() {
         .candidate_id;
     let (id, preview) = organization_result(
         &store,
-        &[
-            ("提交说明语言", &[zh, same], "提交说明用中文"),
-            ("提交说明语言", &[other], "提交说明用英文"),
-        ],
+        json!([{
+            "title": "提交说明语言",
+            "candidateIds": [other],
+            "merges": [{ "sourceIds": [zh, same], "text": "提交说明用中文" }]
+        }]),
     );
     assert_eq!(preview.before.len(), 3);
     assert_eq!(preview.after.len(), 1);
@@ -674,10 +669,10 @@ fn organization_splits_independent_agreements_and_reuses_existing_topics() {
     let original = &composite.snapshot.topics[1].candidates[0];
     let (id, preview) = organization_result(
         &store,
-        &[
-            ("提交说明语言", &[original.id], "提交说明用中文"),
-            ("界面文案语言", &[original.id], "界面文案用英文"),
-        ],
+        json!([
+            { "title": "提交说明语言", "splits": [{ "sourceId": original.id, "text": "提交说明用中文" }] },
+            { "title": "界面文案语言", "splits": [{ "sourceId": original.id, "text": "界面文案用英文" }] }
+        ]),
     );
     assert_eq!(preview.after.len(), 2);
     let applied = store.finish_organization(&id, true).unwrap();
@@ -769,8 +764,8 @@ fn organization_limits_model_input_and_keeps_paused_entries_out_of_scoring() {
     ] {
         assert!(!request.input.contains(excluded));
     }
-    let result = serde_json::json!({"proposals": [{
-        "title": "提交信息语言", "sourceIds": [zh], "text": "提交说明用中文"
+    let result = json!({"topics": [{
+        "title": "提交信息语言", "candidateIds": [zh]
     }]});
     let preview = store
         .preview_organization(&request.id, &result.to_string())
@@ -802,10 +797,11 @@ fn organization_rejects_cross_condition_and_unknown_references() {
     );
     let ids: Vec<_> = saved.saved.iter().map(|entry| entry.candidate_id).collect();
     let request = store.start_organization(None, 16_384).unwrap();
-    for source_ids in [ids, vec![u64::MAX]] {
-        let proposals = serde_json::json!({"proposals": [{
-            "title": "提交语言", "sourceIds": source_ids, "text": "使用英文"
-        }]});
+    for group in [
+        json!({ "title": "提交语言", "merges": [{ "sourceIds": ids, "text": "使用英文" }] }),
+        json!({ "title": "提交语言", "candidateIds": [u64::MAX] }),
+    ] {
+        let proposals = json!({ "topics": [group] });
         assert!(store
             .preview_organization(&request.id, &proposals.to_string())
             .is_err());
@@ -820,7 +816,10 @@ fn organization_rejects_changes_in_the_selected_scope_only() {
     let store = Store::open(directory.path().join("memory.json")).unwrap();
     let first =
         save(&store, vec![draft("提交说明用中文")], Source::Auto, "first").saved[0].candidate_id;
-    let (id, _) = organization_result(&store, &[("提交说明语言", &[first], "中文提交说明")]);
+    let (id, _) = organization_result(
+        &store,
+        json!([{ "title": "提交信息语言", "candidateIds": [first] }]),
+    );
     save(
         &store,
         vec![Draft {
@@ -835,7 +834,10 @@ fn organization_rejects_changes_in_the_selected_scope_only() {
     );
     assert!(store.finish_organization(&id, true).is_ok());
 
-    let (id, _) = organization_result(&store, &[("提交信息语言", &[first], "使用中文提交说明")]);
+    let (id, _) = organization_result(
+        &store,
+        json!([{ "title": "Git 提交说明语言", "candidateIds": [first] }]),
+    );
     let newer = save(
         &store,
         vec![draft("仍需核对的另一个候选")],
@@ -856,7 +858,10 @@ fn organization_undo_restores_only_affected_topics_and_rejects_later_writes() {
     let store = Store::open(path.clone()).unwrap();
     let first =
         save(&store, vec![draft("提交说明用中文")], Source::Auto, "first").saved[0].candidate_id;
-    let (id, _) = organization_result(&store, &[("提交信息语言", &[first], "中文提交说明")]);
+    let (id, _) = organization_result(
+        &store,
+        json!([{ "title": "提交信息语言", "candidateIds": [first] }]),
+    );
     let applied = store.finish_organization(&id, true).unwrap();
     assert!(applied.can_undo_organization);
     assert!(
@@ -880,7 +885,10 @@ fn organization_undo_restores_only_affected_topics_and_rejects_later_writes() {
     assert_eq!(restored.topics[1].title, "界面文案");
     assert!(!restored.can_undo_organization);
 
-    let (id, _) = organization_result(&store, &[("提交信息语言", &[first], "中文提交说明")]);
+    let (id, _) = organization_result(
+        &store,
+        json!([{ "title": "提交信息语言", "candidateIds": [first] }]),
+    );
     store.finish_organization(&id, true).unwrap();
     let newer = save(
         &store,
@@ -907,12 +915,17 @@ fn organization_keeps_original_data_when_there_is_no_change_or_the_write_fails()
         "original",
     );
     let candidate = saved.saved[0].candidate_id;
-    let (id, preview) =
-        organization_result(&store, &[("提交说明语言", &[candidate], "提交说明用中文")]);
+    let (id, preview) = organization_result(
+        &store,
+        json!([{ "title": "提交说明语言", "candidateIds": [candidate] }]),
+    );
     assert!(preview.before.is_empty() && preview.after.is_empty());
     assert!(store.finish_organization(&id, true).is_err());
 
-    let (id, _) = organization_result(&store, &[("提交信息语言", &[candidate], "中文提交说明")]);
+    let (id, _) = organization_result(
+        &store,
+        json!([{ "title": "提交信息语言", "candidateIds": [candidate] }]),
+    );
     std::fs::rename(&subdirectory, directory.path().join("moved")).unwrap();
     std::fs::write(&subdirectory, "").unwrap();
     assert!(store.finish_organization(&id, true).is_err());
@@ -945,10 +958,10 @@ fn organization_uses_latest_eligible_evidence_in_the_new_group() {
         .candidate_id;
     let (_, preview) = organization_result(
         &store,
-        &[
-            ("提交说明语言", &[newer], "提交说明用中文"),
-            ("界面文案语言", &[interface], "界面文案用英文"),
-        ],
+        json!([
+            { "title": "提交说明语言", "candidateIds": [newer] },
+            { "title": "界面文案语言", "candidateIds": [interface] }
+        ]),
     );
     let commit = preview
         .after
@@ -1005,10 +1018,10 @@ fn organization_moves_history_even_if_incoming_entries_reuse_the_old_topic() {
 
     let (_, preview) = organization_result(
         &store,
-        &[
-            ("提交说明语言", &[incoming], "提交说明使用英文"),
-            ("提交文案默认语言", &[selected], "提交说明用中文"),
-        ],
+        json!([
+            { "title": "提交说明语言", "candidateIds": [incoming] },
+            { "title": "提交文案默认语言", "candidateIds": [selected] }
+        ]),
     );
     let renamed = preview
         .after
@@ -1058,10 +1071,10 @@ fn organization_keeps_a_saved_link_and_shows_origins_when_split_results_all_merg
     let origin = composite.saved[0].candidate_id;
     let (id, preview) = organization_result(
         &store,
-        &[
-            ("提交说明语言", &[commit, origin], "提交说明用中文"),
-            ("界面文案语言", &[interface, origin], "界面文案用英文"),
-        ],
+        json!([
+            { "title": "提交说明语言", "merges": [{ "sourceIds": [commit, origin], "text": "提交说明用中文" }] },
+            { "title": "界面文案语言", "merges": [{ "sourceIds": [interface, origin], "text": "界面文案用英文" }] }
+        ]),
     );
     assert_eq!(preview.sources.get(&commit), Some(&vec![commit, origin]));
     assert_eq!(
@@ -1077,4 +1090,53 @@ fn organization_keeps_a_saved_link_and_shows_origins_when_split_results_all_merg
         .topics
         .iter()
         .any(|topic| topic.title == "语言约定"));
+}
+
+#[test]
+fn organization_groups_conflicting_entries_without_rewriting_them() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("memory.json")).unwrap();
+    let chinese = save(
+        &store,
+        vec![draft("提交说明默认用中文")],
+        Source::Auto,
+        "chinese",
+    );
+    let english = save(
+        &store,
+        vec![in_topic("Commit 文案语言", "Commit message 默认用英文")],
+        Source::Manual,
+        "english",
+    );
+    let chinese_id = chinese.saved[0].candidate_id;
+    let english_id = english.saved[0].candidate_id;
+    let request = store.start_organization(None, 16_384).unwrap();
+    let reply = json!({"topics": [{
+        "title": "提交说明语言",
+        "candidateIds": [chinese_id, english_id]
+    }]});
+    let preview = store
+        .preview_organization(&request.id, &reply.to_string())
+        .unwrap();
+    assert_eq!(preview.before.len(), 2);
+    assert_eq!(preview.after.len(), 1);
+
+    let original = store.snapshot().unwrap();
+    assert_eq!(original.revision, english.snapshot.revision);
+    let applied = store.finish_organization(&request.id, true).unwrap();
+    let [topic] = applied.topics.as_slice() else {
+        panic!("expected one regrouped topic");
+    };
+    let entries: Vec<_> = topic
+        .candidates
+        .iter()
+        .map(|candidate| (candidate.id, candidate.text.as_str(), candidate.confidence))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (english_id, "Commit message 默认用英文", 71),
+            (chinese_id, "提交说明默认用中文", 29),
+        ]
+    );
 }
