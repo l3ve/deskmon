@@ -9,6 +9,7 @@ pub(super) enum ApprovalPreview {
     None,
     TextReplacement { old_text: String, new_text: String },
     Bash { command: String, cwd: PathBuf },
+    WebSearch(WebSearchApproval),
 }
 
 #[derive(Clone, Serialize)]
@@ -18,6 +19,7 @@ enum ApprovalKind {
     FileEdit,
     DirectoryRead,
     Bash,
+    WebSearch,
 }
 
 #[derive(Clone, Serialize)]
@@ -33,6 +35,14 @@ pub(super) struct ApprovalCard {
     directories: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bash: Option<BashApproval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_search: Option<WebSearchApproval>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct WebSearchApproval {
+    pub(super) query: String,
+    pub(super) provider: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -75,6 +85,7 @@ impl ApprovalPreviews {
         let requirement = &pending.request.requirement;
         let kind = match requirement {
             PermissionRequirement::Bash(_) => ApprovalKind::Bash,
+            PermissionRequirement::WebSearch => ApprovalKind::WebSearch,
             PermissionRequirement::Directory { .. } => ApprovalKind::DirectoryRead,
             PermissionRequirement::File {
                 access: FileAccess::Read,
@@ -97,6 +108,12 @@ impl ApprovalPreviews {
             }),
             _ => None,
         };
+        let web_search = match (requirement, preview) {
+            (PermissionRequirement::WebSearch, Some(ApprovalPreview::WebSearch(details))) => {
+                Some(details.clone())
+            }
+            _ => None,
+        };
         ApprovalCard {
             id: pending.id,
             tool_name: pending.request.tool_name.clone(),
@@ -109,6 +126,7 @@ impl ApprovalPreviews {
             required_level: file_target.map(|(_, access)| PermissionLevel::from(access)),
             directories: requirement.session_directories(),
             bash,
+            web_search,
         }
     }
 }

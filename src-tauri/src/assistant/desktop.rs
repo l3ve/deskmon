@@ -495,8 +495,9 @@ impl DraftContext {
             memory,
             self.has_attachment_history,
             has_attachments,
+            client.supports_web_search(),
         );
-        let tools = turn::request_tools(skills, memory);
+        let tools = turn::request_tools(client, skills, memory);
         let fixed =
             context::message_tokens(&system, 0) + context::tool_tokens(&tools) + user_tokens;
         Usage::estimate(client.context_window(), fixed, self.history_tokens)
@@ -734,7 +735,7 @@ pub(crate) async fn assistant_send(
 
 async fn run_reply(
     app: AppHandle,
-    context: TurnContext,
+    mut context: TurnContext,
     client: Arc<ChatClient>,
     text_edits: BTreeMap<usize, tools::TextSnapshot>,
 ) {
@@ -756,6 +757,9 @@ async fn run_reply(
     let client = client.as_ref();
     let attachment_edits = &attachment_edits;
     let tool_key = tool_key.as_deref();
+    context.web_search = tool_key.and_then(|key| tools::web_search::Turn::new(client, key));
+    let web_search = context.web_search.clone();
+    let web_search = web_search.as_ref();
     let requests = context.requests.clone();
     let requests = requests.as_ref();
     let result = turn::run(
@@ -784,7 +788,7 @@ async fn run_reply(
                 )
                 .await
             } else {
-                execute_tool(app, id, &call, &cancel).await
+                execute_tool(app, id, &call, &cancel, web_search).await
             }
         },
     )
@@ -819,10 +823,12 @@ async fn execute_tool(
     turn: u64,
     call: &ToolCall,
     cancel: &CancellationToken,
+    web_search: Option<&tools::web_search::Turn>,
 ) -> Result<String, String> {
-    let result = tools::execute_call(
+    let result = tools::execute_call_with_search(
         call,
         cancel,
+        web_search,
         |invocation, preview| {
             update(app, |state| {
                 state.register_approval_preview(turn, invocation, preview)
@@ -831,10 +837,7 @@ async fn execute_tool(
         |request| async move { tool_authorization(app, turn, request) },
     )
     .await;
-    let _ = update(app, |state| {
-        state.remove_approval_preview(turn, &call.id);
-        Ok(())
-    });
+    update(app, |state| state.finish_tool(turn, call, &result))?;
     result
 }
 

@@ -3,6 +3,7 @@ use super::{
     image_upload::{self, ImageLimits},
     AdapterFuture, ChatError, ChatMessage, ChatRequest, ChatTrace, Completion, ImageRequest,
     ImageRequestError, ModelAdapter, Provider, ToolCall, ToolDefinition, INVALID_SETTINGS,
+    WEB_SEARCH_TOOL,
 };
 use reqwest::{header::ACCEPT, redirect::Policy, StatusCode, Url};
 use serde::Deserialize;
@@ -17,6 +18,8 @@ const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_TOOL_CALLS: usize = 4;
+// Accept an over-budget Search batch so the assistant can answer each call and then summarize.
+const MAX_WEB_SEARCH_BATCH: usize = 8;
 const MAX_TOOL_ARGUMENT_BYTES: usize = 128 * 1024;
 const MALFORMED: &str = "返回了无法识别的数据";
 const INCOMPLETE: &str = "回复意外中断，请重试";
@@ -251,6 +254,7 @@ impl Transport {
             cancel,
             trace,
             on_text,
+            tools,
             ..
         } = request;
         if cancel.is_cancelled() {
@@ -310,6 +314,7 @@ impl Transport {
 
         let mut stream = Stream {
             trace,
+            supports_web_search_batch: tools.iter().any(|tool| tool.name == WEB_SEARCH_TOOL),
             ..Stream::default()
         };
         loop {
@@ -497,6 +502,7 @@ fn status_error(status: StatusCode) -> &'static str {
 #[derive(Default)]
 struct Stream<'a> {
     trace: Option<&'a ChatTrace<'a>>,
+    supports_web_search_batch: bool,
     line: Vec<u8>,
     data: String,
     after_cr: bool,
@@ -676,7 +682,12 @@ impl Stream<'_> {
     }
 
     fn append_tool_call(&mut self, delta: ToolCallDelta) -> Result<(), &'static str> {
-        if delta.index >= MAX_TOOL_CALLS {
+        let max_calls = if self.supports_web_search_batch {
+            MAX_TOOL_CALLS + MAX_WEB_SEARCH_BATCH
+        } else {
+            MAX_TOOL_CALLS
+        };
+        if delta.index >= max_calls {
             return Err(OVERSIZED);
         }
         let ToolFunctionDelta { name, arguments } = delta.function;
@@ -718,6 +729,14 @@ impl Stream<'_> {
                 total_tokens: self.total_tokens,
             }),
             Some(Finish::ToolCalls) if !self.tool_calls.is_empty() => {
+                let ordinary_calls = self
+                    .tool_calls
+                    .values()
+                    .filter(|call| call.name != WEB_SEARCH_TOOL)
+                    .count();
+                if ordinary_calls > MAX_TOOL_CALLS {
+                    return Err(OVERSIZED);
+                }
                 let mut ids = HashSet::new();
                 if !self.tool_calls.keys().copied().eq(0..self.tool_calls.len())
                     || !self.tool_calls.values().all(|call| ids.insert(&call.id))

@@ -9,10 +9,11 @@ use super::{
         ApprovalDecision, Authorization, FileAccess, PermissionRequest, Permissions, SessionGrant,
         ToolPermissions,
     },
+    tools::web_search,
     trace::{TraceContext, TraceLog},
     turn::{ModelRequests, TurnContext, TurnFailure, TurnResult},
 };
-use crate::model::ChatMessage;
+use crate::model::{ChatMessage, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::Path, sync::Arc};
@@ -53,6 +54,8 @@ struct Message {
     total_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     used_skills: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    web_searches: Vec<web_search::Results>,
     completed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_feedback: Option<MemoryFeedback>,
@@ -269,6 +272,7 @@ impl Session {
             reply_id: None,
             total_tokens: None,
             used_skills: Vec::new(),
+            web_searches: Vec::new(),
             completed: false,
             memory_feedback: None,
             memory_context: None,
@@ -285,6 +289,7 @@ impl Session {
         Ok(TurnContext {
             id,
             requests: Arc::new(ModelRequests::new(trace.clone())),
+            web_search: None,
             trace,
             text,
             system_prompt,
@@ -519,6 +524,7 @@ impl Session {
                 reply_id: Some(id),
                 total_tokens: None,
                 used_skills: Vec::new(),
+                web_searches: Vec::new(),
                 completed: false,
                 memory_feedback: None,
                 memory_context: None,
@@ -591,6 +597,27 @@ impl Session {
 
     pub(super) fn remove_approval_preview(&mut self, turn: u64, invocation: &str) {
         self.approval_previews.remove(turn, invocation);
+    }
+
+    pub(super) fn finish_tool(
+        &mut self,
+        turn: u64,
+        call: &ToolCall,
+        result: &Result<String, String>,
+    ) -> Result<(), String> {
+        self.remove_approval_preview(turn, &call.id);
+        if let Ok(content) = result {
+            if call.name == web_search::NAME {
+                let search = serde_json::from_str(content).map_err(|_| "无法显示网页搜索结果")?;
+                self.append_reply(turn, "")?;
+                let index = self
+                    .active_reply(turn)?
+                    .display_index
+                    .expect("reply is displayed");
+                self.messages[index].web_searches.push(search);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn authorize_tool(
@@ -691,6 +718,7 @@ impl Session {
             reply_id: None,
             total_tokens: None,
             used_skills: Vec::new(),
+            web_searches: Vec::new(),
             completed: true,
             memory_feedback: None,
             memory_context: None,

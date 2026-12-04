@@ -2,6 +2,11 @@ mod chat_transport;
 mod credential;
 mod deepseek;
 mod image_upload;
+mod web_search;
+
+pub(crate) use web_search::{
+    WebSearch, WebSearchHit, MAX_QUERY_CHARS, TOOL_NAME as WEB_SEARCH_TOOL,
+};
 
 use image_upload::ImageLimits;
 use serde::{Deserialize, Serialize};
@@ -62,6 +67,10 @@ struct ChatRequest<'a> {
 type AdapterFuture<'a, T, E = String> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
 trait ModelAdapter: Send + Sync {
+    fn web_search(&self) -> Option<&WebSearch> {
+        None
+    }
+
     fn attachment_image_limits(&self, model: &str, image_count: usize) -> Option<ImageLimits>;
 
     fn attachment_text_budget_bytes(&self, _model: &str) -> usize {
@@ -176,6 +185,7 @@ pub(crate) struct ToolCall {
     pub(crate) arguments: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct ToolDefinition {
     pub(crate) name: &'static str,
     pub(crate) description: &'static str,
@@ -363,6 +373,14 @@ impl ChatClient {
 
     pub(crate) fn model(&self) -> &str {
         &self.route.model
+    }
+
+    pub(crate) fn web_search(&self) -> Option<&WebSearch> {
+        self.adapter.web_search()
+    }
+
+    pub(crate) fn supports_web_search(&self) -> bool {
+        self.web_search().is_some()
     }
 
     pub(crate) fn context_window(&self) -> Option<ContextWindow> {

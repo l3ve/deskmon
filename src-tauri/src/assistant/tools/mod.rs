@@ -3,6 +3,7 @@ mod bash;
 mod directories;
 mod files;
 mod paths;
+pub(in crate::assistant) mod web_search;
 
 pub(super) use files::{
     attachment_edit, attachment_edit_definition, attachment_read, can_apply_attachment_edit,
@@ -92,15 +93,18 @@ impl<R> Registry<R> {
         })
     }
 }
-fn builtin_registry() -> Registry<PermissionRequirement> {
+fn builtin_registry(web_search: Option<&web_search::Turn>) -> Registry<PermissionRequirement> {
     let mut tools = files::tools();
     tools.push(directories::tool());
     #[cfg(target_os = "macos")]
     tools.push(bash::tool());
+    if let Some(web_search) = web_search {
+        tools.push(web_search.tool());
+    }
     Registry::new(tools).expect("built-in tool names must be unique")
 }
 pub(super) fn definitions() -> Vec<ToolDefinition> {
-    builtin_registry().definitions()
+    builtin_registry(None).definitions()
 }
 
 // This gate belongs to the tool execution use case. Its context supplies a
@@ -138,6 +142,7 @@ where
     })
 }
 
+#[cfg(test)]
 pub(super) async fn execute_call<P, F, Fut>(
     call: &ToolCall,
     cancel: &CancellationToken,
@@ -149,8 +154,23 @@ where
     F: FnOnce(PermissionRequest) -> Fut,
     Fut: Future<Output = Result<Authorization, String>>,
 {
+    execute_call_with_search(call, cancel, None, present, request_authorization).await
+}
+
+pub(super) async fn execute_call_with_search<P, F, Fut>(
+    call: &ToolCall,
+    cancel: &CancellationToken,
+    web_search: Option<&web_search::Turn>,
+    present: P,
+    request_authorization: F,
+) -> Result<String, String>
+where
+    P: FnOnce(&str, ApprovalPreview) -> Result<(), String>,
+    F: FnOnce(PermissionRequest) -> Fut,
+    Fut: Future<Output = Result<Authorization, String>>,
+{
     execute_with_registry(
-        builtin_registry(),
+        builtin_registry(web_search),
         call,
         cancel,
         present,

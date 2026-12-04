@@ -1252,7 +1252,15 @@ fn a_reset_invalidates_old_reply_events() {
     assert!(!state.snapshot().reply_running);
 }
 
+#[path = "web_search_tests.rs"]
+mod web_search_tests;
+
 fn recv_request(listener: &TcpListener) -> (BufReader<TcpStream>, Value) {
+    let (reader, body, _) = recv_request_with_headers(listener);
+    (reader, body)
+}
+
+fn recv_request_with_headers(listener: &TcpListener) -> (BufReader<TcpStream>, Value, String) {
     let start = std::time::Instant::now();
     let socket = loop {
         match listener.accept() {
@@ -1272,9 +1280,11 @@ fn recv_request(listener: &TcpListener) -> (BufReader<TcpStream>, Value) {
         .unwrap();
     let mut reader = BufReader::new(socket);
     let mut length = 0;
+    let mut headers = String::new();
     loop {
         let mut line = String::new();
         assert!(reader.read_line(&mut line).unwrap() > 0);
+        headers.push_str(&line);
         if line == "\r\n" {
             break;
         }
@@ -1286,7 +1296,7 @@ fn recv_request(listener: &TcpListener) -> (BufReader<TcpStream>, Value) {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
-    (reader, serde_json::from_slice(&body).unwrap())
+    (reader, serde_json::from_slice(&body).unwrap(), headers)
 }
 
 fn reply(socket: BufReader<TcpStream>, delta: Value, finish: &str) {
@@ -1486,7 +1496,7 @@ async fn a_folder_request_starts_an_ordinary_chat_turn() {
     let text = "帮我整理下载文件夹";
     let server = thread::spawn(move || {
         let (socket, body) = recv_request(&listener);
-        assert_eq!(body["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 6);
         assert_eq!(body["tools"][3]["function"]["name"], "read_dir");
         assert_eq!(body["tools"][4]["function"]["name"], "run_bash");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
@@ -1497,7 +1507,7 @@ async fn a_folder_request_starts_an_ordinary_chat_turn() {
         assert_eq!(
             body["messages"],
             json!([
-                {"role":"system", "content":crate::assistant::DEFAULT_SYSTEM_PROMPT},
+                {"role":"system", "content":format!("{}{}",crate::assistant::DEFAULT_SYSTEM_PROMPT, tools::web_search::PROMPT)},
                 {"role":"user", "content":"你好"},
                 {"role":"assistant", "content":"有什么可以帮你？"},
                 {"role":"user", "content":text},
@@ -1552,11 +1562,14 @@ async fn reads_the_user_path_after_a_fragmented_tool_call_and_preserves_the_turn
     let server = thread::spawn(move || {
         let (socket, body) = recv_request(&listener);
         let definitions = &body["tools"];
-        assert_eq!(definitions.as_array().unwrap().len(), 5);
+        assert_eq!(definitions.as_array().unwrap().len(), 6);
         assert_eq!(definitions[0]["function"]["name"], "read_file");
         assert_eq!(definitions[1]["function"]["name"], "edit_file");
         assert_eq!(definitions[2]["function"]["name"], "search_file");
-        assert_eq!(body["messages"][0]["content"], "这是自定义提示词");
+        assert!(body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("这是自定义提示词"));
         assert_eq!(body["messages"].as_array().unwrap().len(), 2);
         assert_eq!(
             body["messages"][1]["content"],
@@ -1581,7 +1594,10 @@ async fn reads_the_user_path_after_a_fragmented_tool_call_and_preserves_the_turn
         );
         let (socket, body) = recv_request(&listener);
         assert_eq!(body["tools"], *definitions);
-        assert_eq!(body["messages"][0]["content"], "这是自定义提示词");
+        assert!(body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("这是自定义提示词"));
         assert_eq!(
             body["messages"][2]["tool_calls"][0]["function"]["arguments"],
             arguments

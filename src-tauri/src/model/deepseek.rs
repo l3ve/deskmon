@@ -3,13 +3,14 @@ use super::{
     credential,
     image_upload::{self, ImageLimits},
     AdapterFuture, ChatError, ChatRequest, Completion, ContextWindow, ImageRequest,
-    ImageRequestError, ModelAdapter, Provider, UNKNOWN_ATTACHMENT_TEXT_BUDGET_BYTES,
+    ImageRequestError, ModelAdapter, Provider, WebSearch, UNKNOWN_ATTACHMENT_TEXT_BUDGET_BYTES,
 };
 use reqwest::Url;
 use serde_json::json;
 use std::sync::Arc;
 
 const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
+const SEARCH_PATH: &str = "/v1/tools/search";
 const DEFAULT_MODEL: &str = "deepseek-flash";
 const LEGACY_FLASH_MODEL: &str = "deepseek-v4-flash";
 const LEGACY_VISION_MODEL: &str = "deepseek-v4-flash-vision-exp";
@@ -30,6 +31,9 @@ pub(super) fn test_provider(endpoint: Url) -> Provider {
 }
 
 fn provider_at(endpoint: Url, https_only: bool) -> Provider {
+    let mut search_endpoint = endpoint.clone();
+    search_endpoint.set_path(SEARCH_PATH);
+    search_endpoint.set_query(None);
     Provider {
         name: "DeepSeek".into(),
         credential: credential::Item {
@@ -39,16 +43,18 @@ fn provider_at(endpoint: Url, https_only: bool) -> Provider {
         default_chat_model: Some(DEFAULT_MODEL),
         default_screenshot_model: Some(DEFAULT_MODEL),
         connect: Arc::new(move |name| {
-            Ok(Box::new(DeepSeek(Transport::new(
-                endpoint.clone(),
-                name,
-                https_only,
-            )?)))
+            Ok(Box::new(DeepSeek {
+                transport: Transport::new(endpoint.clone(), name, https_only)?,
+                search: WebSearch::new(search_endpoint.clone(), https_only)?,
+            }))
         }),
     }
 }
 
-struct DeepSeek(Transport);
+struct DeepSeek {
+    transport: Transport,
+    search: WebSearch,
+}
 
 fn image_limits() -> ImageLimits {
     ImageLimits {
@@ -58,6 +64,10 @@ fn image_limits() -> ImageLimits {
 }
 
 impl ModelAdapter for DeepSeek {
+    fn web_search(&self) -> Option<&WebSearch> {
+        Some(&self.search)
+    }
+
     fn attachment_image_limits(&self, model: &str, image_count: usize) -> Option<ImageLimits> {
         matches!(model, DEFAULT_MODEL | LEGACY_VISION_MODEL).then(|| {
             let mut limits = image_limits();
@@ -93,7 +103,7 @@ impl ModelAdapter for DeepSeek {
         model: &'a str,
         request: ChatRequest<'a>,
     ) -> AdapterFuture<'a, Completion, ChatError> {
-        Box::pin(self.0.complete(request, |request| {
+        Box::pin(self.transport.complete(request, |request| {
             let mut body = chat_body(model, request);
             body["thinking"] = json!({"type":"disabled"});
             body["stream_options"] = json!({"include_usage":true});
@@ -119,7 +129,7 @@ impl ModelAdapter for DeepSeek {
             body["thinking"] = json!({"type":"disabled"});
             body["max_tokens"] = json!(MAX_TOKENS);
             body["response_format"] = json!({"type":"json_object"});
-            self.0.complete_image(key, body).await
+            self.transport.complete_image(key, body).await
         })
     }
 }

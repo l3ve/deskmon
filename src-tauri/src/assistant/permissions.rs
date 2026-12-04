@@ -194,20 +194,21 @@ pub(super) enum PermissionRequirement {
     File { path: PathBuf, access: FileAccess },
     Directory { path: PathBuf },
     Bash(BashPermissions),
+    WebSearch,
 }
 impl PermissionRequirement {
     pub(super) fn file_target(&self) -> Option<(&Path, FileAccess)> {
         match self {
             Self::File { path, access } => Some((path, *access)),
             Self::Directory { path } => Some((path, FileAccess::Read)),
-            Self::Bash(_) => None,
+            Self::Bash(_) | Self::WebSearch => None,
         }
     }
     pub(super) fn session_directories(&self) -> Vec<PathBuf> {
         match self {
             Self::File { path, .. } => path.ancestors().skip(1).map(Path::to_path_buf).collect(),
             Self::Directory { path } => path.ancestors().map(Path::to_path_buf).collect(),
-            Self::Bash(_) => Vec::new(),
+            Self::Bash(_) | Self::WebSearch => Vec::new(),
         }
     }
 }
@@ -257,6 +258,7 @@ pub(super) struct Permissions {
     grants: Vec<SessionGrant>,
     denied: HashSet<(u64, FileAccess, PathBuf)>,
     denied_bash: HashSet<(u64, BashPermissions)>,
+    denied_web_search: Option<u64>,
     revision_cancel: CancellationToken,
 }
 impl Permissions {
@@ -283,6 +285,11 @@ impl Permissions {
         requirement: &PermissionRequirement,
         settings: &ToolPermissions,
     ) -> Check {
+        if matches!(requirement, PermissionRequirement::WebSearch)
+            && self.denied_web_search == Some(turn)
+        {
+            return Check::Deny;
+        }
         if settings.default_level == PermissionLevel::Full {
             return Check::Allow;
         }
@@ -294,6 +301,7 @@ impl Permissions {
                 self.check_path(turn, FileAccess::Read, path, settings, ScopeKind::Directory)
             }
             PermissionRequirement::Bash(permissions) => self.check_bash(turn, permissions),
+            PermissionRequirement::WebSearch => Check::Ask,
         }
     }
     fn check_bash(&self, turn: u64, permissions: &BashPermissions) -> Check {
@@ -392,6 +400,7 @@ impl Permissions {
         self.cancel_pending();
         self.denied.clear();
         self.denied_bash.clear();
+        self.denied_web_search = None;
         super::execution::cancel(&self.revision_cancel);
         self.revision_cancel = CancellationToken::new();
     }
@@ -465,6 +474,9 @@ impl Permissions {
         if let PermissionRequirement::Bash(permissions) = requirement {
             return self.resolve_bash(permissions.clone(), decision);
         }
+        if matches!(requirement, PermissionRequirement::WebSearch) {
+            return self.resolve_web_search(decision);
+        }
         let (path, access) = requirement.file_target().ok_or("授权资源无效")?;
         let path = path.to_owned();
         let grant = match decision {
@@ -502,6 +514,23 @@ impl Permissions {
         if let Some((path, kind)) = grant {
             self.save_grant(path, kind, PermissionLevel::from(access));
             self.grants_revision += 1;
+        }
+        Ok(())
+    }
+
+    fn resolve_web_search(&mut self, decision: ApprovalDecision) -> Result<(), String> {
+        let allowed = match decision {
+            ApprovalDecision::Once => true,
+            ApprovalDecision::Deny => false,
+            _ => return Err("网页搜索只能允许本次或拒绝".into()),
+        };
+        let pending = self.pending.take().ok_or("这条授权请求已失效")?;
+        pending
+            .sender
+            .send(allowed)
+            .map_err(|_| "这条授权请求已失效")?;
+        if !allowed {
+            self.denied_web_search = Some(pending.authorization.turn_id);
         }
         Ok(())
     }
