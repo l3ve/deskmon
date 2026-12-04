@@ -33,7 +33,7 @@ pub(super) struct Attachment {
     unavailable: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum DraftPart {
     Text { text: String },
@@ -221,6 +221,12 @@ pub(super) struct Draft {
     pub(super) items: Vec<Attachment>,
 }
 
+pub(super) struct DraftSize {
+    pub(super) reference: String,
+    pub(super) attachment_text_bytes: usize,
+    pub(super) image_count: usize,
+}
+
 pub(super) struct LoadedDraft {
     pub(super) display: String,
     pub(super) reference: String,
@@ -305,8 +311,14 @@ impl Draft {
         self.measure(supports_images, text_budget).map(|_| ())
     }
 
-    fn measure(&self, supports_images: bool, text_budget: usize) -> Result<(), DraftFailure> {
-        let mut text_size = self.reference().len();
+    pub(super) fn measure(
+        &self,
+        supports_images: bool,
+        text_budget: usize,
+    ) -> Result<DraftSize, DraftFailure> {
+        let reference = self.reference();
+        let mut text_size = reference.len();
+        let mut image_count = 0;
         if !self.items.is_empty() && text_size > text_budget {
             return Err(DraftFailure::global(
                 "本轮消息超过附件可用的上下文预算，请缩短对话",
@@ -341,6 +353,7 @@ impl Draft {
                     }
                 }
                 Kind::Image => {
+                    image_count += 1;
                     if metadata.len() > MAX_IMAGE_BYTES {
                         return Err(DraftFailure::item(
                             item,
@@ -356,7 +369,11 @@ impl Draft {
                 }
             }
         }
-        Ok(())
+        Ok(DraftSize {
+            attachment_text_bytes: text_size - reference.len(),
+            reference,
+            image_count,
+        })
     }
 
     pub(super) fn load(
@@ -441,10 +458,6 @@ impl Draft {
             text_edits,
             images,
         })
-    }
-
-    pub(super) fn display_bytes(&self) -> usize {
-        self.display.len()
     }
 
     pub(super) fn has_attachments(&self) -> bool {

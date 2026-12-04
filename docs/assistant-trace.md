@@ -13,7 +13,8 @@
 | `sequence` | 在应用进程中的写入顺序 |
 | `sessionId` | 对话标识，也用于日志文件名 |
 | `turnId` | Deskmon 分配的对话轮次，会话级事件为 `null` |
-| `requestId` | 本轮内的请求序号，从 `1` 开始。工具执行后发出的后续请求递增此编号。本地事件为 `null` |
+| `requestId` | 本轮对话或本次压缩内的请求序号，从 `1` 开始。后续请求递增此编号。本地事件为 `null` |
+| `compactionId` | 压缩操作的标识。压缩事件与随后使用该摘要的请求共享此值，普通对话可省略 |
 | `type`、`data` | 事件类型和对应数据 |
 
 普通对话通常包含 `turn_started`、`user_message`、`llm_request`、`llm_http_response`、若干 `llm_stream`、`llm_response` 和 `turn_completed`。每条 `llm_stream.data.event` 对应一条 SSE 的 `data` 事件。拼接后的消息写在 `llm_response.data.message`。失败和取消分别使用 `llm_error`、`llm_cancelled` 等事件。
@@ -42,6 +43,16 @@ jq -c 'select(.type == "llm_request") | {turnId, requestId, body: .data.body}' /
 
 ```sh
 jq -c 'select(.type == "memory_proposal_validation" or .type == "memory_commit") | {turnId, type, data}' /path/to/conversation.jsonl
+```
+
+## 上下文压缩日志
+
+`context_compaction_started` 记录触发原因、模型、已知模型容量和压缩前估算。`context_compaction_response` 记录请求数、耗时、失败原因及压缩前后的 `beforeEstimatedTokens` 和 `afterEstimatedTokens`。`actualTotalTokens` 来自模型返回的用量，缺少用量时为 `null`。`context_compaction_finished` 的 `status` 表示摘要已提交（`succeeded`）、失败（`failed`）或取消（`cancelled`）。
+
+压缩请求的 `turnId` 为 `null`。要检查压缩后模型收到的摘要，找到同一个 `compactionId` 下第一条带 `turnId` 的 `llm_request`，查看 `data.body.messages`。现有对话日志、凭据脱敏和个性记忆脱敏规则同样适用。
+
+```sh
+jq -c 'select(.compactionId == 7) | {type, turnId, requestId, data}' /path/to/conversation.jsonl
 ```
 
 ## 旧版文件夹整理日志

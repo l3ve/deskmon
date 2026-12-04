@@ -264,6 +264,11 @@
   color: var(--assistant-accent);
 }
 
+.assistant-context-status.is-blocked {
+  color: var(--assistant-text);
+  font-weight: 650;
+}
+
 .assistant-editor {
   position: relative;
   min-width: 0;

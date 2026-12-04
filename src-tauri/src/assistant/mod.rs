@@ -1,6 +1,7 @@
 mod approval;
 mod attachment_edit;
 mod attachments;
+mod context;
 pub(crate) mod desktop;
 mod execution;
 pub(crate) mod memory;

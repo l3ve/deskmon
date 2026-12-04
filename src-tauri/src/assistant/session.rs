@@ -1,7 +1,8 @@
 use super::{
     approval::{ApprovalCard, ApprovalPreview, ApprovalPreviews},
     attachment_edit::{ConflictCard, ConflictDecision, Conflicts},
-    attachments::{Attachment, Shelf},
+    attachments::{Attachment, DraftPart, Shelf},
+    context::{self, Compaction, LimitReason, Summary},
     execution,
     memory::turn::{Feedback as MemoryFeedback, Staged as StagedMemory},
     permissions::{
@@ -9,7 +10,7 @@ use super::{
         ToolPermissions,
     },
     trace::{TraceContext, TraceLog},
-    turn::{ModelRequests, TurnContext, TurnResult},
+    turn::{ModelRequests, TurnContext, TurnFailure, TurnResult},
 };
 use crate::model::ChatMessage;
 use serde::Serialize;
@@ -17,7 +18,7 @@ use serde_json::json;
 use std::{path::Path, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
-const MAX_CONTEXT_TURNS: usize = 12;
+const RECENT_MEMORY_MESSAGES: usize = 12;
 pub(super) const MAX_MESSAGE_BYTES: usize = 24_000;
 
 #[derive(Default)]
@@ -29,6 +30,11 @@ pub(super) struct Session {
     key_status: Option<KeyStatus>,
     messages: Vec<Message>,
     history: Vec<HistoryTurn>,
+    summary: Option<Summary>,
+    context_revision: u64,
+    compaction: Option<(u64, CancellationToken)>,
+    context_limit: Option<LimitReason>,
+    rejected_draft: Option<RejectedDraft>,
     pub(super) attachments: Shelf,
     attachment_conflicts: Conflicts,
     permissions: Permissions,
@@ -56,11 +62,34 @@ struct Reply {
     id: u64,
     cancel: CancellationToken,
     display_index: Option<usize>,
+    draft: Vec<DraftPart>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RejectedDraft {
+    id: u64,
+    parts: Vec<DraftPart>,
 }
 
 struct HistoryTurn {
     messages: Vec<ChatMessage>,
     has_attachment_reference: bool,
+    estimated_tokens: usize,
+}
+
+impl HistoryTurn {
+    fn new(messages: Vec<ChatMessage>, has_attachment_reference: bool) -> Self {
+        let estimated_tokens = messages
+            .iter()
+            .map(|message| context::message_tokens(message, 0))
+            .sum();
+        Self {
+            messages,
+            has_attachment_reference,
+            estimated_tokens,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -93,6 +122,11 @@ pub(crate) struct Snapshot {
     session_grants: Vec<SessionGrant>,
     attachments: Vec<Attachment>,
     attachment_conflict: Option<ConflictCard>,
+    context_revision: u64,
+    can_compact: bool,
+    compacting: bool,
+    context_limit: Option<LimitReason>,
+    rejected_draft: Option<RejectedDraft>,
 }
 
 #[derive(Clone, Serialize)]
@@ -134,10 +168,22 @@ impl Session {
             session_grants: self.permissions.grants(),
             attachments: self.attachments.all(),
             attachment_conflict: self.attachment_conflicts.card(),
+            context_revision: self.context_revision,
+            can_compact: self.summary.is_some() || !self.history.is_empty(),
+            compacting: self.compaction.is_some(),
+            context_limit: self.context_limit,
+            rejected_draft: self.rejected_draft.clone(),
         }
     }
 
     pub(super) fn cancel_reply(&mut self) {
+        if let Some((id, cancel)) = self.compaction.take() {
+            cancel.cancel();
+            self.trace_scope().compaction(id).record(
+                "context_compaction_finished",
+                || json!({"status":"cancelled"}),
+            );
+        }
         self.permissions.cancel_pending();
         self.approval_previews.clear();
         self.attachment_conflicts.clear();
@@ -161,22 +207,51 @@ impl Session {
         self.scope_id += 1;
         self.messages.clear();
         self.history.clear();
+        self.summary = None;
+        self.context_revision += 1;
+        self.context_limit = None;
+        self.rejected_draft = None;
         self.attachments.clear();
         self.error = None;
     }
 
+    #[cfg(test)]
     pub(super) fn begin_reply(
         &mut self,
         text: String,
         system_prompt: String,
     ) -> Result<TurnContext, String> {
+        self.begin_reply_with_draft(text, system_prompt, Vec::new())
+    }
+
+    pub(super) fn begin_reply_with_draft(
+        &mut self,
+        text: String,
+        system_prompt: String,
+        draft: Vec<DraftPart>,
+    ) -> Result<TurnContext, String> {
         if self.reply.is_some() {
             return Err("请先停止当前回复".into());
+        }
+        if self.compaction.is_some() {
+            return Err("正在压缩上下文".into());
+        }
+        if self.context_limit.is_some()
+            && self
+                .rejected_draft
+                .as_ref()
+                .is_none_or(|rejected| rejected.parts == draft)
+        {
+            return Err("请压缩上下文、新建对话或缩短草稿后再发送".into());
         }
 
         self.next_id += 1;
         let id = self.next_id;
         let trace = self.trace_scope().turn(id);
+        let trace = self
+            .summary
+            .as_ref()
+            .map_or(trace.clone(), |summary| trace.compaction(summary.id));
         trace.record("turn_started", || json!({}));
         let cancel = CancellationToken::new();
         self.messages.push(Message {
@@ -189,10 +264,13 @@ impl Session {
             memory_context: None,
         });
         self.error = None;
+        self.context_limit = None;
+        self.rejected_draft = None;
         self.reply = Some(Reply {
             id,
             cancel: cancel.clone(),
             display_index: None,
+            draft,
         });
         Ok(TurnContext {
             id,
@@ -200,21 +278,13 @@ impl Session {
             trace,
             text,
             system_prompt,
-            history: self
-                .history
-                .iter()
-                .flat_map(|turn| &turn.messages)
-                .cloned()
-                .collect(),
+            history: self.history_messages().cloned().collect(),
             cancel,
             user_content: None,
             user_reference: None,
             memory: None,
             skills: Default::default(),
-            has_attachment_history: self
-                .history
-                .iter()
-                .any(|turn| turn.has_attachment_reference),
+            has_attachment_history: self.has_attachment_history(),
         })
     }
 
@@ -222,8 +292,96 @@ impl Session {
         self.scope_id
     }
 
-    pub(super) fn history_bytes(&self) -> usize {
-        message_bytes(self.history.iter().flat_map(|turn| &turn.messages))
+    fn history_messages(&self) -> impl Iterator<Item = &ChatMessage> {
+        self.summary
+            .iter()
+            .map(|summary| &summary.message)
+            .chain(self.history.iter().flat_map(|turn| &turn.messages))
+    }
+
+    pub(super) fn history_tokens(&self) -> usize {
+        self.summary
+            .as_ref()
+            .map_or(0, |summary| context::message_tokens(&summary.message, 0))
+            + self
+                .history
+                .iter()
+                .map(|turn| turn.estimated_tokens)
+                .sum::<usize>()
+    }
+
+    pub(super) fn context_revision(&self) -> u64 {
+        self.context_revision
+    }
+
+    pub(super) fn has_attachment_history(&self) -> bool {
+        self.summary
+            .as_ref()
+            .is_some_and(|summary| summary.has_attachment_reference)
+            || self
+                .history
+                .iter()
+                .any(|turn| turn.has_attachment_reference)
+    }
+
+    pub(super) fn begin_compaction(
+        &mut self,
+        reason: Option<LimitReason>,
+    ) -> Result<Compaction, String> {
+        if self.reply.is_some() || self.compaction.is_some() {
+            return Err("请先结束当前回复或压缩".into());
+        }
+        if self.summary.is_none() && self.history.is_empty() {
+            return Err("当前没有可压缩的历史".into());
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let cancel = CancellationToken::new();
+        self.compaction = Some((id, cancel.clone()));
+        self.error = None;
+        Ok(Compaction {
+            id,
+            cancel,
+            trace: self.trace_scope().compaction(id),
+            history: self.history_messages().cloned().collect(),
+            has_attachment_reference: self.has_attachment_history(),
+            reason: self.context_limit.or(reason),
+            before: self.history_tokens(),
+            started: std::time::Instant::now(),
+        })
+    }
+
+    pub(super) fn finish_compaction(
+        &mut self,
+        id: u64,
+        result: Result<Summary, String>,
+    ) -> Result<(), String> {
+        if !self
+            .compaction
+            .as_ref()
+            .is_some_and(|(active, _)| *active == id)
+        {
+            return Err("这次压缩已结束".into());
+        }
+        self.compaction = None;
+        let trace = self.trace_scope().compaction(id);
+        match result {
+            Ok(summary) => {
+                self.summary = Some(summary);
+                self.history.clear();
+                self.context_revision += 1;
+                self.context_limit = None;
+                trace.record(
+                    "context_compaction_finished",
+                    || json!({"status":"succeeded"}),
+                );
+            }
+            Err(error) => {
+                self.error = Some(error);
+                trace.record("context_compaction_finished", || json!({"status":"failed"}));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn recent_memory_context(&self, before: usize) -> Vec<String> {
@@ -231,7 +389,7 @@ impl Session {
             .iter()
             .rev()
             .filter(|message| message.role == "user")
-            .take(MAX_CONTEXT_TURNS)
+            .take(RECENT_MEMORY_MESSAGES)
             .map(|message| {
                 message
                     .memory_context
@@ -425,17 +583,19 @@ impl Session {
         id: u64,
         result: Result<TurnResult, String>,
     ) -> Result<(), String> {
-        self.finish_reply_with_memory(id, result, |_| panic!("test must check memory commit"))
+        self.finish_reply_with_memory(id, result.map_err(Into::into), |_| {
+            panic!("test must check memory commit")
+        })
     }
 
     pub(super) fn finish_reply_with_memory(
         &mut self,
         id: u64,
-        result: Result<TurnResult, String>,
+        result: Result<TurnResult, TurnFailure>,
         commit_memory: impl FnOnce(StagedMemory) -> MemoryFeedback,
     ) -> Result<(), String> {
         let display_index = self.active_reply(id)?.display_index;
-        self.reply = None;
+        let reply = self.reply.take().expect("the reply is active");
         self.attachment_conflicts.clear();
         if let Some(index) = display_index {
             self.messages[index].completed = true;
@@ -469,18 +629,45 @@ impl Session {
                     self.messages[index].used_skills = turn.used_skills;
                     self.messages[index].memory_feedback = feedback;
                 }
-                self.history.push(HistoryTurn {
-                    messages: turn.messages,
-                    has_attachment_reference: turn.has_attachment_reference,
-                });
-                if self.history.len() > MAX_CONTEXT_TURNS {
-                    self.history.remove(0);
-                }
+                self.history.push(HistoryTurn::new(
+                    turn.messages,
+                    turn.has_attachment_reference,
+                ));
+                self.context_revision += 1;
                 trace.record("turn_completed", || json!({}));
             }
-            Err(error) => self.error = Some(error),
+            Err(TurnFailure::ContextLimit { reason, retained }) => {
+                self.context_limit = Some(reason);
+                self.context_revision += 1;
+                if let Some(turn) = retained {
+                    self.history.push(HistoryTurn::new(
+                        turn.messages,
+                        turn.has_attachment_reference,
+                    ));
+                    self.append_interrupted_status(turn.operations);
+                } else if display_index.is_none() {
+                    self.messages.pop();
+                    self.rejected_draft = Some(RejectedDraft {
+                        id,
+                        parts: reply.draft,
+                    });
+                }
+            }
+            Err(TurnFailure::Request(error)) => self.error = Some(error),
         }
         Ok(())
+    }
+
+    fn append_interrupted_status(&mut self, text: String) {
+        self.messages.push(Message {
+            role: "assistant",
+            text,
+            total_tokens: None,
+            used_skills: Vec::new(),
+            completed: true,
+            memory_feedback: None,
+            memory_context: None,
+        });
     }
 }
 

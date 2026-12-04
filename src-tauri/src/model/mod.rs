@@ -68,11 +68,15 @@ trait ModelAdapter: Send + Sync {
         UNKNOWN_ATTACHMENT_TEXT_BUDGET_BYTES
     }
 
+    fn context_window(&self, _model: &str) -> Option<ContextWindow> {
+        None
+    }
+
     fn complete<'a>(
         &'a self,
         model: &'a str,
         request: ChatRequest<'a>,
-    ) -> AdapterFuture<'a, Completion>;
+    ) -> AdapterFuture<'a, Completion, ChatError>;
 
     fn complete_image_json<'a>(
         &'a self,
@@ -80,6 +84,34 @@ trait ModelAdapter: Send + Sync {
         key: &'a str,
         request: ImageRequest<'a>,
     ) -> AdapterFuture<'a, String, ImageRequestError>;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ContextWindow {
+    pub(crate) tokens: usize,
+    pub(crate) reply_tokens: usize,
+    pub(crate) image_tokens: usize,
+}
+
+#[derive(Debug)]
+pub(crate) enum ChatError {
+    ContextLimit,
+    Request(String),
+}
+
+impl From<String> for ChatError {
+    fn from(message: String) -> Self {
+        Self::Request(message)
+    }
+}
+
+impl std::fmt::Display for ChatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ContextLimit => f.write_str("模型报告对话上下文超过容量"),
+            Self::Request(message) => f.write_str(message),
+        }
+    }
 }
 
 pub(crate) struct PngImage {
@@ -329,6 +361,14 @@ impl ChatClient {
         &self.route.provider
     }
 
+    pub(crate) fn model(&self) -> &str {
+        &self.route.model
+    }
+
+    pub(crate) fn context_window(&self) -> Option<ContextWindow> {
+        self.adapter.context_window(self.model())
+    }
+
     fn attachment_image_limits(&self, image_count: usize) -> Option<ImageLimits> {
         self.adapter
             .attachment_image_limits(&self.route.model, image_count)
@@ -377,8 +417,22 @@ impl ChatClient {
         tools: &[ToolDefinition],
         cancel: &CancellationToken,
         trace: Option<&ChatTrace<'_>>,
-        mut on_text: impl FnMut(&str) + Send,
+        on_text: impl FnMut(&str) + Send,
     ) -> Result<Completion, String> {
+        self.complete_with_context(key, messages, tools, cancel, trace, on_text)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn complete_with_context(
+        &self,
+        key: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        cancel: &CancellationToken,
+        trace: Option<&ChatTrace<'_>>,
+        mut on_text: impl FnMut(&str) + Send,
+    ) -> Result<Completion, ChatError> {
         self.adapter
             .complete(
                 &self.route.model,

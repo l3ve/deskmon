@@ -116,6 +116,11 @@ export class DraftComposer {
     this.write([], { start: 0, end: 0 });
   }
 
+  restoreDraft(parts: DraftPart[]): void {
+    const end = draftLength(parts);
+    this.write(parts, { start: end, end });
+  }
+
   setAttachments(attachments: readonly Attachment[], excluded: Set<number>): void {
     this.attachments = new Map(attachments.map(item => [item.id, item]));
     this.excluded = new Set(excluded);

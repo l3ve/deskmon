@@ -24,7 +24,7 @@
 - `src-tauri/src/settings/`: 私有偏好状态和事务提交；`storage.rs` 管设置文件及迁移，`window.rs` 管设置窗口。`app_preferences.rs` 编排跨功能设置保存和设置页快照。
 - `src-tauri/src/screenshot/shortcut.rs`: 截图热键绑定事务、录入暂停/恢复和原生回调。
 - `src-tauri/src/platform/`: 通用主线程调度、快捷键注册标识、窗口前置、对话框、剪贴板基础操作和应用数据原子替换。
-- `src-tauri/src/assistant/`: `session.rs` 管会话和最近完整轮次，`turn.rs` 管模型与工具编排，`desktop.rs` 管窗口、命令和事件发布，`preferences.rs` 定义助手配置。
+- `src-tauri/src/assistant/`: `session.rs` 管会话、聊天记录和模型历史，`context.rs` 管 token 估算、85% 门槛和历史压缩，`turn.rs` 管模型与工具编排，`desktop.rs` 管窗口、命令和事件发布，`preferences.rs` 定义助手配置。
 - `src-tauri/src/assistant/skills/` 管本地 Skill 登记、目录验证、按轮加载和管理命令。
 - `src-tauri/src/assistant/memory/` 管个性记忆。采集、作用域与检索规则从 `policy.rs` 接入，`store.rs` 拥有计分、删除、撤销与本机原子写入，`desktop.rs` 编排手动总结和管理命令。
 - `src-tauri/src/assistant/tools/bash.rs` 管 Bash 工具参数与授权声明，`platform/bash/` 管 macOS 沙箱和进程生命周期。
@@ -64,6 +64,7 @@
 - `docs/prds/016-ai-skills-and-bash.md`: 本地 Skill 登记、自动匹配与 `@` 调用、通用 Bash 和全局 3 级权限需求。
 - `docs/prds/017-ai-assistant-memory.md`: 个性记忆的证据判定、作用域、候选计分、提示词组装和管理需求。
 - `docs/designs/agent-preferences.md`: Agent 标签页、共用模型服务和个性记忆入口的设计决策。
+- `docs/prds/018-ai-context-compaction.md`：对话上下文预算、手动压缩、超限恢复和诊断日志的规格。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
 - `.ai/logs/`: 按日期保存工程日志；历史日志保持原貌。
@@ -160,6 +161,8 @@
 - AI 对话默认接入 DeepSeek，也可以配置 HTTPS Chat Completions 端点。对话和截图各有独立模型名。DeepSeek 继续使用旧钥匙串条目，兼容服务凭据按完整规范化端点隔离。
 - 模型服务接入通过 `ModelAdapter` 实现对话和截图转写，在模型配置入口注册。对话历史使用 `ChatMessage`，具体协议的消息编解码由适配器处理。
 - 每次对话模型请求发送完整工具定义。工具调用和结果作为对话轮次的一部分保存，并按调用 ID 成对回传。
+- 已知模型的发送门槛为预计输入达到上下文上限的 85%。容量由适配器内置。工具续发按完整容量扣除输出额度后校验。
+- 手动压缩用一份摘要替换全部模型历史，保留界面消息和草稿。已有摘要会参与再次压缩；压缩和随后的请求用 `compactionId` 关联。
 - System Prompt 在 AI 偏好设置编辑并保存到 settings.json，保存后下一轮生效。本轮发送时固定提示词供全部工具往返使用。缺失字段及恢复默认使用 `model/mod.rs` 的默认提示词。
 - 个性记忆在显式附件与 Skill 分配容量后，按存储顺序将预算内所有可用主题整组加入提示词，作用域和条件交由模型解释。自动提案仅在本轮成功后写入，记忆工具载荷退出后续历史。日志 `memoryContextBytes` 同时包含自动采集指令，验证具体词条是否注入要检查组装后的提示词，并用空历史隔离会话内回忆。
 - 自动记忆由模型判断长期性和原意、生成主题与词条。程序按本轮用户原话、字段、凭据、作用域和已有主题 ID 校验；有效 ID 沿用同作用域和条件下的现有主题，明确替换单独核对用户的更正依据。

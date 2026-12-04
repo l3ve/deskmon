@@ -31,6 +31,23 @@ interface Snapshot {
   sessionGrants?: SessionPermissionGrant[];
   attachments: Attachment[];
   attachmentConflict: AttachmentConflict | null;
+  contextRevision: number;
+  canCompact: boolean;
+  compacting: boolean;
+  contextLimit: "estimated" | "model" | "followUp" | null;
+  rejectedDraft: { id: number; parts: DraftPart[] } | null;
+}
+
+interface ContextUsage {
+  limit: number | null;
+  estimatedTokens: number;
+  blocked: boolean;
+  draftTooLarge: boolean;
+}
+
+interface DraftCheck {
+  context: ContextUsage;
+  error: string | null;
 }
 
 interface ApprovalCard {
@@ -74,6 +91,9 @@ class AssistantController {
   private checkingDraft = 0;
   private checkTimer: number | undefined;
   private checkFeedback: string | null = null;
+  private estimatedUsage: ContextUsage | null = null;
+  private exactUsage: ContextUsage | null = null;
+  private restoredDraftId: number | null = null;
   private skillListRequest = 0;
   private skillListError: string | null = null;
   private readingAttachments = false;
@@ -98,7 +118,10 @@ class AssistantController {
   );
   private readonly inputHint = element("small", "assistant-hint");
   private readonly attachmentStatus = element("small", "assistant-hint assistant-attachment-status");
+  private readonly contextStatus = element("small", "assistant-hint assistant-context-status");
   private readonly send = action("发送", "assistant-primary");
+  private readonly compact = action("压缩上下文");
+  private readonly restore = action("恢复上次草稿");
   private readonly stopReply = action("停止回复");
   private readonly reset = action("新建对话");
   private readonly openSettings = action("打开模型服务设置");
@@ -139,10 +162,11 @@ class AssistantController {
     this.inputHint.id = "assistant-input-hint";
     this.attachmentStatus.setAttribute("role", "status");
     this.attachmentStatus.hidden = true;
+    this.contextStatus.setAttribute("role", "status");
     const composerActions = element("div", "assistant-actions");
-    composerActions.append(this.stopReply, this.send);
+    composerActions.append(this.restore, this.stopReply, this.compact, this.send);
     const composerHints = element("div", "assistant-composer-hints");
-    composerHints.append(this.inputHint, this.attachmentStatus);
+    composerHints.append(this.contextStatus, this.inputHint, this.attachmentStatus);
     composerBar.append(composerHints, composerActions);
     this.composer.append(this.error, this.editor.root, composerBar);
     shell.append(header, workspace, this.composer);
@@ -153,7 +177,11 @@ class AssistantController {
       void this.submit();
     });
     this.stopReply.addEventListener("click", () => void this.run("assistant_stop_reply"));
-    this.reset.addEventListener("click", () => void this.run("assistant_reset"));
+    this.reset.addEventListener("click", () => void this.resetChat());
+    this.compact.addEventListener("click", () => void this.run("assistant_compact", {
+      estimatedLimit: Boolean((this.exactUsage ?? this.estimatedUsage)?.blocked),
+    }));
+    this.restore.addEventListener("click", () => this.restoreRejectedDraft(true));
     this.openSettings.addEventListener("click", () => void this.run("assistant_open_settings"));
     this.render();
   }
@@ -173,7 +201,9 @@ class AssistantController {
       this.renderError();
     }
     await Promise.all([this.refresh(), this.refreshSkills()]);
+    this.scheduleDraftCheck();
     window.addEventListener("focus", () => {
+      this.exactUsage = null;
       void this.refresh().then(() => this.scheduleDraftCheck());
       void this.refreshSkills();
     });
@@ -259,9 +289,13 @@ class AssistantController {
       this.removingAttachments.clear();
       this.unreferencedAttachments.clear();
       this.editor.clear();
+      this.restoredDraftId = null;
     }
     this.syncAttachments();
-    if (snapshot.providerName !== previous?.providerName || snapshot.keyConfigured !== previous?.keyConfigured) {
+    this.restoreRejectedDraft(false);
+    if (scopeChanged || snapshot.contextRevision !== previous?.contextRevision
+      || snapshot.providerName !== previous?.providerName || snapshot.keyConfigured !== previous?.keyConfigured) {
+      this.exactUsage = null;
       this.scheduleDraftCheck();
     }
 
@@ -289,9 +323,14 @@ class AssistantController {
     this.editor.focus();
     this.readingAttachments = attachmentIds(parts).size > 0;
     this.cancelDraftCheck();
-    const sent = await this.run("assistant_send", { parts });
+    const sent = await this.run<ContextUsage | null>("assistant_send", { parts }, usage => {
+      if (!usage) return true;
+      if (this.snapshot?.scopeId === scope && this.editor.version === version) this.exactUsage = usage;
+      return false;
+    });
     this.readingAttachments = false;
-    if (sent && this.snapshot?.scopeId === scope && this.editor.version === version && !this.editor.isComposing) {
+    if (sent && this.snapshot?.scopeId === scope && this.editor.version === version && !this.editor.isComposing
+      && !this.snapshot?.rejectedDraft) {
       this.editor.clear();
     }
     this.scheduleDraftCheck();
@@ -299,7 +338,27 @@ class AssistantController {
     this.renderControls();
   }
 
+  private async resetChat(): Promise<void> {
+    const hasDraft = prepareDraft(this.editor.draft).length > 0;
+    await this.run("assistant_reset", { confirmDraft: hasDraft && this.hasContextLimit() });
+  }
+
+  private restoreRejectedDraft(append: boolean): void {
+    const rejected = this.snapshot?.rejectedDraft;
+    if (!rejected || this.restoredDraftId === rejected.id || this.editor.isComposing) return;
+    const current = prepareDraft(this.editor.draft);
+    if (sameDraft(current, rejected.parts)) {
+      this.restoredDraftId = rejected.id;
+      return;
+    }
+    if (current.length && !append) return;
+    this.restoredDraftId = rejected.id;
+    this.editor.restoreDraft(current.length ? [...rejected.parts, { type: "text", text: "\n\n" }, ...current] : rejected.parts);
+  }
+
   private draftChanged(previous: readonly DraftPart[]): void {
+    this.exactUsage = null;
+    this.estimatedUsage = null;
     const current = attachmentIds(this.editor.draft);
     for (const id of attachmentIds(previous)) {
       if (!current.has(id) && this.attachments.some(item => item.id === id && !item.sent)) {
@@ -367,31 +426,35 @@ class AssistantController {
   private scheduleDraftCheck(): void {
     this.cancelDraftCheck();
     const parts = prepareDraft(this.editor.draft);
-    if (!this.snapshot || this.operation === "assistant_send" || !parts.some(part => part.type !== "text")) return;
+    if (!this.snapshot || this.operation === "assistant_send") return;
     const checkId = this.checkingDraft;
     this.checkTimer = window.setTimeout(() => void this.checkDraft(checkId, parts), 180);
   }
 
   private async checkDraft(checkId: number, parts: DraftPart[]): Promise<void> {
-    let error: string | null;
+    let check: DraftCheck | undefined;
+    let error: string | null = null;
     try {
-      error = await invoke<string | null>("assistant_check_attachments", { parts });
+      check = await invoke<DraftCheck>("assistant_check_draft", { parts });
     } catch (reason) {
       error = String(reason);
     }
     if (checkId !== this.checkingDraft) return;
-    this.checkFeedback = error;
+    this.checkFeedback = check?.error ?? error;
+    this.estimatedUsage = check?.context ?? null;
     this.renderError();
+    this.renderControls();
   }
 
-  private async run(command: string, args?: Record<string, unknown>): Promise<boolean> {
+  private async run<T = void>(command: string, args?: Record<string, unknown>, acceptResult?: (value: T) => boolean): Promise<boolean> {
     if (this.operation) return false;
     this.operation = command;
     this.feedback = null;
     this.renderControls();
     this.renderError();
     try {
-      await invoke<void>(command, args);
+      const result = await invoke<T>(command, args);
+      if (acceptResult && !acceptResult(result)) return false;
       if (command !== "assistant_open_settings") await this.refresh();
       return true;
     } catch (error) {
@@ -607,16 +670,38 @@ class AssistantController {
     this.error.hidden = !error;
   }
 
+  private hasContextLimit(): boolean {
+    return Boolean((this.exactUsage ?? this.estimatedUsage)?.blocked || this.snapshot?.contextLimit);
+  }
+
   private renderControls(): void {
     const snapshot = this.snapshot;
     const busy = Boolean(this.operation);
     const draft = prepareDraft(this.editor.draft);
-    this.send.disabled = !snapshot?.keyConfigured || snapshot.replyRunning || busy || this.pendingDrops > 0
+    const usage = this.exactUsage ?? this.estimatedUsage;
+    const rejected = snapshot?.rejectedDraft;
+    const modelBlocked = Boolean(snapshot?.contextLimit && (!rejected || sameDraft(draft, rejected.parts)));
+    this.send.disabled = !snapshot?.keyConfigured || snapshot.replyRunning || snapshot.compacting || busy || this.pendingDrops > 0
+      || Boolean(usage?.blocked) || modelBlocked
       || !draft.length || draft.some(part => part.type === "attachment" && this.removingAttachments.has(part.id));
+    this.compact.hidden = !snapshot?.canCompact && !this.hasContextLimit();
+    this.compact.disabled = !snapshot?.keyConfigured || !snapshot.canCompact || snapshot.replyRunning || snapshot.compacting || busy;
+    this.restore.hidden = !rejected || rejected.id === this.restoredDraftId;
+    this.restore.disabled = busy;
+    const contextMessage = snapshot?.compacting ? "正在压缩上下文…"
+      : usage?.draftTooLarge ? "本轮输入超过发送门槛，请缩短草稿或移除附件。"
+      : modelBlocked && !snapshot?.canCompact ? "本轮请求超过模型容量，请缩短草稿或移除附件。"
+      : modelBlocked ? "本轮请求超过模型上下文容量，请压缩上下文或新建对话。"
+      : usage?.blocked ? "预计输入已达模型上下文上限的 85%，请压缩上下文或新建对话。"
+      : usage?.limit === null ? "模型上限未知" : "";
+    this.contextStatus.hidden = !contextMessage;
+    this.contextStatus.classList.toggle("is-blocked", Boolean(usage?.blocked || modelBlocked));
+    setText(this.contextStatus, contextMessage);
     this.attachmentStatus.hidden = !this.readingAttachments && !this.pendingDrops;
     setText(this.attachmentStatus, this.readingAttachments ? "正在读取附件…" : "正在添加附件…");
     this.shelf.render(this.attachments, this.removingAttachments, this.readingAttachments || this.operation === "assistant_send");
-    this.stopReply.hidden = !snapshot?.replyRunning;
+    this.stopReply.hidden = !snapshot?.replyRunning && !snapshot?.compacting;
+    setText(this.stopReply, snapshot?.compacting ? "取消压缩" : "停止回复");
     this.stopReply.disabled = busy;
     this.reset.disabled = !snapshot || busy;
     this.openSettings.disabled = busy;
@@ -624,6 +709,14 @@ class AssistantController {
     this.conflict.querySelectorAll("button").forEach(button => { button.disabled = busy; });
     this.sessionPermissions.querySelectorAll("button").forEach(button => { button.disabled = busy; });
   }
+}
+
+function sameDraft(left: readonly DraftPart[], right: readonly DraftPart[]): boolean {
+  return left.length === right.length && left.every((part, index) => {
+    const other = right[index];
+    if (part.type === "text") return other.type === "text" && part.text === other.text;
+    return other.type !== "text" && part.type === other.type && part.id === other.id;
+  });
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(

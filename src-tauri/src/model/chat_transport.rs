@@ -1,11 +1,11 @@
 use super::{
     credential,
     image_upload::{self, ImageLimits},
-    AdapterFuture, ChatMessage, ChatRequest, ChatTrace, Completion, ImageRequest,
+    AdapterFuture, ChatError, ChatMessage, ChatRequest, ChatTrace, Completion, ImageRequest,
     ImageRequestError, ModelAdapter, Provider, ToolCall, ToolDefinition, INVALID_SETTINGS,
 };
 use reqwest::{header::ACCEPT, redirect::Policy, StatusCode, Url};
-use serde::{de::IgnoredAny, Deserialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -89,7 +89,7 @@ impl ModelAdapter for Compatible {
         &'a self,
         model: &'a str,
         request: ChatRequest<'a>,
-    ) -> AdapterFuture<'a, Completion> {
+    ) -> AdapterFuture<'a, Completion, ChatError> {
         Box::pin(
             self.transport
                 .complete(request, |request| chat_body(model, request)),
@@ -198,11 +198,11 @@ impl Transport {
         &self,
         request: ChatRequest<'_>,
         body: impl FnOnce(&ChatRequest<'_>) -> Value + Send,
-    ) -> Result<Completion, String> {
+    ) -> Result<Completion, ChatError> {
         let started = Instant::now();
         let trace = request.trace;
         let result = if request.cancel.is_cancelled() {
-            Err(self.cancellation_error())
+            Err(self.cancellation_error().into())
         } else {
             let body = body(&request);
             self.complete_stream(body, request).await
@@ -222,14 +222,14 @@ impl Transport {
                     })
                 }),
                 Err(error) => {
-                    let kind = if error == &self.cancellation_error() {
+                    let kind = if request_cancelled(error, &self.cancellation_error()) {
                         "llm_cancelled"
                     } else {
                         "llm_error"
                     };
                     trace(
                         kind,
-                        &|| json!({"elapsedMs":started.elapsed().as_millis(),"message":error}),
+                        &|| json!({"elapsedMs":started.elapsed().as_millis(),"message":error.to_string()}),
                     );
                 }
             }
@@ -245,7 +245,7 @@ impl Transport {
         &self,
         body: Value,
         request: ChatRequest<'_>,
-    ) -> Result<Completion, String> {
+    ) -> Result<Completion, ChatError> {
         let ChatRequest {
             key,
             cancel,
@@ -254,7 +254,7 @@ impl Transport {
             ..
         } = request;
         if cancel.is_cancelled() {
-            return Err(self.cancellation_error());
+            return Err(self.cancellation_error().into());
         }
         if let Some(trace) = trace {
             trace(
@@ -271,7 +271,7 @@ impl Transport {
 
         let mut response = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(self.cancellation_error()),
+            _ = cancel.cancelled() => return Err(self.cancellation_error().into()),
             result = request.send() => result.map_err(|err| self.connection_error(err))?,
         };
         if let Some(trace) = trace {
@@ -282,8 +282,30 @@ impl Transport {
                 })
             });
         }
-        if !response.status().is_success() {
-            return Err(self.provider_error(status_error(response.status())));
+        let status = response.status();
+        if !status.is_success() {
+            if matches!(status.as_u16(), 400 | 413 | 422) {
+                let mut body = Vec::new();
+                loop {
+                    let chunk = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(self.cancellation_error().into()),
+                        chunk = response.chunk() => chunk,
+                    };
+                    let Ok(Some(chunk)) = chunk else { break };
+                    if body.len() + chunk.len() > 64 * 1024 {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                if serde_json::from_slice::<Value>(&body)
+                    .ok()
+                    .is_some_and(|value| context_error(&value["error"]))
+                {
+                    return Err(ChatError::ContextLimit);
+                }
+            }
+            return Err(self.provider_error(status_error(status)).into());
         }
 
         let mut stream = Stream {
@@ -293,7 +315,7 @@ impl Transport {
         loop {
             let chunk = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(self.cancellation_error()),
+                _ = cancel.cancelled() => return Err(self.cancellation_error().into()),
                 result = response.chunk() => result.map_err(|err| self.interrupted(err))?,
             };
             let Some(chunk) = chunk else {
@@ -305,7 +327,10 @@ impl Transport {
                 }
             });
             if cancel.is_cancelled() {
-                return Err(self.cancellation_error());
+                return Err(self.cancellation_error().into());
+            }
+            if stream.context_limit {
+                return Err(ChatError::ContextLimit);
             }
             if complete.map_err(|detail| self.provider_error(detail))? {
                 break;
@@ -313,8 +338,35 @@ impl Transport {
         }
         stream
             .finish()
-            .map_err(|detail| self.provider_error(detail))
+            .map_err(|detail| self.provider_error(detail).into())
     }
+}
+
+fn request_cancelled(error: &ChatError, cancellation_message: &str) -> bool {
+    matches!(error, ChatError::Request(message) if message == cancellation_message)
+}
+
+fn context_error(error: &Value) -> bool {
+    if ["code", "type"].iter().any(|field| {
+        matches!(
+            error[*field].as_str(),
+            Some(
+                "context_length_exceeded"
+                    | "context_window_exceeded"
+                    | "prompt_too_long"
+                    | "input_too_long"
+            )
+        )
+    }) {
+        return true;
+    }
+    let message = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    message.contains("maximum context length")
+        || message.contains("context window")
+            && (message.contains("exceed") || message.contains("too long"))
 }
 
 pub(super) fn chat_body(model: &str, request: &ChatRequest<'_>) -> Value {
@@ -454,12 +506,13 @@ struct Stream<'a> {
     finish_reason: Option<Finish>,
     done: bool,
     total_tokens: Option<u64>,
+    context_limit: bool,
 }
 
 #[derive(Deserialize)]
 struct Event {
     choices: Option<Vec<Choice>>,
-    error: Option<IgnoredAny>,
+    error: Option<Value>,
     usage: Option<Usage>,
 }
 
@@ -585,7 +638,8 @@ impl Stream<'_> {
         }
         let event: Event = serde_json::from_str(data).map_err(|_| MALFORMED)?;
         self.data.clear();
-        if event.error.is_some() {
+        if let Some(error) = event.error {
+            self.context_limit = context_error(&error);
             return Err(SERVER_ERROR);
         }
         if let Some(usage) = event.usage {
