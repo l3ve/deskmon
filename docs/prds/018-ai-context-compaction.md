@@ -1,6 +1,6 @@
 # PRD 018 · AI 对话上下文预算与压缩
 
-- **状态** 已在开发分支实现。原生交互和真实模型待验收。
+- **状态** 已实现。原生交互和真实模型待验收。[合并记录](https://github.com/l3ve/deskmon/pull/34)
 - **创建日期** 2026-12-04
 - **覆盖关系** 本文替代 [DeepSeek 对话初始设计](../superpowers/specs/2026-11-30-deepseek-assistant-design.md) 与 [PRD 015](015-ai-conversation-attachments.md) 中最多保留 12 个完整轮次的规则。
 
