@@ -1,10 +1,19 @@
+import { createRequire } from "node:module";
 import { defineConfig } from "vite";
+
+const resolveDependency = createRequire(import.meta.url).resolve;
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(async () => ({
+  resolve: {
+    alias: {
+      // The browser entry reads document, which is unavailable in the Markdown worker.
+      "decode-named-character-reference": resolveDependency("decode-named-character-reference"),
+    },
+  },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

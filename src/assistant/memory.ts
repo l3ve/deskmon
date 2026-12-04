@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { displaysReply, markdownSelection } from "./markdown";
 import {
   memoryScopeKey, reconcileMemoryFocus, resolveMemoryLink, scopedMemoryTopics, validMemorySelection,
   type MemoryAction, type MemoryCandidate, type MemoryDecision, type MemoryFeedback, type MemoryFocus,
@@ -13,6 +14,7 @@ interface ChatSelection {
   messageIndex: number;
   start: number;
   end: number;
+  rendered?: { replyId: number; text: string };
 }
 
 interface SummaryWork {
@@ -23,7 +25,7 @@ interface SummaryWork {
 
 interface MemoryChat {
   scopeId: number;
-  messages: { role: "user" | "assistant"; text: string; completed?: boolean }[];
+  messages: { role: "user" | "assistant"; text: string; completed?: boolean; replyId?: number }[];
 }
 
 type MemoryLink = Pick<SavedMemory, "topicId" | "candidateId">;
@@ -551,7 +553,8 @@ export class AssistantMemory {
     work.canceling = true;
     this.updateSelectionButton();
     try {
-      const cancelled = await invoke<boolean>("assistant_memory_cancel_summarize", { ...work.selection });
+      const { scopeId, messageIndex, start, end } = work.selection;
+      const cancelled = await invoke<boolean>("assistant_memory_cancel_summarize", { scopeId, messageIndex, start, end });
       if (this.summary !== work) return;
       if (!cancelled) {
         work.canceling = false;
@@ -709,7 +712,15 @@ function chatSelection(messages: HTMLElement, chat: MemoryChat, range: Range): C
   if (!startBody || startBody !== endBody || startBody.parentElement?.parentElement !== messages) return null;
   const messageIndex = Array.from(messages.children).indexOf(startBody.parentElement);
   const message = chat.messages[messageIndex];
-  if (!message || (message.role === "assistant" && !message.completed) || startBody.textContent !== message.text) return null;
+  if (!message || (message.role === "assistant" && !message.completed)) return null;
+  if (message.replyId !== undefined) {
+    if (!displaysReply(startBody, message.text)) return null;
+    const selection = markdownSelection(startBody, range);
+    if (!selection) return null;
+    const { start, end, text } = selection;
+    return { scopeId: chat.scopeId, messageIndex, start, end, rendered: { replyId: message.replyId, text } };
+  }
+  if (startBody.textContent !== message.text) return null;
   const prefix = document.createRange();
   prefix.selectNodeContents(startBody);
   prefix.setEnd(range.startContainer, range.startOffset);
@@ -718,8 +729,8 @@ function chatSelection(messages: HTMLElement, chat: MemoryChat, range: Range): C
   return offsets ? { scopeId: chat.scopeId, messageIndex, ...offsets } : null;
 }
 
-function messageBody(node: Node): Element | null {
-  return (node instanceof Element ? node : node.parentElement)?.closest(".assistant-message-text") ?? null;
+function messageBody(node: Node): HTMLElement | null {
+  return (node instanceof Element ? node : node.parentElement)?.closest<HTMLElement>(".assistant-message-text") ?? null;
 }
 
 function scopeEditor(scopes: MemoryScope[], initial: string, allowGlobal: boolean) {
