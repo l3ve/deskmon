@@ -1,4 +1,5 @@
 import type { Definition, RootContent, Table } from "mdast";
+import { createExternalLink } from "../external-link";
 import type { HighlightedCode, ParsedMarkdown } from "./parser";
 
 export interface Actions {
@@ -140,34 +141,15 @@ function renderNode(node: RootContent, context: Context): Node {
     case "link":
     case "linkReference": {
       const destination = node.type === "link" ? node : context.definitions.get(node.identifier);
-      const url = webUrl(destination?.url);
-      if (!url) return tag("span", node.children);
-      const link = tag("a", node.children) as HTMLAnchorElement;
-      link.href = url;
+      const link = createExternalLink(document, destination?.url, url => context.actions.openLink(url));
+      if (!link) return tag("span", node.children);
+      for (const child of node.children) link.append(renderNode(child, context));
       if (destination?.title) link.title = destination.title;
-      link.addEventListener("click", event => {
-        event.preventDefault();
-        context.actions.openLink(url);
-      });
-      link.addEventListener("auxclick", event => {
-        event.preventDefault();
-        if (event.button === 1) context.actions.openLink(url);
-      });
       return link;
     }
     case "image":
     case "imageReference": return document.createTextNode(node.alt || literal(node, context.source));
     default: return document.createTextNode(literal(node, context.source));
-  }
-}
-
-function webUrl(value?: string): string | null {
-  if (!value || !/^https?:\/\//i.test(value)) return null;
-  try {
-    const url = new URL(value);
-    return url.href;
-  } catch {
-    return null;
   }
 }
 
