@@ -230,9 +230,11 @@ export class AssistantMemory {
         this.notice.textContent = `未能生成整理预览。${String(error)}`;
       }
     } finally {
-      this.organizationRunning = false;
-      this.updateOrganizationControls();
-      if (this.organization) this.organizationPanel.querySelector<HTMLElement>("h3")?.focus();
+      if (generation === this.organizationGeneration) {
+        this.organizationRunning = false;
+        this.updateOrganizationControls();
+        if (this.organization) this.organizationPanel.querySelector<HTMLElement>("h3")?.focus();
+      }
     }
   }
 
@@ -240,7 +242,10 @@ export class AssistantMemory {
     const heading = element("h3", "", `整理预览 · ${scope}`);
     heading.tabIndex = -1;
     const comparison = element("div", "assistant-memory-comparison");
-    comparison.append(organizationColumn("整理前", preview.before), organizationColumn("整理后", preview.after));
+    comparison.append(
+      organizationColumn("整理前", preview.before),
+      organizationColumn("整理后", preview.after, preview),
+    );
     const actions = element("div", "assistant-memory-actions");
     const cancel = button("取消");
     const apply = button("应用整理");
@@ -261,6 +266,7 @@ export class AssistantMemory {
 
   private discardOrganization(): void {
     this.organizationGeneration++;
+    this.organizationRunning = false;
     if (this.organization) void this.releaseOrganization(this.organization.id);
     this.organization = null;
     this.organizationPanel.replaceChildren();
@@ -659,7 +665,14 @@ export class AssistantMemory {
   }
 }
 
-function organizationColumn(label: string, topics: MemoryTopic[]): HTMLElement {
+function organizationOrigins(preview: MemoryOrganizationPreview): Map<number, { topic: string; text: string }> {
+  return new Map(preview.before.flatMap(topic => topic.candidates.map(candidate => [
+    candidate.id, { topic: topicLabel(topic), text: candidate.text },
+  ])));
+}
+
+function organizationColumn(label: string, topics: MemoryTopic[], preview?: MemoryOrganizationPreview): HTMLElement {
+  const origins = preview && organizationOrigins(preview);
   const column = element("section", "assistant-memory-comparison-column");
   column.append(element("h4", "", label));
   for (const topic of topics) {
@@ -669,7 +682,16 @@ function organizationColumn(label: string, topics: MemoryTopic[]): HTMLElement {
     for (const candidate of topic.candidates) {
       const status = candidate.available ? `${candidate.confidence}%` : "已停用";
       const line = element("li", "");
-      line.append(element("span", "", candidate.text), element("span", "assistant-hint", status));
+      const result = element("div", "assistant-memory-comparison-candidate");
+      result.append(element("span", "", candidate.text), element("span", "assistant-hint", status));
+      line.append(result);
+      const sourceIds = preview?.sources[candidate.id] ?? [];
+      for (const id of sourceIds) {
+        const source = origins?.get(id);
+        if (source && (sourceIds.length > 1 || source.topic !== topicLabel(topic) || source.text !== candidate.text)) {
+          line.append(element("p", "assistant-hint", `来自「${source.topic}」 · ${source.text}`));
+        }
+      }
       list.append(line);
     }
     entry.append(list);

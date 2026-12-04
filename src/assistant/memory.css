@@ -285,13 +285,17 @@
   list-style: none;
 }
 
-.assistant-memory-comparison-topic li {
+.assistant-memory-comparison-candidate {
   display: flex;
   justify-content: space-between;
   gap: 8px;
   overflow-wrap: anywhere;
 }
 
-.assistant-memory-comparison-topic li .assistant-hint {
+.assistant-memory-comparison-candidate .assistant-hint {
   flex-shrink: 0;
+}
+
+.assistant-memory-comparison-topic li + li {
+  margin-top: 6px;
 }

@@ -921,3 +921,160 @@ fn organization_keeps_original_data_when_there_is_no_change_or_the_write_fails()
     assert_eq!(unchanged.topics[0].title, "提交说明语言");
     assert!(!unchanged.can_undo_organization);
 }
+
+#[test]
+fn organization_uses_latest_eligible_evidence_in_the_new_group() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("memory.json")).unwrap();
+    save(&store, vec![draft("提交说明用英文")], Source::Auto, "first");
+    let newer = save(
+        &store,
+        vec![in_topic("语言杂项", "提交说明用中文")],
+        Source::Auto,
+        "second",
+    )
+    .saved[0]
+        .candidate_id;
+    let interface = save(
+        &store,
+        vec![in_topic("语言杂项", "界面文案用英文")],
+        Source::Auto,
+        "third",
+    )
+    .saved[0]
+        .candidate_id;
+    let (_, preview) = organization_result(
+        &store,
+        &[
+            ("提交说明语言", &[newer], "提交说明用中文"),
+            ("界面文案语言", &[interface], "界面文案用英文"),
+        ],
+    );
+    let commit = preview
+        .after
+        .iter()
+        .find(|topic| topic.title == "提交说明语言")
+        .unwrap();
+    assert_eq!(commit.candidates[0].text, "提交说明用中文");
+    assert_eq!(commit.candidates[0].confidence, 60);
+    assert_eq!(commit.candidates[1].confidence, 40);
+}
+
+#[test]
+fn organization_moves_history_even_if_incoming_entries_reuse_the_old_topic() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("memory.json")).unwrap();
+    let old =
+        save(&store, vec![draft("提交说明用德文")], Source::Auto, "old").saved[0].candidate_id;
+    edit(
+        &store,
+        Action::Replace {
+            id: old,
+            text: "提交说明用中文".into(),
+        },
+    );
+    let paused = save(
+        &store,
+        vec![draft("提交说明用法文")],
+        Source::Auto,
+        "paused",
+    )
+    .saved[0]
+        .candidate_id;
+    let snapshot = edit(
+        &store,
+        Action::Confidence {
+            id: paused,
+            value: 0,
+        },
+    );
+    let selected = snapshot.topics[0]
+        .candidates
+        .iter()
+        .find(|entry| entry.available)
+        .unwrap()
+        .id;
+    let incoming = save(
+        &store,
+        vec![in_topic("提交信息语言", "提交说明使用英文")],
+        Source::Auto,
+        "incoming",
+    )
+    .saved[0]
+        .candidate_id;
+
+    let (_, preview) = organization_result(
+        &store,
+        &[
+            ("提交说明语言", &[incoming], "提交说明使用英文"),
+            ("提交文案默认语言", &[selected], "提交说明用中文"),
+        ],
+    );
+    let renamed = preview
+        .after
+        .iter()
+        .find(|topic| topic.title == "提交文案默认语言")
+        .unwrap();
+    assert_eq!(renamed.revoked[0].text, "提交说明用德文");
+    assert!(renamed
+        .candidates
+        .iter()
+        .any(|entry| entry.id == paused && !entry.available));
+    let reused = preview
+        .after
+        .iter()
+        .find(|topic| topic.title == "提交说明语言")
+        .unwrap();
+    assert!(reused.revoked.is_empty());
+    assert_eq!(reused.candidates.len(), 1);
+}
+
+#[test]
+fn organization_keeps_a_saved_link_and_shows_origins_when_split_results_all_merge() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(directory.path().join("memory.json")).unwrap();
+    let commit = save(
+        &store,
+        vec![draft("提交说明用中文")],
+        Source::Auto,
+        "commit",
+    )
+    .saved[0]
+        .candidate_id;
+    let interface = save(
+        &store,
+        vec![in_topic("界面文案语言", "界面文案用英文")],
+        Source::Auto,
+        "interface",
+    )
+    .saved[0]
+        .candidate_id;
+    let composite = save(
+        &store,
+        vec![in_topic("语言约定", "提交说明用中文，界面文案用英文")],
+        Source::Manual,
+        "combined",
+    );
+    let origin = composite.saved[0].candidate_id;
+    let (id, preview) = organization_result(
+        &store,
+        &[
+            ("提交说明语言", &[commit, origin], "提交说明用中文"),
+            ("界面文案语言", &[interface, origin], "界面文案用英文"),
+        ],
+    );
+    assert_eq!(preview.sources.get(&commit), Some(&vec![commit, origin]));
+    assert_eq!(
+        preview.sources.get(&interface),
+        Some(&vec![interface, origin])
+    );
+    let applied = store.finish_organization(&id, true).unwrap();
+    assert_eq!(applied.candidate_redirects.get(&origin), Some(&commit));
+
+    let restored = edit(&store, Action::UndoOrganization);
+    assert!(restored.candidate_redirects.is_empty());
+    assert!(restored
+        .topics
+        .iter()
+        .any(|topic| topic.title == "语言约定"));
+}

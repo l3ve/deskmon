@@ -388,7 +388,7 @@ impl Database {
                 .transpose()?;
             let text = bounded(&draft.text, MAX_TEXT, "记忆内容")?;
             groups
-                .entry((project, folded(&topic), condition.as_deref().map(folded)))
+                .entry(group_key(project, &topic, condition.as_deref()))
                 .or_default()
                 .push(Proposal {
                     topic,
@@ -406,13 +406,8 @@ impl Database {
         title: &str,
         condition: Option<&str>,
     ) -> Option<usize> {
-        let title = folded(title);
-        let condition = condition.map(folded);
-        self.topics.iter().position(|topic| {
-            topic.project == project
-                && folded(&topic.title) == title
-                && topic.condition.as_deref().map(folded) == condition
-        })
+        let key = group_key(project, title, condition);
+        self.topics.iter().position(|topic| topic.key() == key)
     }
 
     fn find_or_add_topic(
@@ -426,16 +421,7 @@ impl Database {
         }
         let id = self.id();
         let index = self.topics.len();
-        self.topics.push(Topic {
-            id,
-            project,
-            title,
-            condition,
-            candidates: Vec::new(),
-            revoked: Vec::new(),
-            latest: None,
-            paused_total: None,
-        });
+        self.topics.push(Topic::new(id, project, title, condition));
         index
     }
 
@@ -608,6 +594,23 @@ impl Database {
 }
 
 impl Topic {
+    fn new(id: u64, project: Option<u64>, title: String, condition: Option<String>) -> Self {
+        Self {
+            id,
+            project,
+            title,
+            condition,
+            candidates: Vec::new(),
+            revoked: Vec::new(),
+            latest: None,
+            paused_total: None,
+        }
+    }
+
+    fn key(&self) -> GroupKey {
+        group_key(self.project, &self.title, self.condition.as_deref())
+    }
+
     fn take_or_create(&mut self, id: u64, text: String, source: Source, time: u64) -> Candidate {
         if let Some(index) = self
             .candidates
@@ -809,6 +812,10 @@ fn manual_claim(selection: &str, group: &GroupKey, text: &str) -> Result<String,
     let parts = serde_json::to_vec(&(selection, group, folded(text)))
         .map_err(|_| "无法编码个性记忆的手动确认".to_string())?;
     Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(parts)))
+}
+
+fn group_key(project: Option<u64>, title: &str, condition: Option<&str>) -> GroupKey {
+    (project, folded(title), condition.map(folded))
 }
 
 fn folded(value: &str) -> String {

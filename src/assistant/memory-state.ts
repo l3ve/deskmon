@@ -43,6 +43,7 @@ export interface MemoryOrganizationPreview {
   id: string;
   before: MemoryTopic[];
   after: MemoryTopic[];
+  sources: Record<number, number[]>;
 }
 
 export interface SavedMemory {

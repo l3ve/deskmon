@@ -1,4 +1,7 @@
-use super::{bounded, folded, Candidate, Database, State, Store, Topic, MAX_TERM, MAX_TEXT};
+use super::{
+    bounded, folded, group_key, Candidate, Database, GroupKey, State, Store, Topic, MAX_TERM,
+    MAX_TEXT,
+};
 use crate::assistant::memory::{policy::contains_credential, Snapshot, TopicView};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,8 +22,6 @@ pub(crate) const ORGANIZATION_PROMPT: &str = concat!(
     "未被引用的词条保持原样。无需整理时输出 {\"proposals\":[]}。"
 );
 
-type TopicKey = (String, Option<String>);
-
 pub(crate) struct OrganizationRequest {
     pub(crate) id: String,
     pub(crate) input: String,
@@ -32,6 +33,7 @@ pub(crate) struct OrganizationPreview {
     id: String,
     pub(crate) before: Vec<TopicView>,
     pub(crate) after: Vec<TopicView>,
+    pub(crate) sources: BTreeMap<u64, Vec<u64>>,
 }
 
 #[derive(Serialize)]
@@ -72,14 +74,45 @@ struct Change {
     project: Option<u64>,
     before: Vec<(usize, Topic)>,
     after: Vec<(usize, Topic)>,
-    affected_keys: HashSet<TopicKey>,
+    affected_keys: HashSet<GroupKey>,
     redirected: Vec<u64>,
 }
 
 struct Destination {
+    key: GroupKey,
     title: String,
     condition: Option<String>,
     rows: Vec<Proposal>,
+    inherited: Vec<TopicHistory>,
+}
+
+struct TopicHistory {
+    source_slot: usize,
+    paused: Vec<Candidate>,
+    revoked: Vec<Candidate>,
+}
+
+#[derive(Clone, Copy)]
+struct SourceEntry<'a> {
+    topic: &'a Topic,
+    candidate: &'a Candidate,
+}
+
+impl SourceEntry<'_> {
+    fn scoring_evidence(self) -> Option<u64> {
+        // A group without a bonus can contain weights explicitly rebased by the user.
+        self.topic.latest.and(self.candidate.last_evidence)
+    }
+}
+
+type Sources<'a> = HashMap<u64, SourceEntry<'a>>;
+type Placements = HashMap<u64, HashSet<usize>>;
+
+#[derive(Default)]
+struct CandidateChanges {
+    used: HashSet<u64>,
+    redirects: BTreeMap<u64, u64>,
+    origins: BTreeMap<u64, Vec<u64>>,
 }
 
 impl Store {
@@ -132,7 +165,7 @@ impl Store {
         let mut state = self.lock()?;
         let project = state.organization_run(id)?.project;
         let mut preview = state.database.clone();
-        let change = organize(&mut preview, project, &proposals)?;
+        let (change, sources) = organize(&mut preview, project, &proposals)?;
         let views = |topics: &[(usize, Topic)]| {
             topics
                 .iter()
@@ -150,6 +183,7 @@ impl Store {
             id: id.into(),
             before,
             after,
+            sources,
         })
     }
 
@@ -167,7 +201,7 @@ impl Store {
         let run = state.organization_run(id)?;
         let proposals = run.proposals.as_deref().ok_or("请先生成整理预览")?;
         let mut next = state.database.clone();
-        let change = organize(&mut next, run.project, proposals)?;
+        let (change, _) = organize(&mut next, run.project, proposals)?;
         self.commit(&mut state, next)?;
         state.organization = None;
         state.organization_undo = Some(OrganizationUndo {
@@ -242,162 +276,84 @@ fn parse(content: &str) -> Result<Vec<Proposal>, String> {
     Ok(proposals)
 }
 
-fn key(title: &str, condition: Option<&str>) -> TopicKey {
-    (folded(title), condition.map(folded))
-}
-
-fn topic_key(topic: &Topic) -> TopicKey {
-    key(&topic.title, topic.condition.as_deref())
-}
-
 fn organize(
     database: &mut Database,
     project: Option<u64>,
     proposals: &[Proposal],
-) -> Result<Change, String> {
+) -> Result<(Change, BTreeMap<u64, Vec<u64>>), String> {
     let original: Vec<_> = scope_topics(database, project).cloned().collect();
-    let sources: HashMap<_, _> = original
+    let sources: Sources<'_> = original
         .iter()
-        .enumerate()
-        .flat_map(|(index, topic)| {
+        .flat_map(|topic| {
             topic
                 .candidates
                 .iter()
                 .filter(|candidate| candidate.weight > 0.0)
-                .map(move |candidate| (candidate.id, (index, candidate)))
+                .map(move |candidate| (candidate.id, SourceEntry { topic, candidate }))
         })
         .collect();
-    let (destinations, placements) = destinations(proposals, &original, &sources)?;
-    let mut topics = original.clone();
-    let by_key: BTreeMap<_, _> = original
+    let (mut destinations, placements) = destinations(proposals, &sources)?;
+    let by_key: HashMap<_, _> = original
         .iter()
         .enumerate()
-        .map(|(index, topic)| (topic_key(topic), index))
+        .map(|(index, topic)| (topic.key(), index))
         .collect();
-    let destination_keys: HashSet<_> = destinations
+    let target_keys: HashSet<_> = destinations
         .iter()
-        .map(|destination| key(&destination.title, destination.condition.as_deref()))
+        .map(|destination| destination.key.clone())
         .collect();
-    let handoffs = original
-        .iter()
-        .map(|topic| {
-            if destination_keys.contains(&topic_key(topic)) {
-                return None;
-            }
-            let mut active = topic.candidates.iter().filter(|entry| entry.weight > 0.0);
-            let id = active.next()?.id;
-            let assigned = placements.get(&id)?;
-            let destination = *assigned.iter().next()?;
-            (assigned.len() == 1
-                && active.all(|entry| {
-                    placements.get(&entry.id).is_some_and(|assigned| {
-                        assigned.len() == 1 && assigned.contains(&destination)
-                    })
-                }))
-            .then_some(destination)
-        })
-        .collect::<Vec<_>>();
-
-    let mut used = HashSet::new();
-    for topic in &mut topics {
+    let mut changes = CandidateChanges::default();
+    let mut topics = original.clone();
+    for (index, topic) in topics.iter_mut().enumerate() {
+        let complete_move = whole_topic_destination(topic, &placements)
+            .filter(|&destination| destinations[destination].key != topic.key());
+        let previous_len = topic.candidates.len();
         topic
             .candidates
             .retain(|entry| !placements.contains_key(&entry.id));
-        used.extend(topic.candidates.iter().map(|entry| entry.id));
-        topic.latest = topic
-            .latest
-            .filter(|id| topic.candidates.iter().any(|entry| entry.id == *id));
+        changes
+            .used
+            .extend(topic.candidates.iter().map(|entry| entry.id));
+        if topic.candidates.len() != previous_len {
+            topic.latest = latest_remaining(topic, &sources).map(|(_, id)| id);
+        }
+        if let Some(destination) = complete_move {
+            destinations[destination].inherited.push(TopicHistory {
+                source_slot: index,
+                paused: std::mem::take(&mut topic.candidates),
+                revoked: std::mem::take(&mut topic.revoked),
+            });
+        }
     }
-    let mut redirects = BTreeMap::new();
-    for (index, destination) in destinations.into_iter().enumerate() {
-        let target_key = key(&destination.title, destination.condition.as_deref());
-        let transferred = handoffs
-            .iter()
-            .enumerate()
-            .filter_map(|(source, &handoff)| (handoff == Some(index)).then_some(source))
-            .collect::<Vec<_>>();
+
+    for destination in destinations {
         let target = by_key
-            .get(&target_key)
+            .get(&destination.key)
             .copied()
-            .or_else(|| transferred.first().copied())
+            .or_else(|| {
+                destination
+                    .inherited
+                    .iter()
+                    .map(|history| history.source_slot)
+                    .find(|&source| !target_keys.contains(&original[source].key()))
+            })
             .unwrap_or_else(|| {
                 let slot = topics.len();
-                topics.push(Topic {
-                    id: database.id(),
+                topics.push(Topic::new(
+                    database.id(),
                     project,
-                    title: destination.title.clone(),
-                    condition: destination.condition.clone(),
-                    candidates: Vec::new(),
-                    revoked: Vec::new(),
-                    latest: None,
-                    paused_total: None,
-                });
+                    destination.title.clone(),
+                    destination.condition.clone(),
+                ));
                 slot
             });
-        let mut topic = topics[target].clone();
+        let topic = &mut topics[target];
         topic.title = destination.title;
-        for source in transferred.into_iter().filter(|&source| source != target) {
-            topic.candidates.append(&mut topics[source].candidates);
-            topic.revoked.append(&mut topics[source].revoked);
+        for mut history in destination.inherited {
+            topic.candidates.append(&mut history.paused);
+            topic.revoked.append(&mut history.revoked);
         }
-        let mut seen = topic
-            .candidates
-            .iter()
-            .filter(|entry| entry.weight > 0.0)
-            .map(|entry| folded(&entry.text))
-            .collect::<HashSet<_>>();
-        let mut latest = topic
-            .candidates
-            .iter()
-            .find(|entry| Some(entry.id) == topic.latest)
-            .map(|entry| (entry.last_evidence.unwrap_or_default(), entry.id));
-        for row in destination.rows {
-            if !seen.insert(folded(&row.text)) {
-                return Err("整理结果包含重复词条，请重新生成".into());
-            }
-            let merged: Vec<_> = row.source_ids.iter().map(|id| sources[id]).collect();
-            let id = merged
-                .iter()
-                .filter(|(source, _)| *source == target)
-                .chain(merged.iter())
-                .map(|(_, entry)| entry.id)
-                .find(|id| used.insert(*id))
-                .unwrap_or_else(|| database.id());
-            for (_, source) in &merged {
-                if source.id != id && placements[&source.id].len() == 1 {
-                    redirects.insert(source.id, id);
-                }
-            }
-            let newest = merged
-                .iter()
-                .map(|(_, entry)| *entry)
-                .max_by_key(|entry| (entry.updated_at, entry.id))
-                .ok_or(INVALID)?;
-            let candidate = Candidate {
-                id,
-                text: row.text,
-                weight: merged.iter().map(|(_, entry)| entry.weight).sum(),
-                updated_at: newest.updated_at,
-                source: newest.source,
-                last_evidence: merged
-                    .iter()
-                    .filter_map(|(_, entry)| entry.last_evidence)
-                    .max(),
-            };
-            if let Some(time) = merged
-                .iter()
-                .filter_map(|(source, entry)| {
-                    (original[*source].latest == Some(entry.id))
-                        .then_some(entry.last_evidence.unwrap_or_default())
-                })
-                .max()
-            {
-                latest = latest.max(Some((time, id)));
-            }
-            topic.candidates.push(candidate);
-        }
-        topic.latest = latest.map(|(_, id)| id);
-        topic.paused_total = None;
+        changes.populate(topic, destination.rows, &sources, database)?;
         if let Some(previous) = original.get(target) {
             let order: HashMap<_, _> = previous
                 .candidates
@@ -409,27 +365,109 @@ fn organize(
                 .candidates
                 .sort_by_key(|entry| order.get(&entry.id).copied().unwrap_or(usize::MAX));
         }
-        topics[target] = topic;
     }
 
-    let retained: HashMap<_, _> = topics
+    let retained = topics
         .into_iter()
         .filter(|topic| !topic.candidates.is_empty() || !topic.revoked.is_empty())
         .map(|topic| (topic.id, topic))
         .collect();
-    redirects.retain(|id, _| !used.contains(id));
+    changes.redirects.retain(|id, _| !changes.used.contains(id));
     let mut change = replace_scope(database, project, retained);
-    change.redirected.extend(redirects.keys().copied());
-    database.candidate_redirects.extend(redirects);
-    Ok(change)
+    change.redirected.extend(changes.redirects.keys().copied());
+    database.candidate_redirects.extend(changes.redirects);
+    Ok((change, changes.origins))
 }
 
-type Sources<'a> = HashMap<u64, (usize, &'a Candidate)>;
-type Placements = HashMap<u64, HashSet<usize>>;
+fn whole_topic_destination(topic: &Topic, placements: &Placements) -> Option<usize> {
+    let mut active = topic.candidates.iter().filter(|entry| entry.weight > 0.0);
+    let assigned = placements.get(&active.next()?.id)?;
+    let target = *assigned.iter().next()?;
+    (assigned.len() == 1
+        && active.all(|entry| {
+            placements
+                .get(&entry.id)
+                .is_some_and(|assigned| assigned.len() == 1 && assigned.contains(&target))
+        }))
+    .then_some(target)
+}
+
+fn latest_remaining(topic: &Topic, sources: &Sources<'_>) -> Option<(u64, u64)> {
+    topic
+        .candidates
+        .iter()
+        .filter_map(|entry| {
+            let evidence = sources.get(&entry.id)?.scoring_evidence()?;
+            Some((evidence, entry.id))
+        })
+        .max()
+}
+
+impl CandidateChanges {
+    fn populate(
+        &mut self,
+        topic: &mut Topic,
+        rows: Vec<Proposal>,
+        sources: &Sources<'_>,
+        database: &mut Database,
+    ) -> Result<(), String> {
+        let mut seen: HashSet<_> = topic
+            .candidates
+            .iter()
+            .filter(|entry| entry.weight > 0.0)
+            .map(|entry| folded(&entry.text))
+            .collect();
+        let mut latest = latest_remaining(topic, sources);
+        for row in rows {
+            if !seen.insert(folded(&row.text)) {
+                return Err("整理结果包含重复词条，请重新生成".into());
+            }
+            let merged: Vec<_> = row.source_ids.iter().map(|id| sources[id]).collect();
+            let id = merged
+                .iter()
+                .filter(|source| source.topic.id == topic.id)
+                .chain(&merged)
+                .map(|source| source.candidate.id)
+                .find(|id| self.used.insert(*id))
+                .unwrap_or_else(|| database.id());
+            for source in &merged {
+                if source.candidate.id != id {
+                    self.redirects.entry(source.candidate.id).or_insert(id);
+                }
+            }
+            let newest = merged
+                .iter()
+                .map(|source| source.candidate)
+                .max_by_key(|entry| (entry.updated_at, entry.id))
+                .ok_or(INVALID)?;
+            topic.candidates.push(Candidate {
+                id,
+                text: row.text,
+                weight: merged.iter().map(|source| source.candidate.weight).sum(),
+                updated_at: newest.updated_at,
+                source: newest.source,
+                last_evidence: merged
+                    .iter()
+                    .filter_map(|source| source.candidate.last_evidence)
+                    .max(),
+            });
+            if let Some(time) = merged
+                .iter()
+                .filter_map(|source| source.scoring_evidence())
+                .max()
+            {
+                latest = latest.max(Some((time, id)));
+            }
+            self.origins.insert(id, row.source_ids);
+        }
+        topic.latest = latest.map(|(_, id)| id);
+        topic.paused_total = None;
+        Ok(())
+    }
+}
 
 fn destinations(
     proposals: &[Proposal],
-    original: &[Topic],
     sources: &Sources<'_>,
 ) -> Result<(Vec<Destination>, Placements), String> {
     let mut destinations: Vec<Destination> = Vec::new();
@@ -438,7 +476,11 @@ fn destinations(
     for proposal in proposals {
         let title = bounded(&proposal.title, MAX_TERM, "记忆主题")?;
         let text = bounded(&proposal.text, MAX_TEXT, "记忆内容")?;
-        if contains_credential(&title) || contains_credential(&text) || folded(&title).is_empty() {
+        if contains_credential(&title)
+            || contains_credential(&text)
+            || folded(&title).is_empty()
+            || folded(&text).is_empty()
+        {
             return Err(INVALID.into());
         }
         let first = proposal
@@ -446,13 +488,15 @@ fn destinations(
             .first()
             .and_then(|id| sources.get(id))
             .ok_or(INVALID)?;
-        let condition = original[first.0].condition.as_deref();
-        let destination_key = key(&title, condition);
+        let condition = first.topic.condition.as_deref();
+        let destination_key = group_key(first.topic.project, &title, condition);
         let index = *indices.entry(destination_key.clone()).or_insert_with(|| {
             destinations.push(Destination {
+                key: destination_key.clone(),
                 title: title.clone(),
                 condition: condition.map(str::to_owned),
                 rows: Vec::new(),
+                inherited: Vec::new(),
             });
             destinations.len() - 1
         });
@@ -460,8 +504,12 @@ fn destinations(
             return Err("整理结果对同一目标主题使用了不同标题".into());
         }
         for id in &proposal.source_ids {
-            let (source, _) = sources.get(id).ok_or(INVALID)?;
-            if original[*source].condition.as_deref().map(folded) != destination_key.1
+            let source = sources.get(id).ok_or(INVALID)?;
+            if group_key(
+                source.topic.project,
+                &title,
+                source.topic.condition.as_deref(),
+            ) != destination_key
                 || !placements.entry(*id).or_default().insert(index)
             {
                 return Err(INVALID.into());
@@ -508,7 +556,7 @@ fn replace_scope(
     let affected_keys = before
         .iter()
         .chain(&after)
-        .map(|(_, topic)| topic_key(topic))
+        .map(|(_, topic)| topic.key())
         .collect();
     Change {
         project,
@@ -523,7 +571,7 @@ impl Change {
     fn matches_after(&self, database: &Database) -> bool {
         let mut expected = self.after.iter().map(|(_, topic)| topic);
         scope_topics(database, self.project)
-            .filter(|topic| self.affected_keys.contains(&topic_key(topic)))
+            .filter(|topic| self.affected_keys.contains(&topic.key()))
             .eq(&mut expected)
     }
 
@@ -532,7 +580,7 @@ impl Change {
             database.candidate_redirects.remove(id);
         }
         database.topics.retain(|topic| {
-            topic.project != self.project || !self.affected_keys.contains(&topic_key(topic))
+            topic.project != self.project || !self.affected_keys.contains(&topic.key())
         });
         for (index, topic) in &self.before {
             database
