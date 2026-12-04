@@ -28,6 +28,7 @@ pub fn run() {
         ))
         .manage(screenshot::shortcut::ScreenshotShortcut::default())
         .manage(assistant::Assistant::default())
+        .manage(assistant::memory::desktop::Runtime::default())
         .manage(countdown::desktop::CountdownDesktop::default())
         .manage(pet::PetDesktop::default())
         .manage(menus::Menus::default())
@@ -63,9 +64,20 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             assistant::desktop::assistant_snapshot,
+            assistant::memory::desktop::assistant_memory_snapshot,
+            assistant::memory::desktop::assistant_memory_mutate,
+            assistant::memory::desktop::assistant_memory_summarize,
+            assistant::memory::desktop::assistant_memory_cancel_summarize,
+            assistant::memory::desktop::assistant_memory_resolve,
+            assistant::skills::desktop::assistant_list_skills,
+            assistant::skills::desktop::assistant_import_skill,
+            assistant::skills::desktop::assistant_set_skill_enabled,
+            assistant::skills::desktop::assistant_remove_skill,
+            assistant::skills::desktop::assistant_open_skill_folder,
             assistant::desktop::assistant_add_attachments,
             assistant::desktop::assistant_remove_attachment,
-            assistant::desktop::assistant_check_attachments,
+            assistant::desktop::assistant_check_draft,
+            assistant::desktop::assistant_compact,
             assistant::desktop::assistant_send,
             assistant::desktop::assistant_resolve_attachment_conflict,
             assistant::desktop::assistant_stop_reply,

@@ -2,8 +2,8 @@ use super::{
     chat_transport::{chat_body, image_body, Transport},
     credential,
     image_upload::{self, ImageLimits},
-    AdapterFuture, ChatRequest, Completion, ImageRequest, ImageRequestError, ModelAdapter,
-    Provider, UNKNOWN_ATTACHMENT_TEXT_BUDGET_BYTES,
+    AdapterFuture, ChatError, ChatRequest, Completion, ContextWindow, ImageRequest,
+    ImageRequestError, ModelAdapter, Provider, UNKNOWN_ATTACHMENT_TEXT_BUDGET_BYTES,
 };
 use reqwest::Url;
 use serde_json::json;
@@ -11,13 +11,13 @@ use std::sync::Arc;
 
 const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
 const DEFAULT_MODEL: &str = "deepseek-flash";
+const LEGACY_FLASH_MODEL: &str = "deepseek-v4-flash";
 const LEGACY_VISION_MODEL: &str = "deepseek-v4-flash-vision-exp";
 const PRO_MODEL: &str = "deepseek-v4-pro";
 const MAX_TOKENS: u32 = 8192;
 const LARGE_IMAGE_BATCH: usize = 15;
 const LARGE_IMAGE_BATCH_MAX_SIDE: u32 = 4096;
-// Both advertised models have a 1,048,576-token context window. A conservative
-// UTF-8 byte budget leaves room for output, image tokens, and protocol overhead.
+// Separate byte ceiling for loading local text attachments.
 const ATTACHMENT_TEXT_BUDGET_BYTES: usize = 1_000_000;
 
 pub(super) fn provider() -> Provider {
@@ -69,17 +69,30 @@ impl ModelAdapter for DeepSeek {
     }
 
     fn attachment_text_budget_bytes(&self, model: &str) -> usize {
-        match model {
-            DEFAULT_MODEL | LEGACY_VISION_MODEL | PRO_MODEL => ATTACHMENT_TEXT_BUDGET_BYTES,
-            _ => UNKNOWN_ATTACHMENT_TEXT_BUDGET_BYTES,
-        }
+        self.context_window(model)
+            .map_or(UNKNOWN_ATTACHMENT_TEXT_BUDGET_BYTES, |_| {
+                ATTACHMENT_TEXT_BUDGET_BYTES
+            })
+    }
+
+    fn context_window(&self, model: &str) -> Option<ContextWindow> {
+        matches!(
+            model,
+            DEFAULT_MODEL | LEGACY_FLASH_MODEL | LEGACY_VISION_MODEL | PRO_MODEL
+        )
+        .then_some(ContextWindow {
+            tokens: 1_048_576,
+            reply_tokens: MAX_TOKENS as usize,
+            // DeepSeek resizes images before tokenizing them and caps each at 1024 tokens.
+            image_tokens: 1024,
+        })
     }
 
     fn complete<'a>(
         &'a self,
         model: &'a str,
         request: ChatRequest<'a>,
-    ) -> AdapterFuture<'a, Completion> {
+    ) -> AdapterFuture<'a, Completion, ChatError> {
         Box::pin(self.0.complete(request, |request| {
             let mut body = chat_body(model, request);
             body["thinking"] = json!({"type":"disabled"});

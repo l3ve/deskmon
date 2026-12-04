@@ -39,6 +39,7 @@ pub(super) struct TraceContext {
     scope_id: u64,
     turn_id: Option<u64>,
     request_id: Option<u64>,
+    compaction_id: Option<u64>,
     secret: Option<Arc<str>>,
 }
 
@@ -51,6 +52,8 @@ struct TraceEvent<'a> {
     session_id: &'a str,
     turn_id: Option<u64>,
     request_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compaction_id: Option<u64>,
     #[serde(rename = "type")]
     kind: &'static str,
     data: Value,
@@ -97,6 +100,7 @@ impl TraceLog {
             scope_id,
             turn_id: None,
             request_id: None,
+            compaction_id: None,
             secret: None,
         }
     }
@@ -126,6 +130,7 @@ impl TraceState {
             session_id: &session_id,
             turn_id: context.turn_id,
             request_id: context.request_id,
+            compaction_id: context.compaction_id,
             kind,
             data,
         };
@@ -156,6 +161,13 @@ impl TraceContext {
     pub(super) fn request(&self, request_id: u64) -> Self {
         Self {
             request_id: Some(request_id),
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn compaction(&self, compaction_id: u64) -> Self {
+        Self {
+            compaction_id: Some(compaction_id),
             ..self.clone()
         }
     }

@@ -1,21 +1,28 @@
 use super::{
     attachment_edit::{ConflictDecision, EditModel, TurnEdits},
-    attachments::{self, AddedAttachments, DraftFailure, DraftPart, DropPreflight},
+    attachments::{self, AddedAttachments, Draft, DraftFailure, DraftPart, DropPreflight},
+    context::{self, LimitReason, Usage},
+    memory::desktop as memory,
     permissions::{ApprovalDecision, PermissionRequest},
     session::{KeyStatus, PermissionSnapshot, Session, Snapshot},
+    skills::{desktop as skill_desktop, SkillRegistry, TurnSkills},
     tools,
     trace::TraceStatus,
     turn::{self, TurnContext},
 };
 use crate::{
     model::{ChatClient, ChatMessage, Provider, ToolCall},
-    platform::{dialogs::pick_folder, show_window_in_front},
+    platform::{
+        dialogs::{confirm_dialog, pick_folder},
+        show_window_in_front,
+    },
     settings::{
         model_preferences,
-        window::{open_settings_window_at, WINDOW as SETTINGS_WINDOW},
+        window::{open_model_service_settings, WINDOW as SETTINGS_WINDOW},
         PreferencesState,
     },
 };
+use serde::Serialize;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -27,7 +34,7 @@ use tauri::{
 };
 use tokio_util::sync::CancellationToken;
 
-const WINDOW: &str = "assistant";
+pub(super) const WINDOW: &str = "assistant";
 const STATE_EVENT: &str = "deskmon-assistant-state";
 
 #[derive(Default)]
@@ -125,14 +132,14 @@ pub(crate) fn assistant_resolve_attachment_conflict(
     })
 }
 
-fn require_window(window: &WebviewWindow, label: &str) -> Result<(), String> {
+pub(super) fn require_window(window: &WebviewWindow, label: &str) -> Result<(), String> {
     if window.label() != label {
         return Err("此窗口无法调用该功能".into());
     }
     Ok(())
 }
 
-fn with_state<T>(app: &AppHandle, f: impl FnOnce(&Session) -> T) -> Result<T, String> {
+pub(super) fn with_state<T>(app: &AppHandle, f: impl FnOnce(&Session) -> T) -> Result<T, String> {
     let shared = app.state::<Assistant>();
     let state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
     Ok(f(&state))
@@ -316,17 +323,30 @@ pub(crate) async fn assistant_snapshot(window: WebviewWindow) -> Result<Snapshot
 #[tauri::command]
 pub(crate) fn assistant_open_settings(window: WebviewWindow) -> Result<(), String> {
     require_window(&window, WINDOW)?;
-    let app = window.app_handle();
-    open_settings_window_at(app.clone(), "index.html#settings?assistant")?;
-    let _ = app.emit_to(SETTINGS_WINDOW, "deskmon-settings-open-assistant", ());
-    Ok(())
+    open_model_service_settings(window.app_handle().clone())
 }
 
 #[tauri::command]
-pub(crate) fn assistant_reset(window: WebviewWindow) -> Result<(), String> {
+pub(crate) async fn assistant_reset(
+    window: WebviewWindow,
+    confirm_draft: bool,
+) -> Result<(), String> {
     require_window(&window, WINDOW)?;
-    update(window.app_handle(), |state| {
+    let app = window.app_handle();
+    if confirm_draft
+        && !confirm_dialog(
+            app.clone(),
+            "新建对话",
+            "新建对话会清空当前草稿。",
+            "新建对话",
+        )
+        .await?
+    {
+        return Ok(());
+    }
+    update(app, |state| {
         state.reset_chat();
+        memory::clear_pending(app);
         Ok(())
     })
 }
@@ -338,6 +358,27 @@ pub(crate) fn assistant_stop_reply(window: WebviewWindow) -> Result<(), String> 
         state.cancel_reply();
         Ok(())
     })
+}
+
+#[tauri::command]
+pub(crate) fn assistant_compact(
+    window: WebviewWindow,
+    estimated_limit: bool,
+) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle().clone();
+    let client = model_preferences(&app)?.chat_model()?;
+    let job = update(&app, |state| {
+        let job = state.begin_compaction(estimated_limit.then_some(LimitReason::Estimated))?;
+        job.record_start(&client);
+        Ok(job)
+    })?;
+    tauri::async_runtime::spawn(async move {
+        let key = read_required_key(&app, client.provider()).await;
+        let result = job.run(&client, key).await;
+        let _ = update(&app, |state| state.finish_compaction(job.id, result));
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -397,85 +438,291 @@ fn attachment_failure(app: &AppHandle, scope: u64, failure: DraftFailure) -> Str
     failure.message
 }
 
-#[tauri::command]
-pub(crate) async fn assistant_check_attachments(
-    window: WebviewWindow,
-    parts: Vec<DraftPart>,
-) -> Result<Option<String>, String> {
-    require_window(&window, WINDOW)?;
-    let app = window.app_handle().clone();
-    let (history_bytes, draft) = with_state(&app, |state| {
-        (state.history_bytes(), state.attachments.resolve(parts))
-    })?;
-    let draft = match draft {
-        Ok(draft) if draft.has_attachments() => draft,
-        Ok(_) => return Ok(None),
-        Err(error) => return Ok(Some(error)),
-    };
-    let client = model_preferences(&app)?.chat_model()?;
-    let supports_images = client.supports_attachment_images();
+async fn prepare_explicit_skills(
+    registry: SkillRegistry,
+    parts: &[DraftPart],
+    budget: usize,
+) -> Result<TurnSkills, String> {
+    let ids = DraftPart::skill_ids(parts);
+    if ids.is_empty() {
+        return Ok(TurnSkills::default());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        TurnSkills::prepare_explicit(&registry, &ids, budget)
+    })
+    .await
+    .map_err(|_| "暂时无法读取 Skill")?
+}
+
+struct DraftContext {
+    scope: u64,
+    revision: u64,
+    system_prompt: String,
+    history_tokens: usize,
+    has_attachment_history: bool,
+    authored: String,
+    recent: Vec<String>,
+    attachment_budget: usize,
+}
+
+impl DraftContext {
+    fn require_current(&self, state: &Session) -> Result<(), String> {
+        require_scope(state, self.scope)?;
+        if state.context_revision() != self.revision {
+            return Err("对话上下文已变化，请重试".into());
+        }
+        Ok(())
+    }
+
+    fn usage(
+        &self,
+        client: &ChatClient,
+        user_tokens: usize,
+        skills: &TurnSkills,
+        memory: Option<&super::memory::turn::Capture>,
+        has_attachments: bool,
+    ) -> Usage {
+        let system = turn::system_message(
+            self.system_prompt.clone(),
+            skills,
+            memory,
+            self.has_attachment_history,
+            has_attachments,
+        );
+        let tools = turn::request_tools(skills, memory);
+        let fixed =
+            context::message_tokens(&system, 0) + context::tool_tokens(&tools) + user_tokens;
+        Usage::estimate(client.context_window(), fixed, self.history_tokens)
+    }
+}
+
+async fn resolve_draft(
+    app: &AppHandle,
+    client: &ChatClient,
+    parts: &[DraftPart],
+) -> Result<(DraftContext, Draft, TurnSkills), String> {
+    let system_prompt = assistant_system_prompt(app)?;
+    let authored = parts
+        .iter()
+        .filter_map(|part| match part {
+            DraftPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (scope, revision, history_tokens, has_attachment_history, recent) =
+        with_state(app, |state| {
+            (
+                state.scope_id(),
+                state.context_revision(),
+                state.history_tokens(),
+                state.has_attachment_history(),
+                state.recent_memory_context(usize::MAX),
+            )
+        })?;
+    // This is a local attachment/Skill byte ceiling. History uses the token budget.
     let budget = client
         .attachment_text_budget_bytes()
-        .saturating_sub(assistant_system_prompt(&app)?.len())
-        .saturating_sub(history_bytes);
-    let result = tauri::async_runtime::spawn_blocking(move || draft.check(supports_images, budget))
-        .await
-        .map_err(|_| "暂时无法检查附件")?;
-    Ok(result.err().map(|failure| failure.message))
+        .saturating_sub(system_prompt.len());
+    let skills = prepare_explicit_skills(skill_desktop::registry(app)?, parts, budget).await?;
+    let context = DraftContext {
+        scope,
+        revision,
+        system_prompt,
+        history_tokens,
+        has_attachment_history,
+        authored,
+        recent,
+        attachment_budget: budget.saturating_sub(skills.prompt().len()),
+    };
+    let draft = with_state(app, |state| {
+        context.require_current(state)?;
+        state
+            .attachments
+            .resolve_with_skills(parts.to_vec(), |id| skills.name(id))
+    })??;
+    Ok((context, draft, skills))
+}
+
+async fn prepare_additions(
+    app: &AppHandle,
+    client: &ChatClient,
+    context: &DraftContext,
+    mut skills: TurnSkills,
+    content: &str,
+    content_bytes: usize,
+    user_tokens: usize,
+    has_attachments: bool,
+) -> Result<(TurnSkills, Option<super::memory::turn::Capture>), String> {
+    let usage = context.usage(client, user_tokens, &skills, None, has_attachments);
+    let remaining_bytes = context.attachment_budget.saturating_sub(content_bytes);
+    let remaining = usage.limit.map_or(remaining_bytes, |limit| {
+        remaining_bytes.min(context::send_threshold(limit).saturating_sub(usage.estimated_tokens))
+    });
+    let memory = memory::prepare(
+        app,
+        context.authored.clone(),
+        content,
+        &context.recent,
+        remaining,
+    );
+    let remaining =
+        remaining.saturating_sub(memory.as_ref().map_or(0, |memory| memory.prompt().len()));
+    let registry = skill_desktop::registry(app)?;
+    let (mut skills, catalog_bytes) = tauri::async_runtime::spawn_blocking(move || {
+        let catalog_bytes = skills.add_catalog(&registry, remaining);
+        (skills, catalog_bytes)
+    })
+    .await
+    .map_err(|_| "暂时无法准备 Skill 列表")?;
+    skills.explicit_enabled(&skill_desktop::registry(app)?)?;
+    let source_app = app.clone();
+    skills.set_runtime(remaining - catalog_bytes, move || {
+        skill_desktop::registry(&source_app)
+    });
+    Ok((skills, memory))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DraftCheck {
+    context: Usage,
+    error: Option<String>,
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_check_draft(
+    window: WebviewWindow,
+    parts: Vec<DraftPart>,
+) -> Result<DraftCheck, String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle();
+    let client = model_preferences(app)?.chat_model()?;
+    let (context, draft, skills) = resolve_draft(app, &client, &parts).await?;
+    let has_attachments = draft.has_attachments();
+    let supports_images = client.supports_attachment_images();
+    let size =
+        tauri::async_runtime::spawn_blocking(move || draft.measure(supports_images, usize::MAX))
+            .await
+            .map_err(|_| "暂时无法检查附件")?
+            .map_err(|failure| failure.message)?;
+    let content_bytes = size
+        .reference
+        .len()
+        .saturating_add(size.attachment_text_bytes);
+    let image_tokens = client
+        .context_window()
+        .map_or(0, |window| window.image_tokens);
+    let user_tokens = context::message_tokens(&ChatMessage::User(size.reference.clone()), 0)
+        + size.attachment_text_bytes.div_ceil(3)
+        + size.image_count * (image_tokens + 24);
+    let error = (has_attachments && content_bytes > context.attachment_budget)
+        .then(|| "本轮文本附件超过可读取的大小，请移除附件或换用较小的文件".into());
+    let (skills, memory) = prepare_additions(
+        app,
+        &client,
+        &context,
+        skills,
+        &size.reference,
+        content_bytes,
+        user_tokens,
+        has_attachments,
+    )
+    .await?;
+    with_state(app, |state| context.require_current(state))??;
+    Ok(DraftCheck {
+        context: context.usage(
+            &client,
+            user_tokens,
+            &skills,
+            memory.as_ref(),
+            has_attachments,
+        ),
+        error,
+    })
 }
 
 #[tauri::command]
 pub(crate) async fn assistant_send(
     window: WebviewWindow,
     parts: Vec<DraftPart>,
-) -> Result<(), String> {
+) -> Result<Option<Usage>, String> {
     require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
-    let system_prompt = assistant_system_prompt(&app)?;
     let client = Arc::new(model_preferences(&app)?.chat_model()?);
-    let (scope, history_bytes, draft) = with_state(&app, |state| {
-        (
-            state.scope_id(),
-            state.history_bytes(),
-            state.attachments.resolve(parts),
-        )
-    })?;
-    let draft = draft?;
-    let items = draft.items.clone();
+    let (draft_context, draft, skills) = resolve_draft(&app, &client, &parts).await?;
     let supports_images = client.supports_attachment_images();
-    let budget = client
-        .attachment_text_budget_bytes()
-        .saturating_sub(system_prompt.len())
-        .saturating_sub(history_bytes);
-    let loaded = tauri::async_runtime::spawn_blocking(move || draft.load(supports_images, budget))
-        .await
-        .map_err(|_| "暂时无法读取附件")?
-        .map_err(|failure| attachment_failure(&app, scope, failure))?;
+    let items = draft.items.clone();
+    let attachment_budget = draft_context.attachment_budget;
+    let loaded = tauri::async_runtime::spawn_blocking(move || {
+        draft.load(supports_images, attachment_budget)
+    })
+    .await
+    .map_err(|_| "暂时无法读取附件")?
+    .map_err(|failure| attachment_failure(&app, draft_context.scope, failure))?;
+    if skills.has_loaded() && loaded.prompt.len() > attachment_budget {
+        return Err("Skill 和消息超过本轮可用上下文，请减少引用或缩短对话".into());
+    }
     let images = attachments::encode_images(&client, loaded.images)
         .await
-        .map_err(|failure| attachment_failure(&app, scope, failure))?;
+        .map_err(|failure| attachment_failure(&app, draft_context.scope, failure))?;
+    let content_bytes = loaded.prompt.len();
+    let user = if images.is_empty() {
+        ChatMessage::User(loaded.prompt)
+    } else {
+        ChatMessage::UserWithImages {
+            content: loaded.prompt,
+            images,
+        }
+    };
+    let user_tokens = context::message_tokens(
+        &user,
+        client
+            .context_window()
+            .map_or(0, |window| window.image_tokens),
+    );
+    let has_attachments = !items.is_empty();
+    let (skills, memory) = prepare_additions(
+        &app,
+        &client,
+        &draft_context,
+        skills,
+        &loaded.reference,
+        content_bytes,
+        user_tokens,
+        has_attachments,
+    )
+    .await?;
+    let usage = draft_context.usage(
+        &client,
+        user_tokens,
+        &skills,
+        memory.as_ref(),
+        has_attachments,
+    );
+    if usage.blocked {
+        with_state(&app, |state| draft_context.require_current(state))??;
+        return Ok(Some(usage));
+    }
     let context = update(&app, |state| {
-        require_scope(state, scope)?;
+        draft_context.require_current(state)?;
         if !state.attachments.contains(&items) {
             return Err("发送期间附件已移除，请检查后重试".into());
         }
-        let mut context = state.begin_reply(loaded.display, system_prompt)?;
+        let mut context =
+            state.begin_reply_with_draft(loaded.display, draft_context.system_prompt, parts)?;
         state.attachments.mark_sent(&items);
-        if !items.is_empty() {
+        context.skills = skills;
+        context.memory = memory;
+        if has_attachments {
+            state.set_latest_memory_context(loaded.reference.clone());
             context.user_reference = Some(loaded.reference);
-            context.user_content = Some(if images.is_empty() {
-                ChatMessage::User(loaded.prompt)
-            } else {
-                ChatMessage::UserWithImages {
-                    content: loaded.prompt,
-                    images,
-                }
-            });
+            context.user_content = Some(user);
         }
         Ok(context)
     })?;
     tauri::async_runtime::spawn(run_reply(app, context, client, loaded.text_edits));
-    Ok(())
+    Ok(None)
 }
 
 async fn run_reply(
@@ -488,10 +735,14 @@ async fn run_reply(
     let app = &app;
     let connection = read_required_key(app, client.provider()).await;
     let attachment_edits = TurnEdits {
-        files: text_edits,
         intent: context.text.clone(),
-        system_prompt: context.system_prompt.clone(),
-        history: context.history.clone(),
+        system_prompt: format!("{}{}", context.system_prompt, context.skills.prompt()),
+        history: if text_edits.is_empty() {
+            Vec::new()
+        } else {
+            context.history.clone()
+        },
+        files: text_edits,
     };
     let tool_key = connection.as_ref().ok().cloned();
     let connection = std::future::ready(connection.map(|key| (client.clone(), key)));
@@ -531,10 +782,15 @@ async fn run_reply(
         },
     )
     .await;
-    let _ = update(app, |state| state.finish_reply(id, result));
+    let _ = update(app, |state| {
+        state.finish_reply_with_memory(id, result, |staged| memory::commit_turn(app, id, staged))
+    });
 }
 
-async fn read_required_key(app: &AppHandle, provider: &Provider) -> Result<String, String> {
+pub(super) async fn read_required_key(
+    app: &AppHandle,
+    provider: &Provider,
+) -> Result<String, String> {
     let key_app = app.clone();
     let provider = provider.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -613,7 +869,7 @@ async fn execute_attachment_edit(
         state.remove_approval_preview(turn, invocation);
         Ok(())
     });
-    let permission = permission?;
+    let permission = permission?.validity;
     let result = edits
         .apply(edit, model, cancel, &permission, |path, can_force| {
             update(app, |state| {

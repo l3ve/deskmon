@@ -302,6 +302,36 @@ mod tests {
         assert!(apply_preferences_patch(&current, patch).is_ok());
     }
     #[test]
+    fn full_access_is_persisted_only_after_explicit_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let patch = serde_json::from_value(serde_json::json!({
+            "assistantToolPermissions": {
+                "defaultLevel": 3,
+                "directories": [{"path": path, "level": 1}]
+            }
+        }))
+        .unwrap();
+        let saved = apply_preferences_patch(&Settings::default(), patch).unwrap();
+        let wire = serde_json::to_value(saved).unwrap();
+        assert_eq!(
+            wire["assistantToolPermissions"]["fullAccessConfirmed"],
+            true
+        );
+
+        let loaded: Settings = serde_json::from_value(wire).unwrap();
+        let patch = serde_json::from_value(
+            serde_json::json!({"assistantToolPermissions":{"defaultLevel":2}}),
+        )
+        .unwrap();
+        let reset = apply_preferences_patch(&loaded, patch).unwrap();
+        assert_eq!(
+            serde_json::to_value(reset.assistant.tool_permissions).unwrap(),
+            serde_json::json!({"defaultLevel":2,"directories":[{"path":path,"level":1}]})
+        );
+    }
+
+    #[test]
     fn malformed_stored_permissions_fall_back_to_ask_without_resetting_other_settings() {
         for permissions in [
             serde_json::json!({"defaultLevel":3}),

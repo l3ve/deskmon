@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod bash;
 mod directories;
 mod files;
 mod paths;
@@ -19,6 +21,7 @@ pub(super) const CANCELLED: &str = "已停止回复";
 struct ExecutionContext {
     cancel: CancellationToken,
     permission_cancel: CancellationToken,
+    full_access: bool,
 }
 type ToolFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 
@@ -32,6 +35,9 @@ trait PreparedOperation<R>: Send {
     fn permission_requirement(&self) -> R;
     fn preview(&self) -> ApprovalPreview {
         ApprovalPreview::None
+    }
+    fn waits_for_cleanup(&self) -> bool {
+        false
     }
     fn execute(self: Box<Self>, context: ExecutionContext) -> ToolFuture;
 }
@@ -89,6 +95,8 @@ impl<R> Registry<R> {
 fn builtin_registry() -> Registry<PermissionRequirement> {
     let mut tools = files::tools();
     tools.push(directories::tool());
+    #[cfg(target_os = "macos")]
+    tools.push(bash::tool());
     Registry::new(tools).expect("built-in tool names must be unique")
 }
 pub(super) fn definitions() -> Vec<ToolDefinition> {
@@ -97,15 +105,24 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
 
 // This gate belongs to the tool execution use case. Its context supplies a
 // policy result; application state access and UI delivery stay outside.
+pub(super) struct Authorized {
+    pub(super) validity: CancellationToken,
+    full_access: bool,
+}
+
 pub(super) async fn authorize_tool<R, F, Fut>(
     request: PermissionRequest<R>,
     request_authorization: F,
-) -> Result<CancellationToken, String>
+) -> Result<Authorized, String>
 where
     F: FnOnce(PermissionRequest<R>) -> Fut,
     Fut: std::future::Future<Output = Result<Authorization, String>>,
 {
-    let Authorization { validity, decision } = request_authorization(request).await?;
+    let Authorization {
+        validity,
+        decision,
+        full_access,
+    } = request_authorization(request).await?;
     if let Some(receiver) = decision {
         let allowed = receiver.await.map_err(|_| "这条授权请求已失效")?;
         if !allowed {
@@ -115,7 +132,10 @@ where
     if validity.is_cancelled() {
         return Err("工具授权已撤销".into());
     }
-    Ok(validity)
+    Ok(Authorized {
+        validity,
+        full_access,
+    })
 }
 
 pub(super) async fn execute_call<P, F, Fut>(
@@ -165,16 +185,24 @@ where
     };
     let request = prepared.permission_request(&invocation_id);
     present(&invocation_id, prepared.operation.preview())?;
-    let permission_cancel = tokio::select! {
+    let authorized = tokio::select! {
         biased;
         _=cancel.cancelled()=>return Err(CANCELLED.into()),
         result=authorize_tool(request,request_authorization)=>result?,
     };
+    let permission_cancel = authorized.validity;
     let execution_cancel = cancel.child_token();
+    let waits_for_cleanup = prepared.operation.waits_for_cleanup();
     let execution = prepared.operation.execute(ExecutionContext {
         cancel: execution_cancel.clone(),
         permission_cancel: permission_cancel.clone(),
+        full_access: authorized.full_access,
     });
+    // Process operations observe both tokens themselves and reap their
+    // children before completing the tool call.
+    if waits_for_cleanup {
+        return execution.await;
+    }
     tokio::select! {
         biased;
         _=cancel.cancelled()=>{execution_cancel.cancel();Err(CANCELLED.into())},
@@ -194,6 +222,91 @@ mod tests {
     use serde_json::{json, Value};
     use std::fs;
     const READ_FILE: &str = "read_file";
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bash_is_advertised_as_a_builtin_tool() {
+        let bash = definitions()
+            .into_iter()
+            .find(|tool| tool.name == "run_bash")
+            .unwrap();
+        assert_eq!(bash.parameters["required"], json!(["command", "cwd"]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn bash_waits_for_permission_and_runs_in_the_requested_directory_after_approval() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("marker");
+        let call = ToolCall {
+            id: "bash-approval-test".into(),
+            name: "run_bash".into(),
+            arguments: json!({
+                "command":"printf approved > marker; printf done",
+                "cwd": directory.path(),
+                "directories":[{"path":directory.path(),"access":"write"}],
+            })
+            .to_string(),
+        };
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (approve, decision) = tokio::sync::oneshot::channel();
+        let cancel = CancellationToken::new();
+        let operation = execute_call(
+            &call,
+            &cancel,
+            |_, preview| {
+                assert!(matches!(preview, ApprovalPreview::Bash { .. }));
+                Ok(())
+            },
+            |request| async move {
+                assert!(matches!(
+                    request.requirement,
+                    PermissionRequirement::Bash(_)
+                ));
+                started.send(()).unwrap();
+                Ok(Authorization {
+                    validity: CancellationToken::new(),
+                    decision: Some(decision),
+                    full_access: false,
+                })
+            },
+        );
+        let approval = async {
+            waiting.await.unwrap();
+            assert!(!marker.exists());
+            approve.send(true).unwrap();
+        };
+        let (result, _) = tokio::join!(operation, approval);
+        let output: Value = serde_json::from_str(&result.unwrap()).unwrap();
+        assert_eq!(output["exitCode"], 0);
+        assert_eq!(output["stdout"], "done");
+        assert_eq!(fs::read_to_string(marker).unwrap(), "approved");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn denied_bash_never_spawns_a_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let call = ToolCall {
+            id: "bash-denial-test".into(),
+            name: "run_bash".into(),
+            arguments: json!({
+                "command":"printf denied > marker",
+                "cwd": directory.path(),
+                "directories":[{"path":directory.path(),"access":"write"}],
+            })
+            .to_string(),
+        };
+        let result = execute_call(
+            &call,
+            &CancellationToken::new(),
+            |_, _| Ok(()),
+            |_| async { Err("用户拒绝".into()) },
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), "用户拒绝");
+        assert!(!directory.path().join("marker").exists());
+    }
 
     #[tokio::test]
     async fn read_dir_lists_one_level_through_the_authorization_gate() {
@@ -215,6 +328,7 @@ mod tests {
                 assert_eq!(request.tool_name, "read_dir");
                 Ok(Authorization {
                     validity: CancellationToken::new(),
+                    full_access: false,
                     decision: None,
                 })
             },
@@ -273,6 +387,7 @@ mod tests {
                 fs::write(path.join("new-secret"), "body").unwrap();
                 Ok(Authorization {
                     validity: CancellationToken::new(),
+                    full_access: false,
                     decision: None,
                 })
             },
@@ -370,6 +485,7 @@ mod tests {
                 requested.send(()).unwrap();
                 Ok(Authorization {
                     validity: CancellationToken::new(),
+                    full_access: false,
                     decision: Some(approval),
                 })
             },
@@ -415,6 +531,7 @@ mod tests {
             |_| async {
                 Ok(Authorization {
                     validity: token,
+                    full_access: false,
                     decision: None,
                 })
             }

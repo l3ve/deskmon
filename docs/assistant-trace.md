@@ -1,6 +1,6 @@
 # AI 对话日志
 
-在 **偏好设置 → AI 对话** 开启「AI 对话日志」，再发起需要排查的对话。点「打开日志目录」在 Finder 查看文件。macOS 默认位置为 `~/Library/Logs/com.sansan.deskmon/assistant/`。开关默认关闭，关闭后停止写入，已有文件可继续查看。
+在 **偏好设置 → Agent** 开启「AI 对话日志」，再发起需要排查的对话。点「打开日志目录」在 Finder 查看文件。macOS 默认位置为 `~/Library/Logs/com.sansan.deskmon/assistant/`。开关默认关闭，关闭后停止写入，已有文件可继续查看。
 
 一个 `.jsonl` 文件对应一个对话。关窗再打开沿用同一个文件，新建对话后使用新文件。每行是一个完整 JSON 对象，便于从文件中间读取，或用脚本按事件类型筛选。
 
@@ -13,7 +13,8 @@
 | `sequence` | 在应用进程中的写入顺序 |
 | `sessionId` | 对话标识，也用于日志文件名 |
 | `turnId` | Deskmon 分配的对话轮次，会话级事件为 `null` |
-| `requestId` | 本轮内的请求序号，从 `1` 开始。工具执行后发出的后续请求递增此编号。本地事件为 `null` |
+| `requestId` | 本轮对话或本次压缩内的请求序号，从 `1` 开始。后续请求递增此编号。本地事件为 `null` |
+| `compactionId` | 压缩操作的标识。压缩事件与随后使用该摘要的请求共享此值，普通对话可省略 |
 | `type`、`data` | 事件类型和对应数据 |
 
 普通对话通常包含 `turn_started`、`user_message`、`llm_request`、`llm_http_response`、若干 `llm_stream`、`llm_response` 和 `turn_completed`。每条 `llm_stream.data.event` 对应一条 SSE 的 `data` 事件。拼接后的消息写在 `llm_response.data.message`。失败和取消分别使用 `llm_error`、`llm_cancelled` 等事件。
@@ -25,6 +26,34 @@ jq -c 'select(.type == "llm_request") | {turnId, requestId, body: .data.body}' /
 ```
 
 开启后，对话内容、模型请求和流式回复会保存在本机。模型调用 `read_file` 后，回传的文件正文会出现在下一条 `llm_request` 的 `role: "tool"` 消息中。应用读取的模型服务 API Key 与 HTTP 认证头会从日志数据中排除。
+
+个性记忆区和记忆工具的原始参数、证据、工具结果继续脱敏。`memoryContextBytes` 表示请求中省略的记忆区大小，`memoryToolCallCount` 与 `redactedToolDeltas` 分别记录记忆工具调用和脱敏的流片段数量。普通消息和其他工具仍按对话日志的原有规则记录。
+
+排查自动记忆时，通过同一个 `turnId` 查看下列事件。
+
+| 事件 | 如何判断 |
+| --- | --- |
+| `llm_request` / `llm_response` | 在请求的 `body.tools` 中查看是否提供 `propose_memory`。响应的 `memoryToolCallCount` 缺省表示未调用。 |
+| `memory_proposal_validation` | `toolCallId` 对应模型调用。每条提案记录 `action` 和 `rejection`，顺序与模型提交一致。`new` 记录模型提交的 `topic`，`reaffirm` 记录引用的 `candidateId`。`rejection` 为 `null` 表示已暂存。无法解析整批提案时记录 `error` 类别。 |
+| `memory_commit` | 提交已暂存的提案时记录 `stagedCount`、`savedCount` 和 `status`。`saved` 表示有词条入库，`no_changes` 表示提交未产生新记录，`failed` 会附上本地提交错误。取消或模型回复失败可以对照 `cancel_requested`、`turn_cancelled` 或 `turn_error`。 |
+
+`evidence_not_found` 表示本轮用户文本中找不到引用。`invalid_topic_reference` 表示主题 ID 不存在或作用域、适用条件不匹配。`invalid_candidate_reference` 表示词条 ID 不存在或已撤销。`candidate_reference_requires_reaffirmation` 表示模型在 `new` 操作中提供了用于重申的词条 ID。旧版日志中的 `topic_mismatch`、`content_mismatch` 和 `missing_durability_signal` 来自当时的本地语义校验。诊断事件只写入开启日志后的本机文件，既有日志保留写入时的字段。
+
+模型会在工具结果中收到被拒提案的序号和原因。证据找不到、为空或过长时，结果附带重新摘录本轮原话的提示。模型重提时，同一轮会出现另一条 `memory_proposal_validation`。完整工具结果继续按原规则脱敏。
+
+```sh
+jq -c 'select(.type == "memory_proposal_validation" or .type == "memory_commit") | {turnId, type, data}' /path/to/conversation.jsonl
+```
+
+## 上下文压缩日志
+
+`context_compaction_started` 记录触发原因、模型、已知模型容量和压缩前估算。`context_compaction_response` 记录请求数、耗时、失败原因及压缩前后的 `beforeEstimatedTokens` 和 `afterEstimatedTokens`。`actualTotalTokens` 来自模型返回的用量，缺少用量时为 `null`。`context_compaction_finished` 的 `status` 表示摘要已提交（`succeeded`）、失败（`failed`）或取消（`cancelled`）。
+
+压缩请求的 `turnId` 为 `null`。要检查压缩后模型收到的摘要，找到同一个 `compactionId` 下第一条带 `turnId` 的 `llm_request`，查看 `data.body.messages`。现有对话日志、凭据脱敏和个性记忆脱敏规则同样适用。
+
+```sh
+jq -c 'select(.compactionId == 7) | {type, turnId, requestId, data}' /path/to/conversation.jsonl
+```
 
 ## 旧版文件夹整理日志
 

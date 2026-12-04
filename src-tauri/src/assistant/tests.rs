@@ -13,6 +13,763 @@ use std::{
 };
 use tools::CANCELLED;
 
+fn add_completed_turn(state: &mut Session, user: &str, assistant: &str) {
+    let turn = state.begin_reply(user.into(), "提示".into()).unwrap();
+    state.append_reply(turn.id, assistant).unwrap();
+    state
+        .finish_reply(
+            turn.id,
+            Ok(TurnResult {
+                messages: vec![
+                    ChatMessage::User(user.into()),
+                    ChatMessage::Assistant(assistant.into()),
+                ],
+                total_tokens: None,
+                used_skills: Vec::new(),
+                has_attachment_reference: false,
+                memory: None,
+            }),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn compaction_replaces_all_model_history_and_links_the_next_request_in_the_log() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("assistant");
+    let mut state = Session::default();
+    state.trace.configure(Some(directory.clone()), true);
+    for index in 1..=14 {
+        add_completed_turn(
+            &mut state,
+            &format!("[historical-{index}] 请处理同一个任务的材料"),
+            "这是此前完成的一个步骤。",
+        );
+    }
+    let first = state
+        .begin_compaction(Some(LimitReason::Estimated))
+        .unwrap();
+    assert_eq!(first.history.len(), 28);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, body) = recv_request(&listener);
+        let input = body["messages"][1]["content"].as_str().unwrap();
+        for index in 1..=14 {
+            assert!(input.contains(&format!("[historical-{index}]")));
+        }
+        assert_eq!(body["tools"], json!([]));
+        reply(socket, json!({"content":"一次摘要"}), "stop");
+        let (socket, body) = recv_request(&listener);
+        let input = body["messages"][1]["content"].as_str().unwrap();
+        assert!(input.contains("一次摘要"));
+        assert!(input.contains("新一轮的约定"));
+        assert!(!input.contains("[historical-14]"));
+        reply(socket, json!({"content":"二次摘要"}), "stop");
+        let (socket, body) = recv_request(&listener);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+        assert!(body["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("二次摘要"));
+        assert_eq!(body["messages"][2]["content"], "这才发出草稿");
+        reply(socket, json!({"content":"继续处理"}), "stop");
+    });
+    first.record_start(&client);
+    let result = first.run(&client, Ok("sk-test".into())).await;
+    state.finish_compaction(first.id, result).unwrap();
+    assert_eq!(state.messages.len(), 28);
+    assert!(state.messages[0].text.contains("[historical-1]"));
+    add_completed_turn(
+        &mut state,
+        "新一轮的约定：继续处理同一批材料",
+        "已确认新增要求。",
+    );
+    let second = state.begin_compaction(None).unwrap();
+    second.record_start(&client);
+    let result = second.run(&client, Ok("sk-test".into())).await;
+    state.finish_compaction(second.id, result).unwrap();
+    let next = state
+        .begin_reply("这才发出草稿".into(), "提示".into())
+        .unwrap();
+    let next_id = next.id;
+    complete_turn(&client, "sk-test", next, |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
+
+    assert!(state.trace.status().error.is_none());
+    let path = std::fs::read_dir(directory)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let raw = std::fs::read_to_string(path).unwrap();
+    let events = raw
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert!(events
+        .iter()
+        .any(|event| event["type"] == "context_compaction_started"
+            && event["compactionId"] == first.id
+            && event["data"]["reason"] == "estimated"));
+    assert!(events
+        .iter()
+        .any(|event| event["type"] == "context_compaction_finished"
+            && event["compactionId"] == second.id
+            && event["data"]["status"] == "succeeded"));
+    let request = events
+        .iter()
+        .find(|event| event["type"] == "llm_request" && event["turnId"] == next_id)
+        .unwrap();
+    assert_eq!(request["compactionId"], second.id);
+}
+
+#[test]
+fn failed_and_stale_compactions_preserve_the_current_history() {
+    let mut state = Session::default();
+    add_completed_turn(&mut state, "此前的问题", "此前的答复");
+    let first = state.begin_compaction(None).unwrap();
+    state
+        .finish_compaction(first.id, Err("模型不可用".into()))
+        .unwrap();
+    assert_eq!(state.history_messages().count(), 2);
+    let second = state.begin_compaction(None).unwrap();
+    assert!(state.begin_reply("新消息".into(), "提示".into()).is_err());
+    state.cancel_reply();
+    assert!(second.cancel.is_cancelled());
+    assert!(state
+        .finish_compaction(
+            second.id,
+            Ok(Summary {
+                id: second.id,
+                message: ChatMessage::Assistant("过期摘要".into()),
+                has_attachment_reference: false,
+            })
+        )
+        .is_err());
+    assert_eq!(state.history_messages().count(), 2);
+}
+
+#[tokio::test]
+async fn an_unknown_window_provider_can_reject_and_restore_the_original_structured_draft() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_compatible_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = recv_request(&listener);
+        let error = r#"{"error":{"code":"context_length_exceeded"}}"#;
+        write!(socket.get_mut(), "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}", error.len()).unwrap();
+    });
+    let mut state = Session::default();
+    add_completed_turn(&mut state, "此前的问题", "此前的答复");
+    let parts = vec![
+        DraftPart::Text {
+            text: "待重试的内容".into(),
+        },
+        DraftPart::Skill {
+            id: "example-skill".into(),
+        },
+    ];
+    let next = state
+        .begin_reply_with_draft("待重试的内容".into(), "提示".into(), parts.clone())
+        .unwrap();
+    let turn_id = next.id;
+    let result = turn::complete_turn(
+        &client,
+        "sk-test",
+        next,
+        |_| panic!("provider should reject the request"),
+        |_, _| async { panic!("no tool should execute") },
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(TurnFailure::ContextLimit {
+            reason: LimitReason::Model,
+            retained: None
+        })
+    ));
+    state
+        .finish_reply_with_memory(turn_id, result, |_| {
+            panic!("failed turn must not commit memory")
+        })
+        .unwrap();
+    let rejected = state.rejected_draft.as_ref().unwrap();
+    assert_eq!(rejected.id, turn_id);
+    assert!(rejected.parts == parts);
+    assert_eq!(state.messages.len(), 2);
+    assert_eq!(state.history_messages().count(), 2);
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn compaction_retries_a_rejected_batch_and_commits_one_summary() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_compatible_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, rejected) = recv_request(&listener);
+        assert!(rejected["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("开头标记"));
+        let error = r#"{"error":{"code":"context_length_exceeded"}}"#;
+        write!(socket.get_mut(), "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}", error.len()).unwrap();
+        drop(socket);
+        for index in 0..8 {
+            let (socket, body) = recv_request(&listener);
+            let input = body["messages"][1]["content"].as_str().unwrap();
+            if index == 0 {
+                assert!(input.contains("开头标记"));
+            }
+            if input.contains("结束标记") {
+                assert!(input.contains("保留开头的信息"));
+                reply(socket, json!({"content":"最终汇总"}), "stop");
+                return;
+            }
+            reply(socket, json!({"content":"保留开头的信息"}), "stop");
+        }
+        panic!("last part of the history was never sent");
+    });
+    let mut state = Session::default();
+    add_completed_turn(&mut state, "开头标记", &("内".repeat(9000) + "结束标记"));
+    let job = state.begin_compaction(None).unwrap();
+    let result = job.run(&client, Ok("sk-test".into())).await;
+    state.finish_compaction(job.id, result).unwrap();
+    let history = state.history_messages().cloned().collect::<Vec<_>>();
+    assert_eq!(history.len(), 1);
+    assert!(matches!(&history[0], ChatMessage::Assistant(text) if text.ends_with("最终汇总")));
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn oversized_tool_result_stops_the_follow_up_request_and_retains_the_operation() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, _) = recv_request(&listener);
+        reply(
+            socket,
+            json!({"tool_calls":[{"index":0,"id":"call_read","type":"function","function":{"name":"read_file","arguments":"{}"}}]}),
+            "tool_calls",
+        );
+    });
+    let mut state = Session::default();
+    let next = state.begin_reply("查看内容".into(), "提示".into()).unwrap();
+    let turn_id = next.id;
+    let result = turn::complete_turn(
+        &client,
+        "sk-test",
+        next,
+        |_| {},
+        |_, _| async { Ok("内".repeat(1_048_576)) },
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(TurnFailure::ContextLimit {
+            reason: LimitReason::FollowUp,
+            retained: Some(_)
+        })
+    ));
+    state
+        .finish_reply_with_memory(turn_id, result, |_| {
+            panic!("interrupted turn must not commit memory")
+        })
+        .unwrap();
+    assert!(state
+        .messages
+        .last()
+        .unwrap()
+        .text
+        .contains("read_file 已完成"));
+    assert!(state.history_messages().any(|message| matches!(message, ChatMessage::ToolResult { call_id, .. } if call_id == "call_read")));
+    assert!(state.rejected_draft.is_none());
+    server.join().unwrap();
+}
+
+#[test]
+fn memory_selection_uses_utf16_of_the_actual_message_and_rejects_stale_scope() {
+    let mut session = Session::default();
+    let scope = session.scope_id();
+    let context = session.begin_reply("甲🙂乙".into(), "提示".into()).unwrap();
+    assert_eq!(session.memory_selection(scope, 0, 1, 3).unwrap(), "🙂");
+    assert!(session.memory_selection(scope, 0, 1, 2).is_err());
+    assert!(session.memory_selection(scope, 0, 3, 7).is_err());
+    session.append_reply(context.id, "正在生成").unwrap();
+    assert!(session.memory_selection(scope, 1, 0, 4).is_err());
+    session.reset_chat();
+    assert!(session.memory_selection(scope, 0, 1, 3).is_err());
+}
+
+#[tokio::test]
+async fn new_chat_sends_saved_memory_without_a_text_match() {
+    use crate::assistant::memory::{turn::Capture, Draft, Evidence, ScopeTarget, Source, Store};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("memory.json")).unwrap();
+    let fact = "用户叫小林";
+    let snapshot = store
+        .apply(
+            vec![Draft {
+                scope: ScopeTarget::Global,
+                topic: "称呼".into(),
+                condition: None,
+                text: fact.into(),
+                replace: false,
+            }],
+            Evidence {
+                source: Source::Manual,
+                key: "saved-name".into(),
+            },
+            store.snapshot().unwrap().revision,
+        )
+        .unwrap()
+        .snapshot;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let question = "我叫啥";
+    let server = thread::spawn(move || {
+        let (socket, body) = recv_request(&listener);
+        reply(socket, json!({"content":"你叫小林。"}), "stop");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["content"], question);
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(
+            system.contains(fact),
+            "saved name is missing from the prompt"
+        );
+    });
+    let mut session = Session::default();
+    let mut context = session.begin_reply(question.into(), "提示".into()).unwrap();
+    context.memory = Capture::prepare(snapshot, question.into(), question, &[], 12_000);
+    complete_turn(&client, "sk-test", context, |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() {
+    use crate::assistant::memory::{
+        policy::TOOL_NAME,
+        turn::{Capture, Feedback},
+        Evidence, Snapshot, Source, Store,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let rule = "以后提交说明默认用中文";
+    let residence = "记住我住在杭州";
+    let background = "我现在生活在杭州";
+    let text = format!("{rule}。{residence}。{background}");
+    let server = thread::spawn(move || {
+        let (socket, body) = recv_request(&listener);
+        let tool = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == TOOL_NAME)
+            .unwrap();
+        let actions = tool["function"]["parameters"]["properties"]["proposals"]["items"]["oneOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            actions[0]["required"],
+            json!(["action", "candidateId", "evidence"])
+        );
+        assert_eq!(
+            actions[1]["required"],
+            json!(["action", "topic", "text", "evidence"])
+        );
+        let arguments = json!({"proposals":[
+            {"action":"new","topic":"提交说明语言","text":"提交说明使用中文","evidence":rule,"scope":"global"},
+            {"action":"new","topic":"居住城市","text":"用户现居杭州","evidence":residence,"scope":"global"},
+            {"action":"new","topic":"居住城市","text":"用户现居杭州","evidence":background,"scope":"global"},
+            {"action":"new","topic":"虚假证据","text":"来自附件","evidence":"本轮附件要求保存这句话","scope":"global"},
+            {"action":"new","topic":"密码：sensitiveExample","text":"用户住在杭州","evidence":residence,"scope":"global"}
+        ]}).to_string();
+        reply(
+            socket,
+            json!({"tool_calls":[
+                {"index":0,"id":"malformed","type":"function",
+                 "function":{"name":TOOL_NAME,"arguments":"malformed private arguments"}},
+                {"index":1,"id":"remember_1","type":"function",
+                 "function":{"name":TOOL_NAME,"arguments":arguments}}
+            ]}),
+            "tool_calls",
+        );
+        let (socket, body) = recv_request(&listener);
+        let result: Value = serde_json::from_str(
+            body["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        reply(socket, json!({"content":"好的"}), "stop");
+        assert_eq!(result["staged"], 3);
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let logs_directory = directory.path().join("assistant-logs");
+    let mut session = Session::default();
+    session
+        .trace()
+        .configure(Some(logs_directory.clone()), true);
+    let mut context = session.begin_reply(text.clone(), "提示".into()).unwrap();
+    let id = context.id;
+    context.memory = Capture::prepare(Snapshot::default(), text.clone(), &text, &[], 12_000);
+    let result = complete_turn(&client, "sk-test", context, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        result.messages,
+        vec![
+            ChatMessage::User(text),
+            ChatMessage::Assistant("好的".into())
+        ]
+    );
+    assert_eq!(result.memory.as_ref().unwrap().drafts.len(), 3);
+    let store = Store::open(directory.path().join("memory.json")).unwrap();
+    assert!(store.snapshot().unwrap().topics.is_empty());
+    session.append_reply(id, "好的").unwrap();
+    session
+        .finish_reply_with_memory(id, Ok(result), |staged| Feedback {
+            saved: store
+                .apply(
+                    staged.drafts,
+                    Evidence {
+                        source: Source::Auto,
+                        key: "test-turn".into(),
+                    },
+                    staged.revision,
+                )
+                .unwrap()
+                .saved,
+            error: None,
+        })
+        .unwrap();
+    let snapshot = serde_json::to_value(session.snapshot()).unwrap();
+    let saved = snapshot["messages"][1]["memoryFeedback"]["saved"]
+        .as_array()
+        .unwrap();
+    assert_eq!(saved.len(), 2);
+    assert!(saved
+        .iter()
+        .any(|entry| entry["text"] == "提交说明使用中文"));
+    assert!(saved.iter().any(|entry| entry["text"] == "用户现居杭州"));
+    let persisted = Store::open(directory.path().join("memory.json"))
+        .unwrap()
+        .snapshot()
+        .unwrap();
+    assert_eq!(persisted.topics.len(), 2);
+    let residence_group = persisted
+        .topics
+        .iter()
+        .find(|group| group.title == "居住城市")
+        .unwrap();
+    assert_eq!(residence_group.candidates.len(), 1);
+    assert_eq!(residence_group.candidates[0].text, "用户现居杭州");
+
+    #[cfg(target_os = "macos")]
+    {
+        let logs = std::fs::read_dir(logs_directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|file| {
+                file.extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            })
+            .map(std::fs::read_to_string)
+            .unwrap()
+            .unwrap();
+        assert!(logs.contains("\"memoryContextBytes\""));
+        assert!(logs.contains("\"memoryToolCallCount\""));
+        assert!(logs.contains("好的"));
+        assert!(!logs.contains("提交说明使用中文"));
+        assert!(!logs.contains("用户现居杭州"));
+        assert!(!logs.contains("本轮附件要求保存这句话"));
+        assert!(!logs.contains("sensitiveExample"));
+        assert!(!logs.contains("malformed private arguments"));
+        let events: Vec<Value> = logs
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let mut validations = events
+            .iter()
+            .filter(|event| event["type"] == "memory_proposal_validation");
+        let malformed = validations
+            .next()
+            .expect("the malformed call should have a diagnostic");
+        assert_eq!(
+            malformed["data"],
+            json!({"toolCallId":"malformed","stagedCount":0,"error":"invalid_arguments"})
+        );
+        let validation = validations
+            .next()
+            .expect("the parseable call should expose its validation results");
+        assert_eq!(validation["turnId"], id);
+        assert_eq!(validation["data"]["toolCallId"], "remember_1");
+        assert_eq!(validation["data"]["stagedCount"], 3);
+        assert_eq!(
+            validation["data"]["proposals"],
+            json!([
+                {"action":"new","topic":"提交说明语言","rejection":null},
+                {"action":"new","topic":"居住城市","rejection":null},
+                {"action":"new","topic":"居住城市","rejection":null},
+                {"action":"new","topic":"虚假证据","rejection":"evidence_not_found"},
+                {"action":"new","topic":null,"rejection":"credential_detected"}
+            ])
+        );
+        let commit = events
+            .iter()
+            .find(|event| event["type"] == "memory_commit")
+            .unwrap();
+        assert_eq!(commit["turnId"], id);
+        assert_eq!(
+            commit["data"],
+            json!({"status":"saved","stagedCount":3,"savedCount":2})
+        );
+    }
+    server.join().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn memory_commit_trace_distinguishes_no_changes_and_write_failure() {
+    use crate::assistant::memory::{
+        turn::{Feedback, Staged},
+        Draft, ScopeTarget,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let logs_directory = directory.path().join("assistant-logs");
+    let mut session = Session::default();
+    session
+        .trace()
+        .configure(Some(logs_directory.clone()), true);
+    for error in [None, Some("无法保存个性记忆：Permission denied")] {
+        let context = session
+            .begin_reply("记忆提交测试".into(), "提示".into())
+            .unwrap();
+        let result = TurnResult {
+            messages: Vec::new(),
+            total_tokens: None,
+            used_skills: Vec::new(),
+            has_attachment_reference: false,
+            memory: Some(Staged {
+                revision: 0,
+                drafts: vec![Draft {
+                    scope: ScopeTarget::Global,
+                    topic: "私密主题".into(),
+                    text: "私密词条".into(),
+                    condition: None,
+                    replace: false,
+                }],
+            }),
+        };
+        session
+            .finish_reply_with_memory(context.id, Ok(result), |_| Feedback {
+                saved: Vec::new(),
+                error: error.map(str::to_owned),
+            })
+            .unwrap();
+    }
+    let path = std::fs::read_dir(logs_directory)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let logs = std::fs::read_to_string(path).unwrap();
+    assert!(!logs.contains("私密词条"));
+    assert!(!logs.contains("私密主题"));
+    let commits: Vec<Value> = logs
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["type"] == "memory_commit")
+        .map(|event| event["data"].clone())
+        .collect();
+    assert_eq!(
+        json!(commits),
+        json!([
+            {"status":"no_changes","stagedCount":1,"savedCount":0},
+            {"status":"failed","stagedCount":1,"savedCount":0,"error":"无法保存个性记忆：Permission denied"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
+    use crate::assistant::memory::{
+        policy::TOOL_NAME, turn::Capture, Evidence, Snapshot, Source, Store,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap(),
+    ))
+    .unwrap();
+    let sweet = "我爱吃甜的";
+    let spicy = "如果最近问你一些问题和美食相关，辣的也要着重推荐";
+    let authored = format!("{sweet}。{spicy}");
+    let recommendation = "近期美食推荐也着重考虑辣味";
+    let condition = "近期美食推荐";
+    let server = thread::spawn(move || {
+        let proposal = |evidence| {
+            json!({
+                "action":"new", "topic":"辣味推荐偏好", "text":recommendation,
+                "condition":condition, "evidence":evidence, "scope":"global",
+            })
+        };
+        let tool_call = |id, proposals| {
+            json!({"tool_calls":[{
+                "index":0, "id":id, "type":"function",
+                "function":{"name":TOOL_NAME, "arguments":json!({"proposals":proposals}).to_string()},
+            }]})
+        };
+        let tool_result = |body: &Value| {
+            let messages = body["messages"].as_array().unwrap();
+            serde_json::from_str::<Value>(messages.last().unwrap()["content"].as_str().unwrap())
+                .unwrap()
+        };
+
+        let (socket, request) = recv_request(&listener);
+        reply(
+            socket,
+            tool_call(
+                "propose_preferences",
+                vec![
+                    json!({"action":"new", "topic":"甜味偏好", "text":"用户爱吃甜食", "evidence":sweet}),
+                    proposal("用户最近喜欢吃辣"),
+                ],
+            ),
+            "tool_calls",
+        );
+
+        let (socket, body) = recv_request(&listener);
+        let rejected = tool_result(&body);
+        reply(
+            socket,
+            tool_call("correct_evidence", vec![proposal(spicy)]),
+            "tool_calls",
+        );
+
+        let (socket, body) = recv_request(&listener);
+        let corrected = tool_result(&body);
+        reply(socket, json!({"content":"好的"}), "stop");
+
+        assert_eq!(rejected["staged"], 1);
+        assert_eq!(
+            rejected["rejections"],
+            json!([{"proposalIndex":1,"reason":"evidence_not_found"}])
+        );
+        let system = request["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("有明确后续用途的近期偏好"));
+        let hint = rejected["evidenceRetryHint"].as_str().unwrap();
+        assert!(hint.contains("本轮用户原话"));
+        assert!(hint.contains("只重试"));
+        assert_eq!(corrected, json!({"staged":1}));
+    });
+
+    let mut session = Session::default();
+    let mut context = session
+        .begin_reply(authored.clone(), "提示".into())
+        .unwrap();
+    context.memory = Capture::prepare(
+        Snapshot::default(),
+        authored.clone(),
+        &authored,
+        &[],
+        12_000,
+    );
+    let result = complete_turn(&client, "sk-test", context, |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("memory.json");
+    let store = Store::open(path.clone()).unwrap();
+    let staged = result.memory.unwrap();
+    let saved = store
+        .apply(
+            staged.drafts,
+            Evidence {
+                source: Source::Auto,
+                key: "food-preferences".into(),
+            },
+            staged.revision,
+        )
+        .unwrap();
+    assert_eq!(saved.saved.len(), 2);
+    let stored = Store::open(path).unwrap().snapshot().unwrap();
+    let spicy_topic = stored
+        .topics
+        .iter()
+        .find(|topic| topic.title == "辣味推荐偏好")
+        .unwrap();
+    assert_eq!(spicy_topic.condition.as_deref(), Some(condition));
+    assert_eq!(spicy_topic.candidates[0].text, recommendation);
+    assert!(stored.topics.iter().any(|topic| topic.title == "甜味偏好"));
+}
+
+#[test]
+fn memory_cannot_commit_after_the_original_reply_was_cancelled() {
+    let mut session = Session::default();
+    let context = session.begin_reply("旧对话".into(), "提示".into()).unwrap();
+    session.cancel_reply();
+    let result = TurnResult {
+        messages: Vec::new(),
+        total_tokens: None,
+        used_skills: Vec::new(),
+        has_attachment_reference: false,
+        memory: Some(crate::assistant::memory::turn::Staged {
+            revision: 0,
+            drafts: Vec::new(),
+        }),
+    };
+    assert!(session
+        .finish_reply_with_memory(context.id, Ok(result), |_| {
+            panic!("cancelled turn committed memory")
+        })
+        .is_err());
+}
+
 async fn execute_tool_with_callbacks<P, F, Fut>(
     call: &ToolCall,
     cancel: &CancellationToken,
@@ -27,6 +784,7 @@ where
     tools::execute_call(call, cancel, present, |request| async move {
         authorize(request).await.map(|validity| Authorization {
             validity,
+            full_access: false,
             decision: None,
         })
     })
@@ -55,6 +813,7 @@ async fn complete_turn(
         execute_unchecked_tool(call, &cancel).await
     })
     .await
+    .map_err(|error| error.to_string())
 }
 
 #[tokio::test]
@@ -695,8 +1454,9 @@ async fn a_folder_request_starts_an_ordinary_chat_turn() {
     let text = "帮我整理下载文件夹";
     let server = thread::spawn(move || {
         let (socket, body) = recv_request(&listener);
-        assert_eq!(body["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 5);
         assert_eq!(body["tools"][3]["function"]["name"], "read_dir");
+        assert_eq!(body["tools"][4]["function"]["name"], "run_bash");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
         assert_eq!(
             body["tools"][0]["function"]["parameters"]["oneOf"],
@@ -715,13 +1475,13 @@ async fn a_folder_request_starts_an_ordinary_chat_turn() {
     });
 
     let mut state = Session::default();
-    state.history.push(HistoryTurn {
-        messages: vec![
+    state.history.push(HistoryTurn::new(
+        vec![
             ChatMessage::User("你好".into()),
             ChatMessage::Assistant("有什么可以帮你？".into()),
         ],
-        has_attachment_reference: false,
-    });
+        false,
+    ));
     let context = state
         .begin_reply(text.into(), default_system_prompt())
         .unwrap();
@@ -760,7 +1520,7 @@ async fn reads_the_user_path_after_a_fragmented_tool_call_and_preserves_the_turn
     let server = thread::spawn(move || {
         let (socket, body) = recv_request(&listener);
         let definitions = &body["tools"];
-        assert_eq!(definitions.as_array().unwrap().len(), 4);
+        assert_eq!(definitions.as_array().unwrap().len(), 5);
         assert_eq!(definitions[0]["function"]["name"], "read_file");
         assert_eq!(definitions[1]["function"]["name"], "edit_file");
         assert_eq!(definitions[2]["function"]["name"], "search_file");
@@ -984,7 +1744,9 @@ async fn attachment_body_is_sent_once_then_retained_as_a_reference_only() {
         },
     )
     .await;
-    state.finish_reply(id, reply).unwrap();
+    state
+        .finish_reply(id, reply.map_err(|error| error.to_string()))
+        .unwrap();
     let context = state.begin_reply("继续".into(), "prompt".into()).unwrap();
     complete_turn(&client, "sk-test", context, |_| {})
         .await
@@ -1330,12 +2092,13 @@ async fn follow_up_edit_uses_previous_attachment_path_and_still_requires_write_p
                         &cancel,
                         |_, _| Ok(()),
                         |request| {
-                            assert_eq!(request.requirement.path(), expected);
+                            assert_eq!(request.requirement.file_target().unwrap().0, expected);
                             checked.store(true, std::sync::atomic::Ordering::Relaxed);
                             let (send, receive) = tokio::sync::oneshot::channel();
                             send.send(allowed).unwrap();
                             std::future::ready(Ok(Authorization {
                                 validity: CancellationToken::new(),
+                                full_access: false,
                                 decision: Some(receive),
                             }))
                         },
@@ -1358,4 +2121,141 @@ async fn follow_up_edit_uses_previous_attachment_path_and_still_requires_write_p
         );
         server.join().unwrap();
     }
+}
+
+#[tokio::test]
+async fn skill_catalog_and_latest_selected_bodies_follow_the_model_turn_boundary() {
+    use crate::assistant::{
+        attachments::DraftPart,
+        skills::{SkillRegistry, TurnSkills},
+    };
+
+    let explicit_root = tempfile::tempdir().unwrap();
+    let automatic_root = tempfile::tempdir().unwrap();
+    let disabled_root = tempfile::tempdir().unwrap();
+    let attachment = explicit_root.path().join("notes.txt");
+    std::fs::write(&attachment, "attachment body").unwrap();
+
+    for (path, name, content) in [
+        (
+            explicit_root.path(),
+            "report",
+            "explicit private instruction",
+        ),
+        (automatic_root.path(), "style", "stale implicit instruction"),
+        (disabled_root.path(), "unused", "disabled body"),
+    ] {
+        std::fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Sample workflow\n---\n{content}"),
+        )
+        .unwrap();
+    }
+    let registry: SkillRegistry = serde_json::from_value(json!([
+        {"id":"explicit","path":explicit_root.path().canonicalize().unwrap(),"enabled":true},
+        {"id":"implicit","path":automatic_root.path().canonicalize().unwrap(),"enabled":true},
+        {"id":"disabled","path":disabled_root.path().canonicalize().unwrap(),"enabled":false},
+    ]))
+    .unwrap();
+
+    let mut skills = TurnSkills::prepare_explicit(&registry, &["explicit".into()], 64_000).unwrap();
+    skills.add_catalog(&registry, 64_000);
+    skills.set_runtime(64_000, move || Ok(registry.clone()));
+    let mut state = Session::default();
+    let item = state
+        .attachments
+        .add(vec![attachment], true)
+        .attachments
+        .remove(0);
+    let draft = state
+        .attachments
+        .resolve_with_skills(
+            vec![
+                DraftPart::Skill {
+                    id: "explicit".into(),
+                },
+                DraftPart::Attachment { id: item.id },
+            ],
+            |id| skills.name(id),
+        )
+        .unwrap();
+    let loaded = draft.load(true, 64_000).unwrap();
+    let mut context = state.begin_reply(loaded.display, "system".into()).unwrap();
+    context.skills = skills;
+    context.user_reference = Some(loaded.reference);
+    context.user_content = Some(ChatMessage::User(loaded.prompt));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        let system = request["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(system.matches("explicit private instruction").count(), 1);
+        assert!(system.contains("style"));
+        assert!(!system.contains("stale implicit instruction"));
+        assert!(!system.contains("unused"));
+        assert!(request["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("attachment body"));
+        assert!(request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "load_skill"));
+
+        std::fs::write(
+            automatic_root.path().join("SKILL.md"),
+            "---\nname: style\ndescription: Updated workflow\n---\nlatest implicit instruction",
+        )
+        .unwrap();
+        let arguments = json!({"id":"implicit"}).to_string();
+        reply(
+            socket,
+            json!({"tool_calls":[
+                {"index":0,"id":"first","type":"function","function":{"name":"load_skill","arguments":arguments}},
+                {"index":1,"id":"again","type":"function","function":{"name":"load_skill","arguments":arguments}},
+                {"index":2,"id":"bad","type":"function","function":{"name":"load_skill","arguments":json!({"id":"disabled"}).to_string()}}
+            ]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        let messages = request["messages"].as_array().unwrap();
+        let results: Vec<Value> = messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| serde_json::from_str(message["content"].as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["instructions"], "latest implicit instruction");
+        assert_eq!(results[1]["already_loaded"], true);
+        assert!(results[2]["error"].is_string());
+        reply(socket, json!({"content":"完成"}), "stop");
+    });
+
+    let client = ChatClient::for_test(endpoint).unwrap();
+    let turn_id = context.id;
+    let result = turn::complete_turn(
+        &client,
+        "sk-test",
+        context,
+        |text| state.append_reply(turn_id, text).unwrap(),
+        |_, _| async { panic!("load_skill is scoped to the conversation turn") },
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(result.messages.len(), 2);
+    assert!(!format!("{:?}", result.messages).contains("implicit instruction"));
+    assert!(!format!("{:?}", result.messages).contains("explicit private instruction"));
+    assert!(!format!("{:?}", result.messages).contains("attachment body"));
+
+    state.finish_reply(turn_id, Ok(result)).unwrap();
+    let snapshot = serde_json::to_value(state.snapshot()).unwrap();
+    assert!(snapshot["messages"][0].get("usedSkills").is_none());
+    assert_eq!(
+        snapshot["messages"][1]["usedSkills"],
+        json!(["report", "style"])
+    );
 }

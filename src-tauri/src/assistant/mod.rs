@@ -1,11 +1,14 @@
 mod approval;
 mod attachment_edit;
 mod attachments;
+mod context;
 pub(crate) mod desktop;
 mod execution;
+pub(crate) mod memory;
 mod permissions;
 mod preferences;
 mod session;
+pub(crate) mod skills;
 mod tools;
 mod trace;
 mod turn;

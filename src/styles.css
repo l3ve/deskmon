@@ -55,6 +55,7 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   min-height: 40px;
 }
 
@@ -117,6 +118,14 @@ button {
   gap: 16px;
   min-width: 0;
   min-height: 0;
+}
+
+.settings-tab-panel[hidden] {
+  display: none;
+}
+
+.settings-general-fields {
+  display: contents;
 }
 
 .settings-sidebar,
@@ -184,6 +193,30 @@ button {
 
 .settings-controls {
   flex: 0 0 auto;
+}
+
+.settings-model-service {
+  flex: 0 0 auto;
+}
+
+.settings-model-service-form {
+  display: grid;
+  gap: 8px;
+  padding: 12px 16px;
+}
+
+.settings-model-key-input {
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid #cbd5ca;
+  border-radius: 6px;
+  color: inherit;
+  background: #f9fbf8;
+}
+
+.settings-model-service-actions {
+  justify-content: flex-end;
 }
 
 .settings-controls h2,
@@ -1480,6 +1513,27 @@ button {
     background: #151a17;
   }
 
+  .settings-root {
+    color-scheme: dark;
+  }
+
+  .settings-root .field-label {
+    color: #dfe9e2;
+  }
+
+  .settings-root .segmented {
+    border-color: #334139;
+    background: #202821;
+  }
+
+  .settings-root .segmented button.selected {
+    background: #28774f;
+  }
+
+  .settings-root .switch-track {
+    background: #64766b;
+  }
+
   .settings-sidebar,
   .settings-panel,
   .remember-list-pane,
@@ -1493,6 +1547,7 @@ button {
   }
 
   .settings-summary-item,
+  .settings-model-key-input,
   .timer-number-control,
   .settings-textarea,
   .remember-detail-metric,
@@ -1547,7 +1602,9 @@ button {
     color: #a7b7ad;
   }
 
-  .screenshot-directory-path {
+  .screenshot-directory-path,
+  .shortcut-hint,
+  .timer-unit {
     color: #a7b7ad;
   }
 

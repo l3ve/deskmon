@@ -33,11 +33,24 @@ pub(super) struct Attachment {
     unavailable: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum DraftPart {
     Text { text: String },
     Attachment { id: u64 },
+    Skill { id: String },
+}
+
+impl DraftPart {
+    pub(super) fn skill_ids(parts: &[Self]) -> Vec<String> {
+        parts
+            .iter()
+            .filter_map(|part| match part {
+                Self::Skill { id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -152,7 +165,16 @@ impl Shelf {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn resolve(&self, parts: Vec<DraftPart>) -> Result<Draft, String> {
+        self.resolve_with_skills(parts, |_| Err("所选 Skill 已不可用，请更新引用".into()))
+    }
+
+    pub(super) fn resolve_with_skills<'a>(
+        &self,
+        parts: Vec<DraftPart>,
+        skill_name: impl Fn(&str) -> Result<&'a str, String>,
+    ) -> Result<Draft, String> {
         let mut items = Vec::<Attachment>::new();
         let mut numbers = HashMap::new();
         let mut display = String::new();
@@ -182,6 +204,9 @@ impl Shelf {
                     };
                     display.push_str(&label(number, &items[number - 1].name));
                 }
+                DraftPart::Skill { id } => {
+                    display.push_str(&format!("[Skill：{}]", skill_name(&id)?));
+                }
             }
         }
         Ok(Draft {
@@ -194,6 +219,12 @@ impl Shelf {
 pub(super) struct Draft {
     display: String,
     pub(super) items: Vec<Attachment>,
+}
+
+pub(super) struct DraftSize {
+    pub(super) reference: String,
+    pub(super) attachment_text_bytes: usize,
+    pub(super) image_count: usize,
 }
 
 pub(super) struct LoadedDraft {
@@ -280,8 +311,14 @@ impl Draft {
         self.measure(supports_images, text_budget).map(|_| ())
     }
 
-    fn measure(&self, supports_images: bool, text_budget: usize) -> Result<(), DraftFailure> {
-        let mut text_size = self.reference().len();
+    pub(super) fn measure(
+        &self,
+        supports_images: bool,
+        text_budget: usize,
+    ) -> Result<DraftSize, DraftFailure> {
+        let reference = self.reference();
+        let mut text_size = reference.len();
+        let mut image_count = 0;
         if !self.items.is_empty() && text_size > text_budget {
             return Err(DraftFailure::global(
                 "本轮消息超过附件可用的上下文预算，请缩短对话",
@@ -316,6 +353,7 @@ impl Draft {
                     }
                 }
                 Kind::Image => {
+                    image_count += 1;
                     if metadata.len() > MAX_IMAGE_BYTES {
                         return Err(DraftFailure::item(
                             item,
@@ -331,7 +369,11 @@ impl Draft {
                 }
             }
         }
-        Ok(())
+        Ok(DraftSize {
+            attachment_text_bytes: text_size - reference.len(),
+            reference,
+            image_count,
+        })
     }
 
     pub(super) fn load(

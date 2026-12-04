@@ -1,6 +1,6 @@
 import type { Attachment } from "./attachments";
 import {
-  attachmentMention,
+  draftMention,
   draftLength,
   droppedReferences,
   normalizeDraft,
@@ -8,12 +8,21 @@ import {
   replaceDraft,
   type DraftMention,
   type DraftPart,
+  type DraftReference,
   type DraftSelection,
 } from "./draft";
+import type { SkillEntry } from "./skills";
 
 interface DropTarget {
   version: number;
   selection: DraftSelection;
+}
+
+interface MentionCandidate {
+  reference: DraftReference;
+  name: string;
+  path: string;
+  description?: string;
 }
 
 // A text position makes the caret reachable between non-editable chips.
@@ -26,7 +35,10 @@ export class DraftComposer {
   private parts: DraftPart[] = [];
   private selection: DraftSelection = { start: 0, end: 0 };
   private attachments = new Map<number, Attachment>();
-  private candidates: Attachment[] = [];
+  private skills = new Map<string, SkillEntry>();
+  private candidates: MentionCandidate[] = [];
+  private options: HTMLElement[] = [];
+  private menuKey = "";
   private excluded = new Set<number>();
   private mention: DraftMention | null = null;
   private dismissedMentionStart: number | null = null;
@@ -49,15 +61,15 @@ export class DraftComposer {
     this.input.setAttribute("aria-describedby", "assistant-input-hint");
     this.input.setAttribute("aria-multiline", "true");
     this.input.setAttribute("aria-autocomplete", "list");
-    this.input.setAttribute("aria-controls", "assistant-attachment-menu");
+    this.input.setAttribute("aria-controls", "assistant-mention-menu");
     const placeholder = "输入消息，或拖入文件";
     this.input.dataset.placeholder = placeholder;
     this.input.setAttribute("aria-placeholder", placeholder);
     this.input.dataset.empty = "true";
     this.menu.className = "assistant-mention-menu";
-    this.menu.id = "assistant-attachment-menu";
+    this.menu.id = "assistant-mention-menu";
     this.menu.setAttribute("role", "listbox");
-    this.menu.setAttribute("aria-label", "选择附件");
+    this.menu.setAttribute("aria-label", "选择 Skill 或附件");
     this.menu.hidden = true;
     this.root.append(this.input, this.menu);
 
@@ -77,7 +89,7 @@ export class DraftComposer {
       window.setTimeout(() => {
         if (this.composing) return;
         this.updateSelection();
-        if (this.reconcileAfterComposition) this.reconcileAttachments();
+        if (this.reconcileAfterComposition) this.reconcileReferences();
         for (const { ids, target } of this.pendingDrops.splice(0)) this.insertDropped(ids, target);
       }, 0);
     });
@@ -104,10 +116,26 @@ export class DraftComposer {
     this.write([], { start: 0, end: 0 });
   }
 
+  restoreDraft(parts: DraftPart[]): void {
+    const end = draftLength(parts);
+    this.write(parts, { start: end, end });
+  }
+
   setAttachments(attachments: readonly Attachment[], excluded: Set<number>): void {
     this.attachments = new Map(attachments.map(item => [item.id, item]));
     this.excluded = new Set(excluded);
-    this.reconcileAttachments();
+    this.reconcileReferences();
+  }
+
+  setSkills(skills: readonly SkillEntry[]): void {
+    const next = new Map(skills.map(item => [item.id, item]));
+    for (const part of this.parts) {
+      if (part.type !== "skill" || next.has(part.id)) continue;
+      const previous = this.skills.get(part.id);
+      if (previous) next.set(part.id, { ...previous, unavailable: "Skill 已移除" });
+    }
+    this.skills = next;
+    this.reconcileReferences();
   }
 
   dropTarget(): DropTarget {
@@ -133,13 +161,13 @@ export class DraftComposer {
     this.replace({ start: this.selection.end, end: this.selection.end }, [{ type: "attachment", id }]);
   }
 
-  private reconcileAttachments(): void {
+  private reconcileReferences(): void {
     if (this.composing) {
       this.reconcileAfterComposition = true;
       return;
     }
     this.reconcileAfterComposition = false;
-    const remaining = this.parts.filter(part => part.type === "text" || this.attachments.has(part.id));
+    const remaining = this.parts.filter(part => part.type !== "attachment" || this.attachments.has(part.id));
     if (remaining.length !== this.parts.length) {
       let offset = 0;
       let start = this.selection.start;
@@ -156,6 +184,9 @@ export class DraftComposer {
     this.input.querySelectorAll<HTMLElement>("[data-attachment-id]").forEach(chip => {
       const item = this.attachments.get(Number(chip.dataset.attachmentId));
       chip.classList.toggle("is-unavailable", Boolean(item?.unavailable));
+    });
+    this.input.querySelectorAll<HTMLElement>("[data-skill-id]").forEach(chip => {
+      this.updateSkillChip(chip, chip.dataset.skillId ?? "");
     });
     this.updateSelection();
   }
@@ -177,7 +208,7 @@ export class DraftComposer {
     if (event.key !== "Enter" || event.metaKey || event.ctrlKey || event.altKey) return;
     event.preventDefault();
     if (event.shiftKey) this.insertText("\n");
-    else if (!this.menu.hidden && this.candidates.length) this.choose(this.candidates[this.activeIndex].id);
+    else if (!this.menu.hidden && this.candidates.length) this.choose(this.candidates[this.activeIndex].reference);
     else this.onSubmit();
   }
 
@@ -197,7 +228,7 @@ export class DraftComposer {
     }
     let offset = 0;
     for (const part of this.parts) {
-      if (part.type === "attachment" && offset >= start && offset < end) {
+      if (part.type !== "text" && offset >= start && offset < end) {
         event.preventDefault();
         this.replace({ start, end }, []);
         return;
@@ -228,10 +259,9 @@ export class DraftComposer {
         if (part.text.endsWith("\n") && index === parts.length - 1) nodes.append(caretMark());
         return;
       }
-      const item = this.attachments.get(part.id);
-      if (!item) return;
+      if (part.type === "attachment" && !this.attachments.has(part.id)) return;
       if (index === 0) nodes.append(caretMark());
-      nodes.append(this.makeChip(item));
+      nodes.append(this.makeChip(part));
       if (parts[index + 1]?.type !== "text") nodes.append(caretMark());
     });
     this.input.replaceChildren(nodes);
@@ -241,20 +271,18 @@ export class DraftComposer {
     this.updateSelection();
   }
 
-  private makeChip(attachment: Attachment): HTMLElement {
+  private makeChip(reference: DraftReference): HTMLElement {
+    const attachment = reference.type === "attachment" ? this.attachments.get(reference.id) : undefined;
     const chip = document.createElement("span");
-    chip.className = `assistant-inline-attachment assistant-attachment-${attachment.kind}`;
-    chip.classList.toggle("is-unavailable", attachment.unavailable);
+    chip.className = attachment
+      ? `assistant-inline-attachment assistant-attachment-${attachment.kind}`
+      : "assistant-inline-attachment assistant-inline-skill";
     chip.contentEditable = "false";
-    chip.dataset.attachmentId = String(attachment.id);
-    chip.title = attachment.path;
     const name = document.createElement("span");
     name.className = "assistant-inline-name";
-    name.textContent = attachment.name;
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "assistant-inline-remove";
-    remove.setAttribute("aria-label", `删除引用 ${attachment.name}`);
     remove.textContent = "×";
     remove.addEventListener("mousedown", event => event.preventDefault());
     remove.addEventListener("click", () => {
@@ -265,7 +293,28 @@ export class DraftComposer {
       this.replace({ start: position, end: position + 1 }, []);
     });
     chip.append(name, remove);
+    if (reference.type === "skill") {
+      chip.dataset.skillId = reference.id;
+      this.updateSkillChip(chip, reference.id);
+    } else if (attachment) {
+      chip.dataset.attachmentId = String(attachment.id);
+      chip.title = attachment.path;
+      chip.classList.toggle("is-unavailable", attachment.unavailable);
+      name.textContent = attachment.name;
+      remove.setAttribute("aria-label", `删除引用 ${attachment.name}`);
+    }
     return chip;
+  }
+
+  private updateSkillChip(chip: HTMLElement, id: string): void {
+    const item = this.skills.get(id);
+    const name = item?.name ?? "Skill";
+    const unavailable = item?.unavailable ?? (item?.enabled ? null : "Skill 已停用或移除");
+    chip.classList.toggle("is-unavailable", Boolean(unavailable));
+    chip.title = [item?.path, unavailable].filter(Boolean).join("\n");
+    const label = chip.querySelector(".assistant-inline-name");
+    if (label && label.textContent !== name) label.textContent = name;
+    chip.querySelector("button")?.setAttribute("aria-label", `删除 Skill 引用 ${name}`);
   }
 
   private acceptInput(): void {
@@ -318,7 +367,7 @@ export class DraftComposer {
           const mark = node.firstChild;
           if (mark instanceof Text && remaining <= mark.length - 1) return [mark, remaining + 1];
           if (mark instanceof Text) remaining -= mark.length - 1;
-        } else if (node instanceof HTMLElement && "attachmentId" in node.dataset) {
+        } else if (node instanceof HTMLElement && ("attachmentId" in node.dataset || "skillId" in node.dataset)) {
           remaining -= 1;
         }
       }
@@ -333,45 +382,69 @@ export class DraftComposer {
 
   private renderMenu(): void {
     const mention = this.selection.start === this.selection.end
-      ? attachmentMention(this.parts, this.selection.start)
+      ? draftMention(this.parts, this.selection.start)
       : null;
     if (mention?.start !== this.dismissedMentionStart) this.dismissedMentionStart = null;
-    if (!mention || mention.start === this.dismissedMentionStart || !this.attachments.size) {
+    if (!mention || mention.start === this.dismissedMentionStart || (!this.attachments.size && !this.skills.size)) {
       this.closeMenu();
       return;
     }
     const query = mention.query.toLocaleLowerCase();
-    const candidates = [...this.attachments.values()].filter(item => !item.unavailable && !this.excluded.has(item.id)
-      && (item.name.toLocaleLowerCase().includes(query) || item.path.toLocaleLowerCase().includes(query)));
-    if (this.mention?.start === mention.start && this.mention?.query === mention.query
-      && this.candidates.length === candidates.length
-      && this.candidates.every((item, index) => item.id === candidates[index].id)) return;
+    const matches = (...values: string[]) => values.some(value => value.toLocaleLowerCase().includes(query));
+    const skills: MentionCandidate[] = [...this.skills.values()]
+      .filter(item => item.enabled && !item.unavailable && matches(item.name, item.path, item.description))
+      .map(({ id, name, path, description }) => ({ reference: { type: "skill", id }, name, path, description }));
+    const attachments: MentionCandidate[] = [...this.attachments.values()]
+      .filter(item => !item.unavailable && !this.excluded.has(item.id) && matches(item.name, item.path))
+      .map(({ id, name, path }) => ({ reference: { type: "attachment", id }, name, path }));
+    const candidates = [...skills, ...attachments];
+    const key = JSON.stringify([mention, candidates]);
+    if (this.mention && this.menuKey === key) return;
     this.mention = mention;
     this.candidates = candidates;
+    this.menuKey = key;
     this.activeIndex = 0;
+    this.options = [];
     this.menu.replaceChildren();
     if (!candidates.length) {
       const empty = document.createElement("div");
       empty.className = "assistant-mention-empty";
-      empty.textContent = "没有匹配的附件";
+      empty.textContent = "没有匹配的 Skill 或附件";
       this.menu.append(empty);
     }
+    this.renderGroup("Skill", skills);
+    this.renderGroup("附件", attachments);
+    this.menu.hidden = false;
+    this.updateActiveOption(false);
+  }
+
+  private renderGroup(label: string, candidates: MentionCandidate[]): void {
+    if (!candidates.length) return;
+    const group = document.createElement("div");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", label);
+    const heading = document.createElement("div");
+    heading.className = "assistant-mention-heading";
+    heading.setAttribute("aria-hidden", "true");
+    heading.textContent = label;
+    group.append(heading);
     for (const item of candidates) {
       const option = document.createElement("div");
       option.setAttribute("role", "option");
-      option.id = `assistant-mention-${item.id}`;
+      option.id = `assistant-mention-option-${this.options.length}`;
       option.className = "assistant-mention-option";
       const name = document.createElement("span");
       const path = document.createElement("small");
       name.textContent = item.name;
       path.textContent = item.path;
+      option.title = [item.description, item.path].filter(Boolean).join("\n");
       option.append(name, path);
       option.addEventListener("mousedown", event => event.preventDefault());
-      option.addEventListener("click", () => this.choose(item.id));
-      this.menu.append(option);
+      option.addEventListener("click", () => this.choose(item.reference));
+      this.options.push(option);
+      group.append(option);
     }
-    this.menu.hidden = false;
-    this.updateActiveOption(false);
+    this.menu.append(group);
   }
 
   private updateActiveOption(scroll: boolean): void {
@@ -379,16 +452,16 @@ export class DraftComposer {
       this.input.removeAttribute("aria-activedescendant");
       return;
     }
-    for (const [index, option] of Array.from(this.menu.children).entries()) {
+    for (const [index, option] of this.options.entries()) {
       option.setAttribute("aria-selected", String(index === this.activeIndex));
     }
-    const active = this.menu.children[this.activeIndex];
+    const active = this.options[this.activeIndex];
     this.input.setAttribute("aria-activedescendant", active.id);
     if (scroll) active.scrollIntoView({ block: "nearest" });
   }
 
-  private choose(id: number): void {
-    if (this.mention) this.replace(this.mention, [{ type: "attachment", id }]);
+  private choose(reference: DraftReference): void {
+    if (this.mention) this.replace(this.mention, [reference]);
   }
 
   private closeMenu(): void {
@@ -418,6 +491,8 @@ function readDraft(root: ParentNode): DraftPart[] {
 
       if ("attachmentId" in child.dataset) {
         result.push({ type: "attachment", id: Number(child.dataset.attachmentId) });
+      } else if (child.dataset.skillId !== undefined) {
+        result.push({ type: "skill", id: child.dataset.skillId });
       } else if ("caretMark" in child.dataset) {
         result.push({ type: "text", text: (child.textContent ?? "").replace(CARET_MARK, "") });
       } else if (child.tagName === "BR") {
