@@ -7,8 +7,9 @@ pub(in crate::assistant) mod turn;
 mod tests;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-pub(crate) use store::Store;
+pub(crate) use store::{OrganizationPreview, Store, ORGANIZATION_PROMPT};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -59,6 +60,9 @@ pub(crate) struct Snapshot {
     pub(crate) scopes: Vec<Scope>,
     pub(crate) topics: Vec<TopicView>,
     pub(crate) can_undo: bool,
+    pub(crate) can_undo_organization: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) candidate_redirects: BTreeMap<u64, u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -106,4 +110,5 @@ pub(crate) enum Action {
     MoveReplace { id: u64, scope: ScopeTarget },
     Delete { id: u64 },
     Undo,
+    UndoOrganization,
 }

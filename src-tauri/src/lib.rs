@@ -66,6 +66,8 @@ pub fn run() {
             assistant::desktop::assistant_snapshot,
             assistant::memory::desktop::assistant_memory_snapshot,
             assistant::memory::desktop::assistant_memory_mutate,
+            assistant::memory::desktop::assistant_memory_organize,
+            assistant::memory::desktop::assistant_memory_finish_organization,
             assistant::memory::desktop::assistant_memory_summarize,
             assistant::memory::desktop::assistant_memory_cancel_summarize,
             assistant::memory::desktop::assistant_memory_resolve,

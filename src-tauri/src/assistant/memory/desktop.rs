@@ -1,7 +1,8 @@
 use super::{
     policy,
     turn::{Capture, Feedback, Staged},
-    Action, ApplyResult, Draft, Evidence, SavedEntry, ScopeTarget, Snapshot, Source, Store,
+    Action, ApplyResult, Draft, Evidence, OrganizationPreview, SavedEntry, ScopeTarget, Snapshot,
+    Source, Store, ORGANIZATION_PROMPT,
 };
 use crate::{
     assistant::desktop::{read_required_key, require_window, with_state, WINDOW},
@@ -169,6 +170,57 @@ pub(crate) fn assistant_memory_mutate(
 }
 
 #[tauri::command]
+pub(crate) async fn assistant_memory_organize(
+    window: WebviewWindow,
+    project_id: Option<u64>,
+) -> Result<OrganizationPreview, String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle();
+    let store = Runtime::get(app).store(app)?;
+    let client = model_preferences(app)?.chat_model()?;
+    let request = store.start_organization(project_id, client.attachment_text_budget_bytes())?;
+    let result = async {
+        let api_key = read_required_key(app, client.provider()).await?;
+        let messages = [
+            ChatMessage::System(ORGANIZATION_PROMPT.into()),
+            ChatMessage::User(request.input),
+        ];
+        let completion = client
+            .complete(
+                &api_key,
+                &messages,
+                &[],
+                &CancellationToken::new(),
+                None,
+                |_| {},
+            )
+            .await?;
+        let Completion::Text { content, .. } = completion else {
+            return Err("模型没有返回可用的整理结果".into());
+        };
+        store.preview_organization(&request.id, &content)
+    }
+    .await;
+    if result.is_err() {
+        store.discard_organization(&request.id)?;
+    }
+    result
+}
+
+#[tauri::command]
+pub(crate) fn assistant_memory_finish_organization(
+    window: WebviewWindow,
+    id: String,
+    apply: bool,
+) -> Result<Snapshot, String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle();
+    Runtime::get(app)
+        .store(app)?
+        .finish_organization(&id, apply)
+}
+
+#[tauri::command]
 pub(crate) async fn assistant_memory_summarize(
     window: WebviewWindow,
     scope_id: u64,
@@ -192,16 +244,7 @@ pub(crate) async fn assistant_memory_summarize(
         let mut manual = runtime.manual.lock().map_err(|_| "手动记忆暂不可用")?;
         if let Some((_, result)) = manual.completed.iter().find(|(id, _)| id == &key) {
             let mut result = result.clone();
-            let snapshot = store.snapshot()?;
-            result.saved.retain(|saved| {
-                snapshot.topics.iter().any(|topic| {
-                    topic.id == saved.topic_id
-                        && topic
-                            .candidates
-                            .iter()
-                            .any(|entry| entry.id == saved.candidate_id)
-                })
-            });
+            result.saved = store.refresh_saved(&result.saved)?;
             result
                 .pending
                 .retain(|pending| manual.pending.contains_key(&pending.id));

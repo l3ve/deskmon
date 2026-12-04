@@ -241,3 +241,57 @@
     flex-wrap: wrap;
   }
 }
+
+.assistant-memory-body[hidden],
+.assistant-memory-organization[hidden] {
+  display: none;
+}
+
+.assistant-memory-organization {
+  padding: 14px;
+}
+
+.assistant-memory-comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  max-height: min(475px, 58vh);
+  margin: 12px 0;
+  overflow: auto;
+}
+
+.assistant-memory-comparison-column {
+  padding: 10px;
+  background: var(--assistant-surface);
+  border: 1px solid var(--assistant-border);
+  border-radius: 8px;
+}
+
+.assistant-memory-comparison-topic + .assistant-memory-comparison-topic {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--assistant-border);
+}
+
+.assistant-memory-comparison-topic h5 {
+  margin: 6px 0 4px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.assistant-memory-comparison-topic ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.assistant-memory-comparison-topic li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.assistant-memory-comparison-topic li .assistant-hint {
+  flex-shrink: 0;
+}

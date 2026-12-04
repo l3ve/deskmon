@@ -502,7 +502,7 @@ pub(super) fn field(value: &str, limit: usize) -> Option<String> {
     Some(value.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-fn contains_credential(text: &str) -> bool {
+pub(super) fn contains_credential(text: &str) -> bool {
     let text = text.to_lowercase();
     const PREFIXES: &[&str] = &[
         "sk-",

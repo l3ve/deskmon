@@ -1,3 +1,8 @@
+mod organization;
+
+pub(crate) use organization::{OrganizationPreview, ORGANIZATION_PROMPT};
+use organization::{OrganizationRun, OrganizationUndo};
+
 use super::{
     policy::{
         field, AUTO_WEIGHT, LATEST_BONUS, MANUAL_WEIGHT, MAX_PROJECT_PATH, MAX_TERM, MAX_TEXT,
@@ -30,6 +35,8 @@ pub(crate) struct Store {
 struct State {
     database: Database,
     undo: Option<Deletion>,
+    organization: Option<OrganizationRun>,
+    organization_undo: Option<OrganizationUndo>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -43,6 +50,8 @@ struct Database {
     receipts: Vec<Receipt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     manual_claims: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    candidate_redirects: BTreeMap<u64, u64>,
 }
 
 impl Default for Database {
@@ -56,6 +65,7 @@ impl Default for Database {
             topics: Vec::new(),
             receipts: Vec::new(),
             manual_claims: BTreeMap::new(),
+            candidate_redirects: BTreeMap::new(),
         }
     }
 }
@@ -128,6 +138,8 @@ impl Store {
             state: Mutex::new(State {
                 database: read_database(&path)?,
                 undo: None,
+                organization: None,
+                organization_undo: None,
             }),
             path,
         })
@@ -135,6 +147,11 @@ impl Store {
 
     pub(crate) fn snapshot(&self) -> Result<Snapshot, String> {
         Ok(self.lock()?.snapshot())
+    }
+
+    pub(super) fn refresh_saved(&self, saved: &[SavedEntry]) -> Result<Vec<SavedEntry>, String> {
+        let ids: Vec<_> = saved.iter().map(|entry| entry.candidate_id).collect();
+        Ok(self.lock()?.database.saved_entries(&ids))
     }
 
     pub(crate) fn apply(
@@ -232,6 +249,9 @@ impl Store {
         expected_revision: u64,
     ) -> Result<Snapshot, String> {
         let mut state = self.lock()?;
+        if matches!(action, Action::UndoOrganization) {
+            return self.undo_organization(&mut state);
+        }
         state.database.check_revision(expected_revision)?;
         let mut next = state.database.clone();
         let replace_target = matches!(action, Action::MoveReplace { .. });
@@ -251,6 +271,7 @@ impl Store {
                 self.commit(&mut state, next)?;
                 state.undo = None;
             }
+            Action::UndoOrganization => unreachable!(),
             Action::Replace { id, text } => {
                 next.replace(id, text)?;
                 self.commit(&mut state, next)?;
@@ -275,6 +296,7 @@ impl Store {
     fn commit(&self, current: &mut State, mut next: Database) -> Result<(), String> {
         next.revision += 1;
         write_database(&self.path, &next)?;
+        organization::record_commit(current, &next);
         current.database = next;
         Ok(())
     }
@@ -293,6 +315,8 @@ impl State {
                 .iter()
                 .map(|topic| topic.view(&self.database.projects))
                 .collect(),
+            can_undo_organization: self.organization_undo.is_some(),
+            candidate_redirects: self.database.live_candidate_redirects(),
             can_undo: self
                 .undo
                 .as_ref()
@@ -430,8 +454,11 @@ impl Database {
     }
 
     fn saved_entries(&self, ids: &[u64]) -> Vec<SavedEntry> {
+        let mut seen = HashSet::new();
         ids.iter()
-            .filter_map(|&id| {
+            .filter_map(|&id| self.canonical_candidate(id))
+            .filter(|&id| seen.insert(id))
+            .filter_map(|id| {
                 let (topic, candidate) = self.location(id).ok()?;
                 let topic = &self.topics[topic];
                 Some(SavedEntry {
@@ -439,6 +466,34 @@ impl Database {
                     candidate_id: id,
                     text: topic.candidates[candidate].text.clone(),
                 })
+            })
+            .collect()
+    }
+
+    fn canonical_candidate(&self, mut id: u64) -> Option<u64> {
+        for _ in 0..=self.candidate_redirects.len() {
+            match self.candidate_redirects.get(&id) {
+                Some(&next) => id = next,
+                None => return Some(id),
+            }
+        }
+        None
+    }
+
+    fn live_candidate_redirects(&self) -> BTreeMap<u64, u64> {
+        if self.candidate_redirects.is_empty() {
+            return BTreeMap::new();
+        }
+        let live: HashSet<_> = self
+            .topics
+            .iter()
+            .flat_map(|topic| topic.candidates.iter().map(|candidate| candidate.id))
+            .collect();
+        self.candidate_redirects
+            .keys()
+            .filter_map(|&id| {
+                let target = self.canonical_candidate(id)?;
+                live.contains(&target).then_some((id, target))
             })
             .collect()
     }
@@ -473,7 +528,8 @@ impl Database {
         self.topics[topic_index]
             .candidates
             .iter()
-            .find(|candidate| folded(&candidate.text) == key)
+            .filter(|candidate| folded(&candidate.text) == key)
+            .max_by_key(|candidate| candidate.weight > 0.0)
             .map(|candidate| candidate.id)
             .unwrap_or_else(|| self.id())
     }
