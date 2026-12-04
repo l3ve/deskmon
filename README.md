@@ -78,7 +78,8 @@ deskmon notify --title "Codex" --text "任务执行完成"
 - 每次点击发送时，Deskmon 读取本轮引用文件的最新内容，并将内容发给当前模型。附件栏只保留本地引用。对话历史保留附件名称和来源路径，后续要求修改时会定位原文件并检查权限。读取失败或超限时，Deskmon 会提示并停止整条消息发送。
 - 在「偏好设置 → Agent → Skill」中导入含有 `SKILL.md` 的本地文件夹，管理启停及源路径。对话可自动匹配 Skill，也可在 `@` 菜单里显式多选。
 - 桌面助手可调用 Bash，命令工作目录和申请权限显示在审批卡。一次审批可包含多个目录和本次网络访问。
-- 「偏好设置 → Agent → 工具权限」可设置全局等级和文件目录规则。0–2 级按文件规则和 Bash 授权执行。全局 3 级「完全访问」自动放行工具，Bash 可联网并使用当前系统账户的权限。[AI 文件工具权限 PRD](docs/prds/013-ai-file-tool-permissions.md) · [Skill 与 Bash PRD](docs/prds/016-ai-skills-and-bash.md)
+- 使用官方 DeepSeek 模型配置时，可以说「上网查一下最新版本」。网页搜索每轮最多 7 次，实际命中可在回复中展开查看。权限 0–2 级的搜索审批卡显示查询词和接收方。 [网页搜索 PRD](docs/prds/020-ai-web-search.md)
+- 「偏好设置 → Agent → 工具权限」可设置全局等级和文件目录规则。0–2 级按工具所需权限审批。全局 3 级「完全访问」自动放行工具，Bash 可联网并使用当前系统账户的权限。[AI 文件工具权限 PRD](docs/prds/013-ai-file-tool-permissions.md) · [Skill 与 Bash PRD](docs/prds/016-ai-skills-and-bash.md)
 - 「偏好设置 → Agent」可开启本地 AI 对话日志，记录模型请求和流式响应。[日志格式与排查示例](docs/assistant-trace.md)
 - 在 AI 对话窗口打开「个性记忆」，可查看和管理跨对话使用的偏好、项目约定和事实。[个性记忆 PRD](docs/prds/017-ai-assistant-memory.md)
 
