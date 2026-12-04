@@ -5,7 +5,10 @@ use super::{
     Source, Store, ORGANIZATION_PROMPT,
 };
 use crate::{
-    assistant::desktop::{read_required_key, require_window, with_state, WINDOW},
+    assistant::{
+        desktop::{read_required_key, require_window, with_state, WINDOW},
+        session::RenderedMemorySelection,
+    },
     model::{ChatMessage, Completion},
     settings::model_preferences,
 };
@@ -227,12 +230,13 @@ pub(crate) async fn assistant_memory_summarize(
     message_index: usize,
     start: usize,
     end: usize,
+    rendered: Option<RenderedMemorySelection>,
 ) -> Result<ManualResult, String> {
     require_window(&window, WINDOW)?;
     let app = window.app_handle();
     let (selected, recent) = with_state(app, |session| {
         Ok::<_, String>((
-            session.memory_selection(scope_id, message_index, start, end)?,
+            session.memory_selection(scope_id, message_index, start, end, rendered.as_ref())?,
             session.recent_memory_context(message_index.saturating_add(1)),
         ))
     })??;
@@ -334,7 +338,7 @@ pub(crate) async fn assistant_memory_summarize(
         return Err("这段选区没有可保存的记忆".into());
     }
     with_state(app, |session| {
-        session.memory_selection(scope_id, message_index, start, end)?;
+        session.memory_selection(scope_id, message_index, start, end, rendered.as_ref())?;
         let mut manual = runtime.manual.lock().map_err(|_| "手动记忆暂不可用")?;
         if job.cancel.is_cancelled() {
             return Err("已取消总结".into());

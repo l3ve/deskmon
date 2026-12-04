@@ -42,6 +42,7 @@
 - `src-tauri/src/assistant/approval.rs`: 审批预览缓存、显式卡片类型与前端投影，按轮次和工具调用 ID 关联；展示数据不进入权限模块。
 - `src-tauri/src/assistant/trace.rs`: 本地 AI 对话 JSONL 日志，负责事件关联、凭据脱敏和私有目录写入。
 - `src/assistant/`: AI 对话窗口、输入、流式回复及工具权限 IPC 类型。
+- `src/assistant/markdown/`：回答正文的流式调度、Worker 解析与高亮、安全 DOM 渲染和可见选区投影。
 - `src-tauri/vendor/global-hotkey/README.deskmon.md`: global-hotkey 0.8 的 macOS 独占注册上游修复来源及升级移除条件。
 - `src-tauri/assets/tray-icon.png`: macOS 菜单栏专用 template 图标，编译进 Rust，不放进 `src-tauri/icons`。
 - `src-tauri/src/remember/`: `mod.rs` 管记忆链规则，`recent.rs` 管临时历史，`storage.rs` 管加密读写与迁移，`clipboard_monitor.rs` 管剪贴板采样基线，`desktop.rs` 管桌面适配。
@@ -66,6 +67,7 @@
 - `docs/prds/017-ai-assistant-memory.md`: 个性记忆的证据判定、作用域、候选计分、提示词组装和管理需求。
 - `docs/designs/agent-preferences.md`: Agent 标签页、共用模型服务和个性记忆入口的设计决策。
 - `docs/prds/018-ai-context-compaction.md`：对话上下文预算、手动压缩、超限恢复和诊断日志的规格。
+- `docs/prds/019-ai-conversation-streaming-markdown.md`：AI 对话回答正文的流式 Markdown 格式、工具调用边界与验收场景。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
 - `.ai/logs/`: 按日期保存工程日志；历史日志保持原貌。
@@ -173,6 +175,8 @@
 - 有明确后续用途的近期偏好可入库，保留时间和适用场景，由模型结合更新时间使用。记忆工具按提案序号反馈拒绝原因，证据错误可由模型重新摘录本轮原话重试，完整工具载荷继续脱敏。
 - 自动记忆按 `turnId` 排查。`memoryToolCallCount` 表示模型调用次数，`memory_proposal_validation` 记录脱敏后的模型主题及拒绝原因，`memory_commit` 记录暂存数、保存数和入库状态。历史日志缺少这些事件时，用原话和模拟提案重放 `Capture::stage`。
 - AI 回复结束后显示本轮各次模型请求的 total_tokens 合计。缓存命中包含在输入 token 内。统计缺失或中断时显示用量未返回。
+- 流式 Markdown 以带 `replyId` 的回答正文为源，工具调用前后的正文持续累积。个性记忆选区由可见正文投影，并校验其所属的已结束回复。
+- macOS 的 Tauri 自定义协议使用 Vite 内联的 Markdown Worker。字符实体解码应解析到 `decode-named-character-reference` 的通用入口，浏览器入口依赖 `document`。
 - 文件工具的 path 为绝对路径或 ~/ 路径。执行权限以规范化后的实际文件授权为准，取代本轮消息文字匹配。读取与搜索共享单文件会话授权。
 - 文件权限等级：0 全部询问（默认）、1 自动读取搜索、2 自动读写删除；仅提供 read/search/edit，本轮不新增创建或删除工具。持久设置为 defaultLevel + directories，旧 ask/allow/deny 配置迁移为默认 0。
 - complete_turn 的工具回调仅传 calls 与 cancel，不透传 home 等具体工具依赖。文件工具内部仅在 ~/ 路径时调用主目录解析器，使用与 Tauri 相同的 dirs 库；测试在文件实现内注入解析器，不修改进程 HOME。

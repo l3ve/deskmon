@@ -314,13 +314,45 @@ fn memory_selection_uses_utf16_of_the_actual_message_and_rejects_stale_scope() {
     let mut session = Session::default();
     let scope = session.scope_id();
     let context = session.begin_reply("甲🙂乙".into(), "提示".into()).unwrap();
-    assert_eq!(session.memory_selection(scope, 0, 1, 3).unwrap(), "🙂");
-    assert!(session.memory_selection(scope, 0, 1, 2).is_err());
-    assert!(session.memory_selection(scope, 0, 3, 7).is_err());
+    assert_eq!(
+        session.memory_selection(scope, 0, 1, 3, None).unwrap(),
+        "🙂"
+    );
+    assert!(session.memory_selection(scope, 0, 1, 2, None).is_err());
+    assert!(session.memory_selection(scope, 0, 3, 7, None).is_err());
     session.append_reply(context.id, "正在生成").unwrap();
-    assert!(session.memory_selection(scope, 1, 0, 4).is_err());
+    assert!(session.memory_selection(scope, 1, 0, 4, None).is_err());
     session.reset_chat();
-    assert!(session.memory_selection(scope, 0, 1, 3).is_err());
+    assert!(session.memory_selection(scope, 0, 1, 3, None).is_err());
+}
+
+#[test]
+fn markdown_memory_selection_is_bound_to_the_completed_reply() {
+    let mut session = Session::default();
+    let scope = session.scope_id();
+    let turn = session.begin_reply("问题".into(), "提示".into()).unwrap();
+    session.append_reply(turn.id, "**甲🙂乙**").unwrap();
+    let mut selection = RenderedMemorySelection {
+        reply_id: turn.id,
+        text: "🙂乙".into(),
+    };
+    assert!(session
+        .memory_selection(scope, 1, 1, 4, Some(&selection))
+        .is_err());
+    session.cancel_reply();
+    assert_eq!(
+        session
+            .memory_selection(scope, 1, 1, 4, Some(&selection))
+            .unwrap(),
+        "🙂乙"
+    );
+    assert!(session
+        .memory_selection(scope, 1, 1, 3, Some(&selection))
+        .is_err());
+    selection.reply_id += 1;
+    assert!(session
+        .memory_selection(scope, 1, 1, 4, Some(&selection))
+        .is_err());
 }
 
 #[tokio::test]

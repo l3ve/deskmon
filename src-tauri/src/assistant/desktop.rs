@@ -13,6 +13,7 @@ use super::{
 use crate::{
     model::{ChatClient, ChatMessage, Provider, ToolCall},
     platform::{
+        clipboard,
         dialogs::{confirm_dialog, pick_folder},
         show_window_in_front,
     },
@@ -36,6 +37,12 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) const WINDOW: &str = "assistant";
 const STATE_EVENT: &str = "deskmon-assistant-state";
+
+#[tauri::command]
+pub(crate) fn assistant_copy_reply_code(window: WebviewWindow, text: String) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    clipboard::copy_text(&text).map_err(|_| "无法写入系统剪贴板，请重试".into())
+}
 
 #[derive(Default)]
 pub(crate) struct Assistant {

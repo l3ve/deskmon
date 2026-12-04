@@ -13,7 +13,7 @@ use super::{
     turn::{ModelRequests, TurnContext, TurnFailure, TurnResult},
 };
 use crate::model::ChatMessage;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::Path, sync::Arc};
 use tokio_util::sync::CancellationToken;
@@ -48,6 +48,8 @@ pub(super) struct Session {
 struct Message {
     role: &'static str,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_id: Option<u64>,
     total_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     used_skills: Vec<String>,
@@ -56,6 +58,13 @@ struct Message {
     memory_feedback: Option<MemoryFeedback>,
     #[serde(skip)]
     memory_context: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RenderedMemorySelection {
+    pub(super) reply_id: u64,
+    pub(super) text: String,
 }
 
 struct Reply {
@@ -257,6 +266,7 @@ impl Session {
         self.messages.push(Message {
             role: "user",
             text: text.clone(),
+            reply_id: None,
             total_tokens: None,
             used_skills: Vec::new(),
             completed: false,
@@ -418,6 +428,7 @@ impl Session {
         index: usize,
         start: usize,
         end: usize,
+        rendered: Option<&RenderedMemorySelection>,
     ) -> Result<String, String> {
         const MAX_SELECTION_UNITS: usize = 12_000;
         let invalid = || "选中的对话内容已失效，请重新选取".to_string();
@@ -429,6 +440,20 @@ impl Session {
             return Err("请在回复完成后选取".into());
         }
         let length = end - start;
+        if let Some(rendered) = rendered {
+            // The frontend owns the rendered text. Bind its selection to the sealed reply.
+            if message.reply_id != Some(rendered.reply_id)
+                || end > message.text.encode_utf16().count()
+                || rendered.text.len() > length * 3
+                || rendered.text.encode_utf16().count() != length
+            {
+                return Err(invalid());
+            }
+            if rendered.text.trim().is_empty() {
+                return Err("请先选取要记住的文字".into());
+            }
+            return Ok(rendered.text.clone());
+        }
         let selected: Vec<_> = message
             .text
             .encode_utf16()
@@ -491,6 +516,7 @@ impl Session {
             self.messages.push(Message {
                 role: "assistant",
                 text: text.into(),
+                reply_id: Some(id),
                 total_tokens: None,
                 used_skills: Vec::new(),
                 completed: false,
@@ -662,6 +688,7 @@ impl Session {
         self.messages.push(Message {
             role: "assistant",
             text,
+            reply_id: None,
             total_tokens: None,
             used_skills: Vec::new(),
             completed: true,

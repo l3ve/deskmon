@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
 import { DraftComposer } from "./composer";
 import { attachmentIds, prepareDraft, type DraftPart } from "./draft";
 import { AssistantMemory } from "./memory";
+import { MarkdownReplies } from "./markdown";
 import type { MemoryFeedback } from "./memory-state";
 import { listSkills, SKILLS_CHANGED_EVENT } from "./skills";
 import "./styles.css";
@@ -13,6 +15,7 @@ import { sessionPermissionDescription, type PermissionLevel, type SessionPermiss
 interface Message {
   role: "user" | "assistant";
   text: string;
+  replyId?: number;
   totalTokens?: number | null;
   usedSkills?: string[];
   completed?: boolean;
@@ -106,6 +109,19 @@ class AssistantController {
   private readonly keyPrompt = element("section", "assistant-key-prompt");
   private readonly keyCopy = element("p", "");
   private readonly messages = element("section", "assistant-messages");
+  private readonly markdown = new MarkdownReplies(this.messages, {
+    openLink: url => {
+      void openUrl(url).catch(() => {
+        this.feedback = "无法在默认浏览器中打开链接。";
+        this.renderError();
+      });
+    },
+    copyCode: text => invoke<void>("assistant_copy_reply_code", { text }),
+  }, render => {
+    const followingReply = this.isFollowingReply();
+    render();
+    if (followingReply) this.scrollToReply();
+  });
   private readonly memory = new AssistantMemory(this.messages, () => this.snapshot);
   private readonly approval = element("section", "assistant-approval");
   private readonly conflict = element("section", "assistant-approval");
@@ -276,14 +292,13 @@ class AssistantController {
     const previous = this.snapshot;
     if (previous && snapshot.revision <= previous.revision) return;
 
-    const atEnd = this.stream.scrollHeight - this.stream.scrollTop - this.stream.clientHeight < 48;
-    const streamBounds = this.stream.getBoundingClientRect();
-    const replyBottom = this.replyStatus.getBoundingClientRect().bottom;
-    const followingReply = replyBottom >= streamBounds.top && replyBottom <= streamBounds.bottom + 48;
+    const followingReply = this.isFollowingReply();
     const scopeChanged = previous && previous.scopeId !== snapshot.scopeId;
     this.snapshot = snapshot;
     if (scopeChanged) {
       this.memory.resetChat();
+      this.markdown.clear();
+      this.messages.replaceChildren();
       this.attachments = [];
       this.pendingAttachmentItems.clear();
       this.removingAttachments.clear();
@@ -302,16 +317,15 @@ class AssistantController {
     const messagesChanged = snapshot.messages.length !== previous?.messages.length ||
       snapshot.messages.some((message, index) => {
         const old = previous?.messages[index];
-        return message.text !== old?.text || message.completed !== old?.completed ||
+        return message.text !== old?.text || message.completed !== old?.completed || message.replyId !== old?.replyId ||
           message.totalTokens !== old?.totalTokens;
       });
     this.render();
     if (scopeChanged) {
       this.stream.scrollTop = 0;
     } else if ((messagesChanged || snapshot.approval?.id !== previous?.approval?.id
-      || snapshot.attachmentConflict?.id !== previous?.attachmentConflict?.id) && (atEnd || followingReply)) {
-      const next = snapshot.attachmentConflict ? this.conflict : snapshot.approval ? this.approval : this.replyStatus;
-      next.scrollIntoView({ block: "nearest" });
+      || snapshot.attachmentConflict?.id !== previous?.attachmentConflict?.id) && followingReply) {
+      this.scrollToReply();
     }
   }
 
@@ -642,7 +656,7 @@ class AssistantController {
         article = element("article", "assistant-message");
         article.append(
           element("p", "assistant-message-author"),
-          element("p", "assistant-message-text"),
+          element("div", "assistant-message-text"),
           element("p", "assistant-message-usage"),
           element("div", "assistant-memory-message-feedback"),
         );
@@ -650,7 +664,13 @@ class AssistantController {
       }
       article.classList.toggle("assistant-message-user", message.role === "user");
       setText(article.children[0], message.role === "user" ? "你" : this.providerName());
-      setText(article.children[1], message.text);
+      const body = article.children[1] as HTMLElement;
+      body.classList.toggle("assistant-message-markdown", message.replyId !== undefined);
+      if (message.replyId === undefined) {
+        setText(body, message.text);
+      } else {
+        this.markdown.update(body, message.text);
+      }
       const showUsage = message.role === "assistant" && Boolean(message.completed);
       const usage = article.children[2] as HTMLElement;
       const tokenUsage = message.totalTokens == null
@@ -662,6 +682,18 @@ class AssistantController {
       this.memory.renderFeedback(article.children[3] as HTMLElement, message.memoryFeedback);
       (article as HTMLElement).hidden = !message.text && !showUsage;
     });
+  }
+
+  private isFollowingReply(): boolean {
+    if (this.stream.scrollHeight - this.stream.scrollTop - this.stream.clientHeight < 48) return true;
+    const bounds = this.stream.getBoundingClientRect();
+    const bottom = this.replyStatus.getBoundingClientRect().bottom;
+    return bottom >= bounds.top && bottom <= bounds.bottom + 48;
+  }
+
+  private scrollToReply(): void {
+    const next = this.snapshot?.attachmentConflict ? this.conflict : this.snapshot?.approval ? this.approval : this.replyStatus;
+    next.scrollIntoView({ block: "nearest" });
   }
 
   private renderError(): void {
