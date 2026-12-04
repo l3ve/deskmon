@@ -18,8 +18,8 @@ pub(crate) struct WebSearch {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct WebSearchHit {
-    title: String,
-    url: String,
+    pub(crate) title: String,
+    pub(crate) url: String,
     summary: String,
     date: Option<String>,
 }

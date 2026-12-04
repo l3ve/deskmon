@@ -3,7 +3,6 @@ use super::{
     image_upload::{self, ImageLimits},
     AdapterFuture, ChatError, ChatMessage, ChatRequest, ChatTrace, Completion, ImageRequest,
     ImageRequestError, ModelAdapter, Provider, ToolCall, ToolDefinition, INVALID_SETTINGS,
-    WEB_SEARCH_TOOL,
 };
 use reqwest::{header::ACCEPT, redirect::Policy, StatusCode, Url};
 use serde::Deserialize;
@@ -18,8 +17,8 @@ const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_TOOL_CALLS: usize = 4;
-// Accept an over-budget Search batch so the assistant can answer each call and then summarize.
-const MAX_WEB_SEARCH_BATCH: usize = 8;
+// An adapter can opt one tool into a larger batch. Its execution limit is independent.
+const MAX_EXPANDED_TOOL_CALLS: usize = 32;
 const MAX_TOOL_ARGUMENT_BYTES: usize = 128 * 1024;
 const MALFORMED: &str = "返回了无法识别的数据";
 const INCOMPLETE: &str = "回复意外中断，请重试";
@@ -95,7 +94,7 @@ impl ModelAdapter for Compatible {
     ) -> AdapterFuture<'a, Completion, ChatError> {
         Box::pin(
             self.transport
-                .complete(request, |request| chat_body(model, request)),
+                .complete(request, None, |request| chat_body(model, request)),
         )
     }
 
@@ -200,6 +199,7 @@ impl Transport {
     pub(super) async fn complete(
         &self,
         request: ChatRequest<'_>,
+        expanded_batch_tool: Option<&'static str>,
         body: impl FnOnce(&ChatRequest<'_>) -> Value + Send,
     ) -> Result<Completion, ChatError> {
         let started = Instant::now();
@@ -208,7 +208,8 @@ impl Transport {
             Err(self.cancellation_error().into())
         } else {
             let body = body(&request);
-            self.complete_stream(body, request).await
+            self.complete_stream(body, request, expanded_batch_tool)
+                .await
         };
         if let Some(trace) = trace {
             match &result {
@@ -248,13 +249,13 @@ impl Transport {
         &self,
         body: Value,
         request: ChatRequest<'_>,
+        expanded_batch_tool: Option<&'static str>,
     ) -> Result<Completion, ChatError> {
         let ChatRequest {
             key,
             cancel,
             trace,
             on_text,
-            tools,
             ..
         } = request;
         if cancel.is_cancelled() {
@@ -314,7 +315,7 @@ impl Transport {
 
         let mut stream = Stream {
             trace,
-            supports_web_search_batch: tools.iter().any(|tool| tool.name == WEB_SEARCH_TOOL),
+            expanded_batch_tool,
             ..Stream::default()
         };
         loop {
@@ -502,7 +503,7 @@ fn status_error(status: StatusCode) -> &'static str {
 #[derive(Default)]
 struct Stream<'a> {
     trace: Option<&'a ChatTrace<'a>>,
-    supports_web_search_batch: bool,
+    expanded_batch_tool: Option<&'static str>,
     line: Vec<u8>,
     data: String,
     after_cr: bool,
@@ -682,8 +683,8 @@ impl Stream<'_> {
     }
 
     fn append_tool_call(&mut self, delta: ToolCallDelta) -> Result<(), &'static str> {
-        let max_calls = if self.supports_web_search_batch {
-            MAX_TOOL_CALLS + MAX_WEB_SEARCH_BATCH
+        let max_calls = if self.expanded_batch_tool.is_some() {
+            MAX_EXPANDED_TOOL_CALLS
         } else {
             MAX_TOOL_CALLS
         };
@@ -732,7 +733,7 @@ impl Stream<'_> {
                 let ordinary_calls = self
                     .tool_calls
                     .values()
-                    .filter(|call| call.name != WEB_SEARCH_TOOL)
+                    .filter(|call| Some(call.name.as_str()) != self.expanded_batch_tool)
                     .count();
                 if ordinary_calls > MAX_TOOL_CALLS {
                     return Err(OVERSIZED);
@@ -1008,6 +1009,32 @@ mod tests {
             stream.finish().unwrap().message(),
             ChatMessage::Assistant(text)
         );
+    }
+
+    #[test]
+    fn an_expanded_batch_keeps_the_ordinary_limit_and_a_total_limit() {
+        let parse =
+            |ordinary: usize, expanded: usize| {
+                let calls = (0..ordinary + expanded)
+                .map(|index| json!({
+                    "index":index,"id":format!("call-{index}"),"type":"function",
+                    "function":{"name": if index < ordinary { "ordinary" } else { "expanded" }}
+                }))
+                .collect::<Vec<_>>();
+                let event = json!({"choices":[{
+                    "index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"
+                }]});
+                let input = format!("data: {event}\n\ndata: [DONE]\n\n");
+                let mut stream = Stream {
+                    expanded_batch_tool: Some("expanded"),
+                    ..Stream::default()
+                };
+                stream.push(input.as_bytes(), &mut |_| {})?;
+                stream.finish()
+            };
+        assert!(parse(4, 28).is_ok());
+        assert!(matches!(parse(5, 1), Err(OVERSIZED)));
+        assert!(matches!(parse(4, 29), Err(OVERSIZED)));
     }
 
     #[test]

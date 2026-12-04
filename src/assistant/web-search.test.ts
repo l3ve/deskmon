@@ -84,8 +84,8 @@ it("在回答正文之外按次折叠实际命中，并保留后续更新前已�
   const search = {
     query: "Tauri 最新发布",
     results: [
-      { title: "Tauri Release", url: "https://tauri.example/release", summary: "发布说明" },
-      { title: "完整变更记录", url: "https://tauri.example/changelog", summary: "变更内容" },
+      { title: "Tauri Release", url: "https://tauri.example/release" },
+      { title: "完整变更记录", url: "https://tauri.example/changelog" },
     ],
   };
   const reply = { role: "assistant", replyId: 4, text: "", webSearches: [search] };
@@ -127,9 +127,9 @@ it("在默认浏览器打开实际网页来源，其他地址只保留结果标�
       webSearches: [{
         query: "Tauri 最新发布",
         results: [
-          { title: "Tauri <发布说明>", url, summary: "" },
-          { title: "脚本地址", url: "javascript:alert(1)", summary: "" },
-          { title: "本地文件", url: "file:///tmp/release.html", summary: "" },
+          { title: "Tauri <发布说明>", url },
+          { title: "脚本地址", url: "javascript:alert(1)" },
+          { title: "本地文件", url: "file:///tmp/release.html" },
         ],
       }],
     }],

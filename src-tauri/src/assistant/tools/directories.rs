@@ -87,7 +87,7 @@ impl Tool<PermissionRequirement> for DirectoryTool {
     fn prepare(
         &self,
         arguments: &str,
-    ) -> Result<Box<dyn PreparedOperation<PermissionRequirement>>, &'static str> {
+    ) -> Result<Box<dyn PreparedOperation<PermissionRequirement>>, String> {
         let args: Arguments =
             serde_json::from_str(arguments).map_err(|_| "read_dir 需要字符串参数 path")?;
         let home = if args.path.starts_with("~/") {
@@ -104,7 +104,7 @@ impl Tool<PermissionRequirement> for DirectoryTool {
         if version
             != DirectoryVersion::from_metadata(&fs::symlink_metadata(&path).map_err(|_| CHANGED)?)?
         {
-            return Err(CHANGED);
+            return Err(CHANGED.into());
         }
         Ok(Box::new(PreparedDirectory { path, version }))
     }
@@ -122,6 +122,7 @@ impl PreparedOperation<PermissionRequirement> for PreparedDirectory {
             tauri::async_runtime::spawn_blocking(move || self.list(&context))
                 .await
                 .map_err(|_| "无法执行目录读取")?
+                .map(Into::into)
                 .map_err(str::to_owned)
         })
     }
@@ -321,6 +322,7 @@ mod tests {
             })
             .await
             .unwrap()
+            .model
     }
 
     #[tokio::test]

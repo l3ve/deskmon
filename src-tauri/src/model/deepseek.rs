@@ -4,6 +4,7 @@ use super::{
     image_upload::{self, ImageLimits},
     AdapterFuture, ChatError, ChatRequest, Completion, ContextWindow, ImageRequest,
     ImageRequestError, ModelAdapter, Provider, WebSearch, UNKNOWN_ATTACHMENT_TEXT_BUDGET_BYTES,
+    WEB_SEARCH_TOOL,
 };
 use reqwest::Url;
 use serde_json::json;
@@ -103,13 +104,16 @@ impl ModelAdapter for DeepSeek {
         model: &'a str,
         request: ChatRequest<'a>,
     ) -> AdapterFuture<'a, Completion, ChatError> {
-        Box::pin(self.transport.complete(request, |request| {
-            let mut body = chat_body(model, request);
-            body["thinking"] = json!({"type":"disabled"});
-            body["stream_options"] = json!({"include_usage":true});
-            body["max_tokens"] = json!(MAX_TOKENS);
-            body
-        }))
+        Box::pin(
+            self.transport
+                .complete(request, Some(WEB_SEARCH_TOOL), |request| {
+                    let mut body = chat_body(model, request);
+                    body["thinking"] = json!({"type":"disabled"});
+                    body["stream_options"] = json!({"include_usage":true});
+                    body["max_tokens"] = json!(MAX_TOKENS);
+                    body
+                }),
+        )
     }
 
     fn complete_image_json<'a>(

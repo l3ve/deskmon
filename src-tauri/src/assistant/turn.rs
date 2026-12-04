@@ -431,19 +431,17 @@ where
     let image_tokens = window.map_or(0, |window| window.image_tokens);
     let mut tool_rounds = 0;
     let mut web_rounds_without_requests = 0;
-    let mut web_search_open = client.supports_web_search();
+    let mut search_stop: Option<web_search::Stop> = None;
+    let mut answer_without_tools = false;
     let mut first_request = true;
 
     loop {
         let ordinary_open = tool_rounds < MAX_TOOL_ROUNDS;
+        let web_search_open = client.supports_web_search() && search_stop.is_none();
         let offered_tools: Vec<_> = tools
             .iter()
             .filter(|tool| {
-                if tool.name == web_search::NAME {
-                    web_search_open
-                } else {
-                    ordinary_open
-                }
+                !answer_without_tools && (tool.name != web_search::NAME || web_search_open)
             })
             .cloned()
             .collect();
@@ -489,11 +487,28 @@ where
                 ChatError::Request(message) => TurnFailure::Request(message),
             })?;
         first_request = false;
-        let message = completion.message();
-        skills.account_for(message_bytes([&message]));
-        messages.push(message);
+        let completion = match completion {
+            Completion::ToolCalls { total_tokens, .. } if answer_without_tools => {
+                // A model can emit a call even when it was asked for text without tools.
+                let reason = search_stop
+                    .expect("search stopped before synthesis")
+                    .reason();
+                let content =
+                    format!("{reason}。如有命中，可在本轮结果中查看。暂无法给出进一步核实的结论。");
+                on_text("\n\n");
+                on_text(&content);
+                Completion::Text {
+                    content,
+                    total_tokens,
+                }
+            }
+            completion => completion,
+        };
         match completion {
-            Completion::Text { .. } => {
+            Completion::Text { content, .. } => {
+                let message = ChatMessage::Assistant(content);
+                skills.account_for(message_bytes([&message]));
+                messages.push(message);
                 on_text("");
                 let mut history = if uses_attachments || skills.has_loaded() {
                     // Tool calls and results can quote attachment or Skill contents.
@@ -513,13 +528,27 @@ where
                     memory: memory.and_then(memory::Capture::finish),
                 });
             }
-            Completion::ToolCalls { calls, .. } => {
+            Completion::ToolCalls {
+                content, mut calls, ..
+            } => {
                 let has_web_calls = calls.iter().any(|call| call.name == web_search::NAME);
                 let runs_web = web_search_open && has_web_calls;
                 let runs_ordinary =
                     ordinary_open && calls.iter().any(|call| call.name != web_search::NAME);
                 let unsupported_web_call =
                     ordinary_open && has_web_calls && !client.supports_web_search();
+                if search_stop.is_some() && has_web_calls {
+                    if !runs_ordinary {
+                        answer_without_tools = true;
+                        add_system_guidance(
+                            &mut messages[0],
+                            memory.as_ref(),
+                            "请直接用文字完成本轮回答，不要再发出工具调用。",
+                        );
+                        continue;
+                    }
+                    calls.retain(|call| call.name != web_search::NAME);
+                }
                 if !(runs_web || runs_ordinary || unsupported_web_call) {
                     break;
                 }
@@ -530,11 +559,7 @@ where
                     context.web_search.as_ref().map(web_search::Turn::remaining);
                 let blocked = |name: &str| {
                     if name == web_search::NAME {
-                        (!web_search_open).then_some(if client.supports_web_search() {
-                            "本轮已停止网页搜索，请使用已有信息回答"
-                        } else {
-                            "当前模型服务不支持网页搜索"
-                        })
+                        (!web_search_open).then_some("当前模型服务不支持网页搜索")
                     } else {
                         (!ordinary_open).then_some(TOOL_ROUNDS_LIMIT)
                     }
@@ -542,6 +567,12 @@ where
                 if !calls.iter().all(|call| call_ids.insert(call.id.clone())) {
                     return Err(format!("{} 返回了重复的工具调用", client.provider().name()).into());
                 }
+                let message = ChatMessage::AssistantToolCalls {
+                    content,
+                    calls: calls.clone(),
+                };
+                skills.account_for(message_bytes([&message]));
+                messages.push(message);
                 let batch = execute_tools(
                     calls,
                     context.cancel.clone(),
@@ -553,17 +584,20 @@ where
                 )
                 .await?;
                 if runs_web {
+                    search_stop = context.web_search.as_ref().and_then(web_search::Turn::stop);
                     let remaining = context.web_search.as_ref().map(web_search::Turn::remaining);
-                    match (remaining_at_start, remaining) {
-                        (Some(0), _) => web_search_open = false,
-                        (Some(before), Some(after)) if after < before => {
-                            web_rounds_without_requests = 0
+                    if remaining < remaining_at_start {
+                        web_rounds_without_requests = 0;
+                    } else {
+                        web_rounds_without_requests += 1;
+                        if search_stop.is_none()
+                            && web_rounds_without_requests >= MAX_WEB_ROUNDS_WITHOUT_REQUESTS
+                        {
+                            search_stop = Some(web_search::Stop::NoRequests);
                         }
-                        _ => {
-                            web_rounds_without_requests += 1;
-                            web_search_open =
-                                web_rounds_without_requests < MAX_WEB_ROUNDS_WITHOUT_REQUESTS;
-                        }
+                    }
+                    if let Some(stop) = search_stop {
+                        add_system_guidance(&mut messages[0], memory.as_ref(), &stop.guidance());
                     }
                 }
                 for (result, outcome) in batch {
@@ -574,6 +608,16 @@ where
         }
     }
     Err(TurnFailure::Request(TOOL_ROUNDS_LIMIT.into()))
+}
+
+fn add_system_guidance(system: &mut ChatMessage, memory: Option<&memory::Capture>, guidance: &str) {
+    let ChatMessage::System(prompt) = system else {
+        unreachable!("the first turn message is the system prompt");
+    };
+    let position = memory
+        .and_then(|memory| prompt.strip_suffix(memory.prompt()))
+        .map_or(prompt.len(), str::len);
+    prompt.insert_str(position, &format!("\n\n{guidance}"));
 }
 
 fn interrupted_history(
@@ -672,16 +716,21 @@ where
         let content = result.unwrap_or_else(|error| json!({"error":error}).to_string());
         let outcome =
             (!matches!(name.as_str(), LOAD_SKILL | memory_policy::TOOL_NAME)).then(|| {
-                let preview: String = content.chars().take(240).collect();
-                let suffix = if preview.len() < content.len() {
-                    "…"
+                let detail = if name == web_search::NAME {
+                    String::new()
                 } else {
-                    ""
+                    let preview: String = content.chars().take(240).collect();
+                    let suffix = if preview.len() < content.len() {
+                        "…"
+                    } else {
+                        ""
+                    };
+                    format!(" · {preview}{suffix}")
                 };
                 ToolOutcome {
                     name,
                     failed,
-                    detail: format!(" · {preview}{suffix}"),
+                    detail,
                 }
             });
         let message = ChatMessage::ToolResult { call_id, content };

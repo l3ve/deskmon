@@ -5,8 +5,6 @@ export interface WebSearch {
   results: {
     title: string;
     url: string;
-    summary: string;
-    date?: string | null;
   }[];
 }
 

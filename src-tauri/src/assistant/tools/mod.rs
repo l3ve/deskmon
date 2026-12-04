@@ -15,7 +15,7 @@ use super::{
     permissions::{Authorization, PermissionRequest, PermissionRequirement},
 };
 use crate::model::{ToolCall, ToolDefinition};
-use std::{collections::HashSet, future::Future, pin::Pin};
+use std::{borrow::Borrow, collections::HashSet, future::Future, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const CANCELLED: &str = "已停止回复";
@@ -24,19 +24,35 @@ struct ExecutionContext {
     permission_cancel: CancellationToken,
     full_access: bool,
 }
-type ToolFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
+#[derive(Debug)]
+pub(super) struct Output {
+    pub(super) model: String,
+    pub(super) web_search: Option<web_search::Display>,
+}
+
+impl From<String> for Output {
+    fn from(model: String) -> Self {
+        Self {
+            model,
+            web_search: None,
+        }
+    }
+}
+
+type ToolFuture = Pin<Box<dyn Future<Output = Result<Output, String>> + Send>>;
 
 // Each implementation owns its arguments, permission declaration and execution.
 // The tool entry has no resource-specific fields or preparation rules.
 trait Tool<R>: Send + Sync {
     fn definition(&self) -> &ToolDefinition;
-    fn prepare(&self, arguments: &str) -> Result<Box<dyn PreparedOperation<R>>, &'static str>;
+    fn prepare(&self, arguments: &str) -> Result<Box<dyn PreparedOperation<R>>, String>;
 }
 trait PreparedOperation<R>: Send {
     fn permission_requirement(&self) -> R;
     fn preview(&self) -> ApprovalPreview {
         ApprovalPreview::None
     }
+    fn approval_denied(&self) {}
     fn waits_for_cleanup(&self) -> bool {
         false
     }
@@ -81,7 +97,7 @@ impl<R> Registry<R> {
             })
             .collect()
     }
-    fn prepare(&self, call: &ToolCall) -> Result<PreparedInvocation<R>, &'static str> {
+    fn prepare(&self, call: &ToolCall) -> Result<PreparedInvocation<R>, String> {
         let tool = self
             .tools
             .iter()
@@ -122,19 +138,50 @@ where
     F: FnOnce(PermissionRequest<R>) -> Fut,
     Fut: std::future::Future<Output = Result<Authorization, String>>,
 {
+    wait_for_authorization(request, request_authorization)
+        .await
+        .map_err(Into::into)
+}
+
+enum AuthorizationFailure {
+    Denied,
+    Other(String),
+}
+
+impl From<AuthorizationFailure> for String {
+    fn from(error: AuthorizationFailure) -> Self {
+        match error {
+            AuthorizationFailure::Denied => "用户拒绝了这次工具操作，请按用户决定继续".into(),
+            AuthorizationFailure::Other(message) => message,
+        }
+    }
+}
+
+async fn wait_for_authorization<R, F, Fut>(
+    request: PermissionRequest<R>,
+    request_authorization: F,
+) -> Result<Authorized, AuthorizationFailure>
+where
+    F: FnOnce(PermissionRequest<R>) -> Fut,
+    Fut: Future<Output = Result<Authorization, String>>,
+{
     let Authorization {
         validity,
         decision,
         full_access,
-    } = request_authorization(request).await?;
+    } = request_authorization(request)
+        .await
+        .map_err(AuthorizationFailure::Other)?;
     if let Some(receiver) = decision {
-        let allowed = receiver.await.map_err(|_| "这条授权请求已失效")?;
+        let allowed = receiver
+            .await
+            .map_err(|_| AuthorizationFailure::Other("这条授权请求已失效".into()))?;
         if !allowed {
-            return Err("用户拒绝了这次工具操作，请按用户决定继续".into());
+            return Err(AuthorizationFailure::Denied);
         }
     }
     if validity.is_cancelled() {
-        return Err("工具授权已撤销".into());
+        return Err(AuthorizationFailure::Other("工具授权已撤销".into()));
     }
     Ok(Authorized {
         validity,
@@ -154,38 +201,42 @@ where
     F: FnOnce(PermissionRequest) -> Fut,
     Fut: Future<Output = Result<Authorization, String>>,
 {
-    execute_call_with_search(call, cancel, None, present, request_authorization).await
+    BuiltinTools::new(None)
+        .execute(call, cancel, present, request_authorization)
+        .await
+        .map(|output| output.model)
 }
 
-pub(super) async fn execute_call_with_search<P, F, Fut>(
-    call: &ToolCall,
-    cancel: &CancellationToken,
-    web_search: Option<&web_search::Turn>,
-    present: P,
-    request_authorization: F,
-) -> Result<String, String>
-where
-    P: FnOnce(&str, ApprovalPreview) -> Result<(), String>,
-    F: FnOnce(PermissionRequest) -> Fut,
-    Fut: Future<Output = Result<Authorization, String>>,
-{
-    execute_with_registry(
-        builtin_registry(web_search),
-        call,
-        cancel,
-        present,
-        request_authorization,
-    )
-    .await
+pub(super) struct BuiltinTools(Arc<Registry<PermissionRequirement>>);
+
+impl BuiltinTools {
+    pub(super) fn new(web_search: Option<&web_search::Turn>) -> Self {
+        Self(Arc::new(builtin_registry(web_search)))
+    }
+
+    pub(super) async fn execute<P, F, Fut>(
+        &self,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+        present: P,
+        request_authorization: F,
+    ) -> Result<Output, String>
+    where
+        P: FnOnce(&str, ApprovalPreview) -> Result<(), String>,
+        F: FnOnce(PermissionRequest) -> Fut,
+        Fut: Future<Output = Result<Authorization, String>>,
+    {
+        execute_with_registry(self.0.clone(), call, cancel, present, request_authorization).await
+    }
 }
 
 async fn execute_with_registry<R, P, F, Fut>(
-    registry: Registry<R>,
+    registry: impl Borrow<Registry<R>> + Send + 'static,
     call: &ToolCall,
     cancel: &CancellationToken,
     present: P,
     request_authorization: F,
-) -> Result<String, String>
+) -> Result<Output, String>
 where
     R: Send + 'static,
     P: FnOnce(&str, ApprovalPreview) -> Result<(), String>,
@@ -197,7 +248,7 @@ where
     }
     let invocation_id = call.id.clone();
     let call = call.clone();
-    let worker = tauri::async_runtime::spawn_blocking(move || registry.prepare(&call));
+    let worker = tauri::async_runtime::spawn_blocking(move || registry.borrow().prepare(&call));
     let prepared = tokio::select! {
         biased;
         _=cancel.cancelled()=>return Err(CANCELLED.into()),
@@ -205,15 +256,20 @@ where
     };
     let request = prepared.permission_request(&invocation_id);
     present(&invocation_id, prepared.operation.preview())?;
-    let authorized = tokio::select! {
+    let decision = tokio::select! {
         biased;
         _=cancel.cancelled()=>return Err(CANCELLED.into()),
-        result=authorize_tool(request,request_authorization)=>result?,
+        result=wait_for_authorization(request, request_authorization)=>result,
     };
+    if matches!(decision, Err(AuthorizationFailure::Denied)) {
+        prepared.operation.approval_denied();
+    }
+    let authorized = decision?;
+    let operation = prepared.operation;
     let permission_cancel = authorized.validity;
     let execution_cancel = cancel.child_token();
-    let waits_for_cleanup = prepared.operation.waits_for_cleanup();
-    let execution = prepared.operation.execute(ExecutionContext {
+    let waits_for_cleanup = operation.waits_for_cleanup();
+    let execution = operation.execute(ExecutionContext {
         cancel: execution_cancel.clone(),
         permission_cancel: permission_cancel.clone(),
         full_access: authorized.full_access,
@@ -434,7 +490,7 @@ mod tests {
         fn prepare(
             &self,
             arguments: &str,
-        ) -> Result<Box<dyn PreparedOperation<CapturePermission>>, &'static str> {
+        ) -> Result<Box<dyn PreparedOperation<CapturePermission>>, String> {
             assert_eq!(serde_json::from_str::<Value>(arguments).unwrap(), json!({}));
             Ok(Box::new(PreparedCapture {
                 executions: self.executions.clone(),
@@ -449,7 +505,7 @@ mod tests {
             Box::pin(async move {
                 self.executions
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok("test capture".into())
+                Ok("test capture".to_owned().into())
             })
         }
     }
@@ -516,7 +572,7 @@ mod tests {
             approve.send(true).unwrap();
         };
         let (result, _) = tokio::join!(execute, decide);
-        assert_eq!(result.unwrap(), "test capture");
+        assert_eq!(result.unwrap().model, "test capture");
         assert_eq!(executions.load(Ordering::SeqCst), 1);
     }
     #[tokio::test]

@@ -758,8 +758,8 @@ async fn run_reply(
     let attachment_edits = &attachment_edits;
     let tool_key = tool_key.as_deref();
     context.web_search = tool_key.and_then(|key| tools::web_search::Turn::new(client, key));
-    let web_search = context.web_search.clone();
-    let web_search = web_search.as_ref();
+    let tool_set = tools::BuiltinTools::new(context.web_search.as_ref());
+    let tool_set = &tool_set;
     let requests = context.requests.clone();
     let requests = requests.as_ref();
     let result = turn::run(
@@ -788,7 +788,7 @@ async fn run_reply(
                 )
                 .await
             } else {
-                execute_tool(app, id, &call, &cancel, web_search).await
+                execute_tool(app, id, &call, &cancel, tool_set).await
             }
         },
     )
@@ -823,22 +823,26 @@ async fn execute_tool(
     turn: u64,
     call: &ToolCall,
     cancel: &CancellationToken,
-    web_search: Option<&tools::web_search::Turn>,
+    tool_set: &tools::BuiltinTools,
 ) -> Result<String, String> {
-    let result = tools::execute_call_with_search(
-        call,
-        cancel,
-        web_search,
-        |invocation, preview| {
-            update(app, |state| {
-                state.register_approval_preview(turn, invocation, preview)
-            })
-        },
-        |request| async move { tool_authorization(app, turn, request) },
-    )
-    .await;
-    update(app, |state| state.finish_tool(turn, call, &result))?;
-    result
+    let mut result = tool_set
+        .execute(
+            call,
+            cancel,
+            |invocation, preview| {
+                update(app, |state| {
+                    state.register_approval_preview(turn, invocation, preview)
+                })
+            },
+            |request| async move { tool_authorization(app, turn, request) },
+        )
+        .await;
+    let web_search = result
+        .as_mut()
+        .ok()
+        .and_then(|output| output.web_search.take());
+    update(app, |state| state.finish_tool(turn, &call.id, web_search))?;
+    result.map(|output| output.model)
 }
 
 fn tool_authorization(

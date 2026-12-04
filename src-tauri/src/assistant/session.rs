@@ -13,7 +13,7 @@ use super::{
     trace::{TraceContext, TraceLog},
     turn::{ModelRequests, TurnContext, TurnFailure, TurnResult},
 };
-use crate::model::{ChatMessage, ToolCall};
+use crate::model::ChatMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::Path, sync::Arc};
@@ -55,7 +55,7 @@ struct Message {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     used_skills: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    web_searches: Vec<web_search::Results>,
+    web_searches: Vec<web_search::Display>,
     completed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_feedback: Option<MemoryFeedback>,
@@ -602,20 +602,17 @@ impl Session {
     pub(super) fn finish_tool(
         &mut self,
         turn: u64,
-        call: &ToolCall,
-        result: &Result<String, String>,
+        invocation: &str,
+        web_search: Option<web_search::Display>,
     ) -> Result<(), String> {
-        self.remove_approval_preview(turn, &call.id);
-        if let Ok(content) = result {
-            if call.name == web_search::NAME {
-                let search = serde_json::from_str(content).map_err(|_| "无法显示网页搜索结果")?;
-                self.append_reply(turn, "")?;
-                let index = self
-                    .active_reply(turn)?
-                    .display_index
-                    .expect("reply is displayed");
-                self.messages[index].web_searches.push(search);
-            }
+        self.remove_approval_preview(turn, invocation);
+        if let Some(search) = web_search {
+            self.append_reply(turn, "")?;
+            let index = self
+                .active_reply(turn)?
+                .display_index
+                .expect("reply is displayed");
+            self.messages[index].web_searches.push(search);
         }
         Ok(())
     }

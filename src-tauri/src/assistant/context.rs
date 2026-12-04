@@ -1,4 +1,4 @@
-use super::trace::TraceContext;
+use super::{tools::web_search, trace::TraceContext};
 use crate::model::{ChatClient, ChatError, ChatMessage, Completion, ContextWindow, ToolDefinition};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -187,6 +187,10 @@ impl Compaction {
         requests: &mut u64,
     ) -> Result<String, String> {
         let history = describe_history(&self.history);
+        let private_tool_history = self.history.iter().any(|message| {
+            matches!(message, ChatMessage::AssistantToolCalls { calls, .. }
+                if calls.iter().any(|call| call.name == web_search::NAME))
+        });
         let mut batch_tokens = client
             .context_window()
             .map_or(UNKNOWN_BATCH_TOKENS, |limit| {
@@ -213,7 +217,17 @@ impl Compaction {
             ];
             *requests += 1;
             let request = trace.request(*requests);
-            let record = |event, payload: &dyn Fn() -> Value| request.record(event, payload);
+            let record = |event, payload: &dyn Fn() -> Value| {
+                request.record(event, || {
+                    let mut data = payload();
+                    if private_tool_history && event == "llm_request" {
+                        // The generated user message joins tool arguments and results into one text.
+                        data["body"]["messages"][1]["content"] = Value::Null;
+                        data["redactedCompactionInput"] = json!(true);
+                    }
+                    data
+                })
+            };
             match client
                 .complete_with_context(key, &messages, &[], &self.cancel, Some(&record), |_| {})
                 .await

@@ -130,14 +130,14 @@ impl Tool<PermissionRequirement> for BashTool {
     fn prepare(
         &self,
         arguments: &str,
-    ) -> Result<Box<dyn PreparedOperation<PermissionRequirement>>, &'static str> {
+    ) -> Result<Box<dyn PreparedOperation<PermissionRequirement>>, String> {
         let args: Arguments =
             serde_json::from_str(arguments).map_err(|_| "Bash 命令或权限参数无效")?;
         if args.command.trim().is_empty() || args.command.contains('\0') {
-            return Err("Bash 命令不能为空或包含空字符");
+            return Err("Bash 命令不能为空或包含空字符".into());
         }
         if args.directories.len() > MAX_DIRECTORIES {
-            return Err("一次 Bash 调用最多可申请 16 个目录");
+            return Err("一次 Bash 调用最多可申请 16 个目录".into());
         }
         let home = dirs::home_dir();
         let cwd = VerifiedDirectory::prepare(&args.cwd, home.as_deref())?;
@@ -158,7 +158,7 @@ impl Tool<PermissionRequirement> for BashTool {
             .windows(2)
             .any(|pair| pair[0].0.path == pair[1].0.path)
         {
-            return Err("同一实际目录只能申请一次 Bash 权限");
+            return Err("同一实际目录只能申请一次 Bash 权限".into());
         }
         Ok(Box::new(BashOperation {
             command: args.command,
@@ -239,7 +239,9 @@ impl PreparedOperation<PermissionRequirement> for BashOperation {
                 },
             )
             .await?;
-            serde_json::to_string(&output).map_err(|_| "无法生成 Bash 运行结果".into())
+            serde_json::to_string(&output)
+                .map(Into::into)
+                .map_err(|_| "无法生成 Bash 运行结果".into())
         })
     }
 }

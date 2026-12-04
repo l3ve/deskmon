@@ -410,7 +410,7 @@ impl Tool<PermissionRequirement> for FileTool {
     fn prepare(
         &self,
         arguments: &str,
-    ) -> Result<Box<dyn PreparedOperation<PermissionRequirement>>, &'static str> {
+    ) -> Result<Box<dyn PreparedOperation<PermissionRequirement>>, String> {
         Ok(Box::new(self.prepare_file(arguments)?))
     }
 }
@@ -431,6 +431,7 @@ impl PreparedOperation<PermissionRequirement> for PreparedFile {
             })
             .await
             .map_err(|_| "无法执行文件工具")?
+            .map(Into::into)
             .map_err(str::to_owned)
         })
     }

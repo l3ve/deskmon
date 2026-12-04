@@ -1,34 +1,56 @@
 use super::*;
 
 #[tokio::test]
-async fn official_dialogue_advertises_web_search() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+async fn official_dialogue_supports_proactive_search_and_local_only_instructions() {
+    const CURRENT: &str = "Tauri 现在是什么版本？";
+    const LOCAL_ONLY: &str = "只用本地资料，整理 Tauri 笔记。";
+    let (listener, client) = web_search_fixture();
     let server = thread::spawn(move || {
         let (socket, request) = recv_request(&listener);
-        let offered = request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["function"]["name"] == "web_search");
-        reply(socket, json!({"content":"已完成。"}), "stop");
-        assert!(offered);
+        assert_search_directions(&request, CURRENT);
+        reply(
+            socket,
+            web_search_calls(["Tauri latest release"]),
+            "tool_calls",
+        );
+
+        let (socket, request) = recv_request(&listener);
+        assert_eq!(request, json!({"query":"Tauri latest release","count":5}));
+        reply_json(socket, "200 OK", json!({"results":[]}));
+
+        let (socket, request) = recv_request(&listener);
+        assert_eq!(last_tool_results(&request)[0]["results"], json!([]));
+        reply(socket, json!({"content":"缺少足够的公开信息。"}), "stop");
+
+        let (socket, request) = recv_request(&listener);
+        assert_search_directions(&request, LOCAL_ONLY);
+        reply(socket, json!({"content":"我会用本地资料。"}), "stop");
     });
 
-    let mut state = Session::default();
-    let context = state
-        .begin_reply("上网核对 Tauri 的发布公告".into(), default_system_prompt())
-        .unwrap();
-    complete_turn(
-        &ChatClient::for_test(endpoint).unwrap(),
-        "sk-test",
-        context,
-        |_| {},
-    )
-    .await
-    .unwrap();
+    let session = Mutex::new(Session::default());
+    let (requested, mut approvals) = tokio::sync::mpsc::unbounded_channel();
+    for question in [CURRENT, LOCAL_ONLY] {
+        run_search_for(&session, &client, 3, requested.clone(), question)
+            .await
+            .unwrap();
+    }
     server.join().unwrap();
+    assert!(approvals.try_recv().is_err());
+    let snapshot = serde_json::to_value(session.lock().unwrap().snapshot()).unwrap();
+    assert_eq!(
+        snapshot["messages"][1]["webSearches"][0]["query"],
+        "Tauri latest release"
+    );
+    assert!(snapshot["messages"][3]["webSearches"].is_null());
+}
+
+fn assert_search_directions(request: &Value, question: &str) {
+    assert!(offers_web_search(request));
+    let prompt = request["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains("问题涉及时效信息时，可调用 web_search"));
+    assert!(prompt.contains("用户要求只用本地资料时不要调用"));
+    let recent_message = request["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(recent_message["content"], question);
 }
 
 #[tokio::test]
@@ -95,7 +117,10 @@ async fn approved_web_search_sends_only_the_exact_query_and_returns_hits() {
     let snapshot = serde_json::to_value(session.lock().unwrap().snapshot()).unwrap();
     assert_eq!(
         snapshot["messages"][1]["webSearches"],
-        json!([{"query":query,"results":hits}])
+        json!([{"query":query,"results":[
+            {"title":"Tauri release","url":"https://example.com/tauri"},
+            {"title":"Other hit","url":"https://example.com/other"},
+        ]}])
     );
     assert_eq!(
         snapshot["messages"][1]["text"],
@@ -107,23 +132,39 @@ async fn approved_web_search_sends_only_the_exact_query_and_returns_hits() {
 async fn full_access_allows_seven_sequential_web_requests_and_a_final_answer() {
     let (listener, client) = web_search_fixture();
     let server = thread::spawn(move || {
-        for number in 1..=8 {
+        let hit = json!({
+            "title":"Tauri 公告", "url":"https://example.com/release",
+            "summary":"Public release detail", "date":null,
+        });
+        for number in 1..=7 {
             let (socket, request) = recv_request(&listener);
+            assert!(offers_web_search(&request));
             if number > 1 {
-                assert_eq!(last_tool_results(&request)[0]["results"], json!([]));
+                assert_eq!(last_tool_results(&request)[0]["results"], json!([hit]));
             }
             let query = format!("question {number}");
             reply(socket, web_search_calls([&query]), "tool_calls");
-            if number <= 7 {
-                let (socket, request) = recv_request(&listener);
-                assert_eq!(request, json!({"query":query,"count":5}));
-                reply_json(socket, "200 OK", json!({"results":[]}));
-            }
+            let (socket, request) = recv_request(&listener);
+            assert_eq!(request, json!({"query":query,"count":5}));
+            reply_json(socket, "200 OK", json!({"results":[hit]}));
         }
         let (socket, request) = recv_request(&listener);
-        let result = last_tool_results(&request);
-        assert!(result[0]["error"].as_str().unwrap().contains("7 次"));
-        reply(socket, json!({"content":"没有查到结果。"}), "stop");
+        assert!(!offers_web_search(&request));
+        assert!(offers_tool(&request, "read_file"));
+        assert!(request["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("7 次"));
+        assert_eq!(last_tool_results(&request)[0]["results"], json!([hit]));
+        reply(socket, web_search_calls(["stale"; 13]), "tool_calls");
+        let (socket, request) = recv_request(&listener);
+        assert!(request["tools"] == json!([]), "{request}");
+        assert_eq!(last_tool_results(&request)[0]["results"], json!([hit]));
+        reply(
+            socket,
+            json!({"content":"找到[公告](https://example.com/release)，其余信息证据不足。"}),
+            "stop",
+        );
     });
     let session = Mutex::new(Session::default());
     let (requested, mut approvals) = tokio::sync::mpsc::unbounded_channel();
@@ -134,7 +175,131 @@ async fn full_access_allows_seven_sequential_web_requests_and_a_final_answer() {
     let snapshot = serde_json::to_value(session.lock().unwrap().snapshot()).unwrap();
     let searches = snapshot["messages"][1]["webSearches"].as_array().unwrap();
     assert_eq!(searches.len(), 7);
-    assert_eq!(searches[6], json!({"query":"question 7","results":[]}));
+    assert_eq!(
+        searches[6],
+        json!({"query":"question 7","results":[
+            {"title":"Tauri 公告","url":"https://example.com/release"},
+        ]})
+    );
+    assert!(snapshot["messages"][1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("https://example.com/release"));
+}
+
+#[tokio::test]
+async fn repeated_unavailable_web_calls_keep_completed_sources_and_end_the_turn() {
+    let (listener, client) = web_search_fixture();
+    let server = thread::spawn(move || {
+        let (socket, _) = recv_request(&listener);
+        reply(
+            socket,
+            web_search_calls(["allowed", "denied"]),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        assert_eq!(request["query"], "allowed");
+        reply_json(
+            socket,
+            "200 OK",
+            json!({"results":[{
+                "title":"Public source","url":"https://example.com/source",
+                "summary":"One confirmed fact","date":null
+            }]}),
+        );
+        for synthesis in [false, true] {
+            let (socket, request) = recv_request(&listener);
+            assert!(!offers_web_search(&request));
+            assert_eq!(offers_tool(&request, "read_file"), !synthesis);
+            assert_eq!(
+                last_tool_results(&request)[0]["results"][0]["title"],
+                "Public source"
+            );
+            reply(
+                socket,
+                web_search_calls(["allowed", "denied"]),
+                "tool_calls",
+            );
+        }
+    });
+    let session = Mutex::new(Session::default());
+    let (requested, mut approvals) = tokio::sync::mpsc::unbounded_channel();
+    let dialogue = run_web_search_dialogue(&session, &client, 0, requested);
+    let authorize = async {
+        for decision in [ApprovalDecision::Once, ApprovalDecision::Deny] {
+            let card = approvals.recv().await.unwrap();
+            session
+                .lock()
+                .unwrap()
+                .resolve_approval(card["id"].as_u64().unwrap(), decision, None)
+                .unwrap();
+        }
+    };
+    let (result, ()) = tokio::join!(dialogue, authorize);
+    result.unwrap();
+    server.join().unwrap();
+    assert!(approvals.try_recv().is_err());
+    let snapshot = serde_json::to_value(session.lock().unwrap().snapshot()).unwrap();
+    assert!(snapshot["error"].is_null());
+    let response = &snapshot["messages"][1];
+    assert!(response["text"].as_str().unwrap().contains("拒绝"));
+    assert_eq!(
+        response["webSearches"][0]["results"][0]["url"],
+        "https://example.com/source"
+    );
+}
+
+#[tokio::test]
+async fn raw_web_search_inputs_are_kept_out_of_compaction_traces() {
+    let (listener, client) = web_search_fixture();
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("assistant");
+    let session = Mutex::new(Session::default());
+    session
+        .lock()
+        .unwrap()
+        .trace
+        .configure(Some(directory.clone()), true);
+    let server = thread::spawn(move || {
+        let (socket, _) = recv_request(&listener);
+        let mut calls = web_search_calls(["private-query-marker"]);
+        calls["tool_calls"][0]["id"] = json!("opaque-search-call");
+        reply(socket, calls, "tool_calls");
+        let (socket, _) = recv_request(&listener);
+        reply_json(
+            socket,
+            "200 OK",
+            json!({"results":[{
+                "title":"Public source","url":"https://example.com/source",
+                "summary":"raw-search-result-marker","date":null
+            }]}),
+        );
+        let (socket, _) = recv_request(&listener);
+        reply(socket, json!({"content":"找到公开资料。"}), "stop");
+        let (socket, request) = recv_request(&listener);
+        let input = request["messages"][1]["content"].as_str().unwrap();
+        assert!(input.contains("private-query-marker"));
+        assert!(input.contains("raw-search-result-marker"));
+        reply(socket, json!({"content":"此前找到公开资料。"}), "stop");
+    });
+    let (requested, _approvals) = tokio::sync::mpsc::unbounded_channel();
+    run_web_search_dialogue(&session, &client, 3, requested)
+        .await
+        .unwrap();
+    let job = session.lock().unwrap().begin_compaction(None).unwrap();
+    let summary = job.run(&client, Ok("test-search-key".into())).await;
+    assert!(summary.is_ok());
+    server.join().unwrap();
+    let path = std::fs::read_dir(directory)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let trace = std::fs::read_to_string(path).unwrap();
+    assert!(!trace.contains("private-query-marker"));
+    assert!(!trace.contains("raw-search-result-marker"));
+    assert!(trace.contains("redactedCompactionInput"));
 }
 
 fn web_search_fixture() -> (TcpListener, ChatClient) {
@@ -150,18 +315,35 @@ async fn run_web_search_dialogue(
     level: u8,
     requested: tokio::sync::mpsc::UnboundedSender<Value>,
 ) -> Result<(), String> {
+    run_search_for(
+        session,
+        client,
+        level,
+        requested,
+        "上网核对 Tauri 的发布公告",
+    )
+    .await
+}
+
+async fn run_search_for(
+    session: &Mutex<Session>,
+    client: &ChatClient,
+    level: u8,
+    requested: tokio::sync::mpsc::UnboundedSender<Value>,
+    question: &str,
+) -> Result<(), String> {
     const KEY: &str = "test-search-key";
     let settings: ToolPermissions = serde_json::from_value(json!({"defaultLevel":level})).unwrap();
     let mut context = session
         .lock()
         .unwrap()
-        .begin_reply("上网核对 Tauri 的发布公告".into(), default_system_prompt())
+        .begin_reply(question.into(), default_system_prompt())
         .unwrap();
     let id = context.id;
     let settings = &settings;
     context.web_search = tools::web_search::Turn::new(client, KEY);
-    let web_search = context.web_search.clone();
-    let web_search = web_search.as_ref();
+    let tool_set = tools::BuiltinTools::new(context.web_search.as_ref());
+    let tool_set = &tool_set;
     let requested = &requested;
     let result = turn::complete_turn(
         client,
@@ -171,29 +353,36 @@ async fn run_web_search_dialogue(
             session.lock().unwrap().append_reply(id, text).unwrap();
         },
         |call, cancel| async move {
-            let result = tools::execute_call_with_search(
-                &call,
-                &cancel,
-                web_search,
-                |invocation, preview| {
-                    session
-                        .lock()
-                        .unwrap()
-                        .register_approval_preview(id, invocation, preview)
-                },
-                |request| async move {
-                    let mut session = session.lock().unwrap();
-                    let authorization = session.authorize_tool(id, request, settings)?;
-                    if authorization.decision.is_some() {
-                        let card = session.snapshot().approval.unwrap();
-                        requested.send(serde_json::to_value(card).unwrap()).unwrap();
-                    }
-                    Ok(authorization)
-                },
-            )
-            .await;
-            session.lock().unwrap().finish_tool(id, &call, &result)?;
-            result
+            let mut result = tool_set
+                .execute(
+                    &call,
+                    &cancel,
+                    |invocation, preview| {
+                        session
+                            .lock()
+                            .unwrap()
+                            .register_approval_preview(id, invocation, preview)
+                    },
+                    |request| async move {
+                        let mut session = session.lock().unwrap();
+                        let authorization = session.authorize_tool(id, request, settings)?;
+                        if authorization.decision.is_some() {
+                            let card = session.snapshot().approval.unwrap();
+                            requested.send(serde_json::to_value(card).unwrap()).unwrap();
+                        }
+                        Ok(authorization)
+                    },
+                )
+                .await;
+            let web_search = result
+                .as_mut()
+                .ok()
+                .and_then(|output| output.web_search.take());
+            session
+                .lock()
+                .unwrap()
+                .finish_tool(id, &call.id, web_search)?;
+            result.map(|output| output.model)
         },
     )
     .await;
@@ -203,6 +392,16 @@ async fn run_web_search_dialogue(
         .unwrap()
         .finish_reply_with_memory(id, result, |_| unreachable!());
     outcome
+}
+
+fn offers_web_search(request: &Value) -> bool {
+    offers_tool(request, "web_search")
+}
+
+fn offers_tool(request: &Value, name: &str) -> bool {
+    request["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name))
 }
 
 fn last_tool_results(request: &Value) -> Vec<Value> {
@@ -246,7 +445,12 @@ async fn web_search_caps_a_batch_and_distinguishes_service_failures() {
             "timeout",
             "downstream",
             "empty",
-            "extra",
+            "extra 1",
+            "extra 2",
+            "extra 3",
+            "extra 4",
+            "extra 5",
+            "extra 6",
         ];
         let (socket, _) = recv_request(&listener);
         reply(socket, web_search_calls(queries), "tool_calls");
@@ -274,7 +478,11 @@ async fn web_search_caps_a_batch_and_distinguishes_service_failures() {
         }
         let (socket, request) = recv_request(&listener);
         let outputs = last_tool_results(&request);
-        assert_eq!(outputs.len(), 8);
+        assert!(!offers_web_search(&request));
+        assert_eq!(outputs.len(), 13);
+        assert!(outputs[7..]
+            .iter()
+            .all(|output| { output["error"].as_str().unwrap().contains("7 次") }));
         let results = outputs[0]["results"].as_array().unwrap();
         assert_eq!(results.len(), 5);
         assert_eq!(results[4]["title"], "Hit 4");
@@ -285,7 +493,6 @@ async fn web_search_caps_a_batch_and_distinguishes_service_failures() {
             (3, "限流"),
             (4, "超时"),
             (5, "超时"),
-            (7, "7 次"),
         ] {
             assert!(outputs[index]["error"].as_str().unwrap().contains(category));
         }
@@ -342,6 +549,12 @@ async fn file_result_and_web_search_share_a_turn_with_one_approval_per_query() {
         assert_eq!(request, json!({"query":"allowed","count":5}));
         reply_json(socket, "200 OK", json!({"results":[]}));
         let (socket, request) = recv_request(&listener);
+        assert!(!offers_web_search(&request));
+        assert!(offers_tool(&request, "read_file"));
+        assert!(request["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("拒绝"));
         let results = last_tool_results(&request);
         assert_eq!(results[0]["results"], json!([]));
         assert!(results[1]["error"].as_str().unwrap().contains("拒绝"));
@@ -352,13 +565,12 @@ async fn file_result_and_web_search_share_a_turn_with_one_approval_per_query() {
             "tool_calls",
         );
         let (socket, request) = recv_request(&listener);
-        assert!(last_tool_results(&request)[0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("拒绝"));
+        assert!(request["tools"] == json!([]), "{request}");
+        assert_eq!(last_tool_results(&request)[0]["results"], json!([]));
         reply(socket, json!({"content":"按已有资料回答。"}), "stop");
 
-        let (socket, _) = recv_request(&listener);
+        let (socket, request) = recv_request(&listener);
+        assert!(offers_web_search(&request));
         reply(socket, web_search_calls(["new turn allowed"]), "tool_calls");
         let (socket, request) = recv_request(&listener);
         assert_eq!(request, json!({"query":"new turn allowed","count":5}));
@@ -449,6 +661,49 @@ async fn stopping_dialogue_cancels_pending_search_and_drops_a_late_response() {
         assert_eq!(snapshot["approval"], Value::Null);
         assert_eq!(snapshot["messages"].as_array().unwrap().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn compatible_dialogue_still_offers_ordinary_tools_on_its_last_model_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let client = ChatClient::for_compatible_test(endpoint).unwrap();
+    let server = thread::spawn(move || {
+        for index in 0..4 {
+            let (socket, request) = recv_request(&listener);
+            assert!(offers_tool(&request, "read_file"));
+            assert!(!offers_web_search(&request));
+            reply(
+                socket,
+                json!({"tool_calls":[{
+                    "index":0,"id":format!("read-{index}"),"type":"function",
+                    "function":{"name":"read_file","arguments":"{}"}
+                }]}),
+                "tool_calls",
+            );
+        }
+    });
+    let mut executed = 0;
+    let context = Session::default()
+        .begin_reply("整理本地资料".into(), default_system_prompt())
+        .unwrap();
+    let result = turn::complete_turn(
+        &client,
+        "test-key",
+        context,
+        |_| {},
+        |_, _| {
+            executed += 1;
+            std::future::ready(Ok("{}".into()))
+        },
+    )
+    .await;
+    assert!(
+        matches!(result, Err(turn::TurnFailure::Request(error)) if error.contains("工具调用次数"))
+    );
+    assert_eq!(executed, 3);
+    server.join().unwrap();
 }
 
 #[tokio::test]
