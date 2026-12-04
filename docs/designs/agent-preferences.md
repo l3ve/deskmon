@@ -21,4 +21,4 @@
 - 从菜单栏打开偏好设置时显示「通用」。
 - AI 对话缺少 Key 时，点击「打开模型服务设置」，打开或前置已有的偏好设置窗口，切到「通用」并滚动、聚焦 API Key 输入框。窗口已停在「Agent」时也按同样的路径跳转。
 - 切换标签页保留尚未保存的 System Prompt 草稿。
-- 「个性记忆」用于 AI 对话中的跨对话记忆。「记忆链」用于依次粘贴预先保存的文本。 [产品术语](../../CONTEXT.md) · [个性记忆 PRD](../prds/017-ai-assistant-memory.md) · [记忆链 PRD](../prds/012-memory-chain.md)
+- 「个性记忆」用于 AI 对话中的跨对话记忆。「记忆链」用于依次粘贴预先保存的文本。 [产品术语](../../GLOSSARY.md) · [个性记忆 PRD](../prds/017-ai-assistant-memory.md) · [记忆链 PRD](../prds/012-memory-chain.md)

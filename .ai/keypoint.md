@@ -2,6 +2,7 @@
 
 ## Key Files
 
+- `docs/agents/`：Deskmon 工程 Skill 的 GitHub Issue、分类标签和领域文档配置。
 - `src/pet/index.ts`: 桌宠控制器，负责拖拽、移动循环、单次倒计时 mood、统一提醒事件接入和原生小菜单。
 - `src/pet/activityCadence.ts`: 桌宠活动节奏策略，集中管理安静/标准/活泼的速度、run 概率、休息窗口、到达阈值和状态切换节奏常量。
 - `src/pet/cursorInteraction.ts`: 鼠标互动纯逻辑状态机，负责快速移动判定、注意、短追逐、观察、冷却、边界和阻塞规则。

@@ -96,3 +96,17 @@
 
   ## Things To Avoid
   ```
+
+## Agent skills
+
+### Issue tracker
+
+读取或发布 Deskmon 的 GitHub Issue、子 Issue，或关联 PR 时，先查 [Issue 跟踪规则](docs/agents/issue-tracker.md)。
+
+### Triage labels
+
+分诊 Issue 或标记可执行任务时，使用 [Issue 标签映射](docs/agents/triage-labels.md)。
+
+### Domain docs
+
+讨论产品术语、架构决策或编写规格时，使用 [领域文档入口](docs/agents/domain.md) 定位单一领域的词汇表、ADR 和 PRD。
