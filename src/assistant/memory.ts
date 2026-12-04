@@ -1,8 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
-  memoryScopeKey, reconcileMemoryFocus, scopedMemoryTopics, validMemorySelection,
+  memoryScopeKey, reconcileMemoryFocus, resolveMemoryLink, scopedMemoryTopics, validMemorySelection,
   type MemoryAction, type MemoryCandidate, type MemoryDecision, type MemoryFeedback, type MemoryFocus,
-  type MemorySaveResult, type MemoryScope, type MemoryScopeTarget, type MemorySnapshot, type MemoryTopic,
+  type MemoryOrganizationPreview, type MemorySaveResult, type MemoryScope, type MemoryScopeTarget,
+  type MemorySnapshot, type MemoryTopic,
   type SavedMemory,
 } from "./memory-state";
 import "./memory.css";
@@ -41,6 +42,14 @@ export class AssistantMemory {
   private readonly topics = element("div", "assistant-memory-topics");
   private readonly details = element("section", "assistant-memory-details");
   private readonly undo = button("撤销删除");
+  private readonly organize = button("整理记忆");
+  private readonly undoOrganization = button("撤销整理");
+  private readonly body = element("div", "assistant-memory-body");
+  private readonly organizationPanel = element("section", "assistant-memory-organization");
+  private organization: MemoryOrganizationPreview | null = null;
+  private organizationRunning = false;
+  private organizationApplying = false;
+  private organizationGeneration = 0;
   private snapshot: MemorySnapshot | null = null;
   private focus: MemoryFocus = { scope: "global", topicId: null };
   private selection: ChatSelection | null = null;
@@ -61,7 +70,13 @@ export class AssistantMemory {
     const title = element("h2", "", "个性记忆");
     title.id = "assistant-memory-title";
     const close = button("关闭");
-    close.addEventListener("click", () => this.dialog.close());
+    close.addEventListener("click", () => {
+      if (!this.organizationApplying) this.dialog.close();
+    });
+    this.dialog.addEventListener("cancel", event => {
+      if (this.organizationApplying) event.preventDefault();
+    });
+    this.dialog.addEventListener("close", () => this.discardOrganization());
     header.append(title, close);
 
     const scopeLabel = field("作用域", this.scopePicker);
@@ -70,19 +85,29 @@ export class AssistantMemory {
       this.focus = reconcileMemoryFocus(this.snapshot, { scope: this.scopePicker.value, topicId: null });
       this.renderTopics();
       this.renderDetails();
+      this.updateOrganizationControls();
     });
     const nav = element("nav", "assistant-memory-nav");
     nav.setAttribute("aria-label", "记忆主题");
-    nav.append(scopeLabel, this.topics);
-    const body = element("div", "assistant-memory-body");
-    body.append(nav, this.details);
+    this.organize.title = "使用已配置的对话模型整理当前作用域的可用词条";
+    this.organize.addEventListener("click", () => void this.startOrganization());
+    nav.append(scopeLabel, this.organize, this.topics);
+    this.body.append(nav, this.details);
 
     this.notice.setAttribute("role", "status");
     this.undo.addEventListener("click", () => void this.mutate({ type: "undo" }, "已撤销删除。"));
     const footer = element("div", "assistant-memory-footer");
-    footer.append(this.notice, this.undo);
+    this.undoOrganization.addEventListener("click", () => {
+      void this.mutate({ type: "undoOrganization" }, "已撤销整理。");
+    });
+    const footerActions = element("div", "assistant-memory-actions");
+    footerActions.append(this.undo, this.undoOrganization);
+    footer.append(this.notice, footerActions);
     this.pendingPanel.hidden = true;
-    this.dialog.append(header, this.pendingPanel, body, footer);
+    this.undo.hidden = true;
+    this.organizationPanel.hidden = true;
+    this.dialog.append(header, this.pendingPanel, this.body, this.organizationPanel, footer);
+    this.updateOrganizationControls();
     this.openButton.addEventListener("click", () => void this.open());
 
     this.selectionButton.hidden = true;
@@ -118,6 +143,7 @@ export class AssistantMemory {
     this.appendSaved(node, feedback.saved);
     if (feedback.error) node.append(element("p", "assistant-memory-error", feedback.error));
     if (feedback.saved.length && this.dialog.open && this.snapshot && !this.mutationRunning &&
+        !this.organization && !this.organizationRunning &&
         !this.details.querySelector("form") && !this.pending.length) {
       void this.open();
     }
@@ -140,7 +166,8 @@ export class AssistantMemory {
 
   private acceptSnapshot(snapshot: MemorySnapshot, saved?: MemoryLink): void {
     if (this.snapshot && snapshot.revision < this.snapshot.revision) return;
-    this.focus = reconcileMemoryFocus(snapshot, this.focus, this.snapshot, saved?.topicId);
+    const target = saved && resolveMemoryLink(snapshot, saved);
+    this.focus = reconcileMemoryFocus(snapshot, this.focus, this.snapshot, target?.topicId);
     this.snapshot = snapshot;
     this.scopePicker.replaceChildren(...snapshot.scopes.map(scope => option(memoryScopeKey(scope), scopeName(scope))));
     this.scopePicker.value = this.focus.scope;
@@ -148,13 +175,130 @@ export class AssistantMemory {
     this.renderDetails();
     this.renderPending();
     this.undo.hidden = !snapshot.canUndo;
+    this.updateOrganizationControls();
 
-    if (saved) {
+    if (target) {
       const card = this.details.querySelector<HTMLElement>(
-        `[data-memory-candidate="${saved.candidateId}"]`,
+        `[data-memory-candidate="${target.candidateId}"]`,
       );
       card?.focus();
       card?.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  private updateOrganizationControls(): void {
+    const previewing = this.organization !== null;
+    const busy = this.organizationRunning || previewing || this.organizationApplying;
+    const disabled = busy || this.mutationRunning;
+    const hasAvailable = this.snapshot && scopedMemoryTopics(this.snapshot, this.focus.scope)
+      .some(topic => topic.candidates.some(candidate => candidate.available));
+    this.organize.disabled = disabled || !hasAvailable;
+    this.undo.disabled = disabled;
+    this.undoOrganization.hidden = !this.snapshot?.canUndoOrganization || previewing;
+    this.undoOrganization.disabled = disabled;
+    this.body.hidden = previewing;
+    this.body.inert = busy;
+    this.pendingPanel.inert = busy;
+    this.organizationPanel.hidden = !previewing;
+  }
+
+  private async startOrganization(): Promise<void> {
+    if (this.organize.disabled) return;
+    const scope = this.snapshot?.scopes.find(item => memoryScopeKey(item) === this.focus.scope);
+    if (!scope) return;
+    const generation = ++this.organizationGeneration;
+    this.organizationRunning = true;
+    this.updateOrganizationControls();
+    this.notice.textContent = `正在整理「${scopeName(scope)}」…`;
+    try {
+      const preview = await invoke<MemoryOrganizationPreview>("assistant_memory_organize", {
+        projectId: scope.kind === "project" ? scope.id : null,
+      });
+      if (generation !== this.organizationGeneration || !this.dialog.open) {
+        void this.releaseOrganization(preview.id);
+        return;
+      }
+      if (!preview.before.length && !preview.after.length) {
+        this.notice.textContent = "当前作用域暂无需要整理的词条。";
+        return;
+      }
+      this.organization = preview;
+      this.renderOrganization(scopeName(scope), preview);
+      this.notice.textContent = "";
+    } catch (error) {
+      if (generation === this.organizationGeneration && this.dialog.open) {
+        this.notice.textContent = `未能生成整理预览。${String(error)}`;
+      }
+    } finally {
+      if (generation === this.organizationGeneration) {
+        this.organizationRunning = false;
+        this.updateOrganizationControls();
+        if (this.organization) this.organizationPanel.querySelector<HTMLElement>("h3")?.focus();
+      }
+    }
+  }
+
+  private renderOrganization(scope: string, preview: MemoryOrganizationPreview): void {
+    const heading = element("h3", "", `整理预览 · ${scope}`);
+    heading.tabIndex = -1;
+    const comparison = element("div", "assistant-memory-comparison");
+    comparison.append(
+      organizationColumn("整理前", preview.before),
+      organizationColumn("整理后", preview.after, preview),
+    );
+    const actions = element("div", "assistant-memory-actions");
+    const cancel = button("取消");
+    const apply = button("应用整理");
+    apply.classList.add("assistant-primary");
+    cancel.addEventListener("click", () => {
+      this.discardOrganization();
+      this.notice.textContent = "已取消整理。";
+      this.organize.focus();
+    });
+    apply.addEventListener("click", () => {
+      cancel.disabled = true;
+      apply.disabled = true;
+      void this.applyOrganization(preview.id);
+    });
+    actions.append(cancel, apply);
+    this.organizationPanel.replaceChildren(heading, comparison, actions);
+  }
+
+  private discardOrganization(): void {
+    this.organizationGeneration++;
+    this.organizationRunning = false;
+    if (this.organization) void this.releaseOrganization(this.organization.id);
+    this.organization = null;
+    this.organizationPanel.replaceChildren();
+    this.updateOrganizationControls();
+  }
+
+  private async releaseOrganization(id: string): Promise<void> {
+    try {
+      await invoke("assistant_memory_finish_organization", { id, apply: false });
+    } catch {
+      // Closing the preview keeps the stored memory intact even if the window is unavailable.
+    }
+  }
+
+  private async applyOrganization(id: string): Promise<void> {
+    if (this.organizationApplying) return;
+    this.organizationApplying = true;
+    this.notice.textContent = "正在应用整理…";
+    try {
+      this.acceptSnapshot(await invoke<MemorySnapshot>("assistant_memory_finish_organization", { id, apply: true }));
+      this.notice.textContent = "已应用整理。";
+    } catch (error) {
+      this.notice.textContent = `未能应用整理。${String(error)}`;
+      try {
+        this.acceptSnapshot(await invoke<MemorySnapshot>("assistant_memory_snapshot"));
+      } catch {
+        // Preserve the error when a fresh snapshot is unavailable.
+      }
+    } finally {
+      this.organizationApplying = false;
+      this.discardOrganization();
+      (this.undoOrganization.hidden ? this.organize : this.undoOrganization).focus();
     }
   }
 
@@ -305,8 +449,9 @@ export class AssistantMemory {
   }
 
   private async mutate(action: MemoryAction, success: string): Promise<void> {
-    if (!this.snapshot || this.mutationRunning) return;
+    if (!this.snapshot || this.mutationRunning || this.organization || this.organizationRunning) return;
     this.mutationRunning = true;
+    this.updateOrganizationControls();
     const revision = this.snapshot.revision;
     this.notice.textContent = "正在保存…";
     try {
@@ -323,7 +468,7 @@ export class AssistantMemory {
       this.notice.textContent = `未能更新记忆。${String(error)}`;
       try {
         const latest = await invoke<MemorySnapshot>("assistant_memory_snapshot");
-        if (latest.revision > revision) {
+        if (latest.revision > revision || action.type === "undoOrganization") {
           this.acceptSnapshot(latest);
         }
       } catch {
@@ -331,6 +476,7 @@ export class AssistantMemory {
       }
     } finally {
       this.mutationRunning = false;
+      this.updateOrganizationControls();
     }
   }
 
@@ -339,7 +485,7 @@ export class AssistantMemory {
       this.undo.focus();
       return;
     }
-    const candidate = action.type !== "undo" && this.details.querySelector<HTMLElement>(
+    const candidate = "id" in action && this.details.querySelector<HTMLElement>(
       `[data-memory-candidate="${action.id}"]`,
     );
     if (candidate) {
@@ -517,6 +663,44 @@ export class AssistantMemory {
     }
     root.append(row);
   }
+}
+
+function organizationOrigins(preview: MemoryOrganizationPreview): Map<number, { topic: string; text: string }> {
+  return new Map(preview.before.flatMap(topic => topic.candidates.map(candidate => [
+    candidate.id, { topic: topicLabel(topic), text: candidate.text },
+  ])));
+}
+
+function organizationColumn(label: string, topics: MemoryTopic[], preview?: MemoryOrganizationPreview): HTMLElement {
+  const origins = preview && organizationOrigins(preview);
+  const column = element("section", "assistant-memory-comparison-column");
+  column.append(element("h4", "", label));
+  for (const topic of topics) {
+    const entry = element("article", "assistant-memory-comparison-topic");
+    entry.append(element("h5", "", topicLabel(topic)));
+    const list = element("ul", "");
+    for (const candidate of topic.candidates) {
+      const status = candidate.available ? `${candidate.confidence}%` : "已停用";
+      const line = element("li", "");
+      const result = element("div", "assistant-memory-comparison-candidate");
+      result.append(element("span", "", candidate.text), element("span", "assistant-hint", status));
+      line.append(result);
+      const sourceIds = preview?.sources[candidate.id] ?? [];
+      for (const id of sourceIds) {
+        const source = origins?.get(id);
+        if (source && (sourceIds.length > 1 || source.topic !== topicLabel(topic) || source.text !== candidate.text)) {
+          line.append(element("p", "assistant-hint", `来自「${source.topic}」 · ${source.text}`));
+        }
+      }
+      list.append(line);
+    }
+    entry.append(list);
+    if (topic.revoked.length) {
+      entry.append(element("p", "assistant-hint", `已撤销 ${topic.revoked.length} 条`));
+    }
+    column.append(entry);
+  }
+  return column;
 }
 
 function chatSelection(messages: HTMLElement, chat: MemoryChat, range: Range): ChatSelection | null {

@@ -29,13 +29,22 @@ export interface MemorySnapshot {
   scopes: MemoryScope[];
   topics: MemoryTopic[];
   canUndo: boolean;
+  canUndoOrganization: boolean;
+  candidateRedirects?: Record<number, number>;
 }
 
 export type MemoryAction = { type: "replace"; id: number; text: string }
   | { type: "confidence"; id: number; value: number }
   | { type: "move" | "moveReplace"; id: number; scope: MemoryScopeTarget }
   | { type: "delete"; id: number }
-  | { type: "undo" };
+  | { type: "undo" | "undoOrganization" };
+
+export interface MemoryOrganizationPreview {
+  id: string;
+  before: MemoryTopic[];
+  after: MemoryTopic[];
+  sources: Record<number, number[]>;
+}
 
 export interface SavedMemory {
   topicId: number;
@@ -70,6 +79,15 @@ export function memoryScopeKey(scope: MemoryScope): string {
 
 export function scopedMemoryTopics(snapshot: MemorySnapshot, scope: string): MemoryTopic[] {
   return snapshot.topics.filter(topic => memoryScopeKey(topic.scope) === scope);
+}
+
+export function resolveMemoryLink(
+  snapshot: MemorySnapshot,
+  saved: Pick<SavedMemory, "topicId" | "candidateId">,
+): Pick<SavedMemory, "topicId" | "candidateId"> {
+  const candidateId = snapshot.candidateRedirects?.[saved.candidateId] ?? saved.candidateId;
+  const topic = snapshot.topics.find(item => item.candidates.some(candidate => candidate.id === candidateId));
+  return { topicId: topic?.id ?? saved.topicId, candidateId };
 }
 
 export function reconcileMemoryFocus(
