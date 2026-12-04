@@ -9,6 +9,7 @@ import { AssistantMemory } from "./memory";
 import { MarkdownReplies } from "./markdown";
 import type { MemoryFeedback } from "./memory-state";
 import { listSkills, SKILLS_CHANGED_EVENT } from "./skills";
+import { renderWebSearches, type WebSearch } from "./web-search";
 import "./styles.css";
 import { sessionPermissionDescription, type PermissionLevel, type SessionPermissionGrant } from "./permissions";
 
@@ -18,6 +19,7 @@ interface Message {
   replyId?: number;
   totalTokens?: number | null;
   usedSkills?: string[];
+  webSearches?: WebSearch[];
   completed?: boolean;
   memoryFeedback?: MemoryFeedback | null;
 }
@@ -56,13 +58,14 @@ interface DraftCheck {
 interface ApprovalCard {
   id: number;
   toolName: string;
-  kind: "fileRead" | "fileEdit" | "directoryRead" | "bash";
+  kind: "fileRead" | "fileEdit" | "directoryRead" | "bash" | "webSearch";
   path: string;
   oldText: string | null;
   newText: string | null;
   requiredLevel: PermissionLevel | null;
   directories: string[];
   bash?: BashApproval;
+  webSearch?: { query: string; provider: string };
 }
 
 interface BashApproval {
@@ -109,13 +112,14 @@ class AssistantController {
   private readonly keyPrompt = element("section", "assistant-key-prompt");
   private readonly keyCopy = element("p", "");
   private readonly messages = element("section", "assistant-messages");
+  private readonly openLink = (url: string) => {
+    void openUrl(url).catch(() => {
+      this.feedback = "无法在默认浏览器中打开链接。";
+      this.renderError();
+    });
+  };
   private readonly markdown = new MarkdownReplies(this.messages, {
-    openLink: url => {
-      void openUrl(url).catch(() => {
-        this.feedback = "无法在默认浏览器中打开链接。";
-        this.renderError();
-      });
-    },
+    openLink: this.openLink,
     copyCode: text => invoke<void>("assistant_copy_reply_code", { text }),
   }, render => {
     const followingReply = this.isFollowingReply();
@@ -318,7 +322,7 @@ class AssistantController {
       snapshot.messages.some((message, index) => {
         const old = previous?.messages[index];
         return message.text !== old?.text || message.completed !== old?.completed || message.replyId !== old?.replyId ||
-          message.totalTokens !== old?.totalTokens;
+          message.totalTokens !== old?.totalTokens || message.webSearches?.length !== old?.webSearches?.length;
       });
     this.render();
     if (scopeChanged) {
@@ -488,6 +492,7 @@ class AssistantController {
     this.emptyState.hidden = Boolean(snapshot && (!snapshot.keyConfigured || snapshot.messages.length));
     setText(this.emptyState, snapshot ? "输入消息开始对话。" : "正在读取对话…");
     const reply = snapshot?.attachmentConflict ? "等待处理附件修改冲突…"
+      : snapshot?.approval?.kind === "webSearch" ? "等待网页搜索授权…"
       : snapshot?.approval ? "等待文件授权…" : "正在回复…";
     setText(this.replyStatus, snapshot?.replyRunning ? reply : "");
     this.replyStatus.classList.toggle("is-responding", Boolean(snapshot?.replyRunning));
@@ -538,6 +543,10 @@ class AssistantController {
     this.approvalId = card.id;
     if (card.kind === "bash") {
       this.renderBashApproval(card.id, card.bash);
+      return;
+    }
+    if (card.kind === "webSearch") {
+      this.renderWebSearchApproval(card.id, card.webSearch);
       return;
     }
     const editing = card.kind === "fileEdit";
@@ -621,6 +630,27 @@ class AssistantController {
     this.approval.append(actions);
   }
 
+  private renderWebSearchApproval(id: number, search: ApprovalCard["webSearch"]): void {
+    this.approval.replaceChildren(element("h2", "", "网页搜索授权"));
+    const actions = element("div", "assistant-actions");
+    const decisions = [["deny", "拒绝"]];
+    if (search) {
+      this.approval.append(
+        element("p", "", `本次查询词将发送给 ${search.provider}。`),
+        element("p", "assistant-approval-path", search.query),
+      );
+      decisions.push(["once", "允许本次"]);
+    } else {
+      this.approval.append(element("p", "", "无法显示查询详情，请拒绝后重新发起。"));
+    }
+    for (const [decision, label] of decisions) {
+      const button = action(label);
+      button.addEventListener("click", () => void this.run("assistant_resolve_approval", { approvalId: id, decision }));
+      actions.append(button);
+    }
+    this.approval.append(actions);
+  }
+
   private renderSessionPermissions(grants: SessionPermissionGrant[]): void {
     const key = JSON.stringify(grants);
     if (this.grantsKey === key) return;
@@ -657,6 +687,7 @@ class AssistantController {
         article.append(
           element("p", "assistant-message-author"),
           element("div", "assistant-message-text"),
+          element("div", "assistant-web-searches"),
           element("p", "assistant-message-usage"),
           element("div", "assistant-memory-message-feedback"),
         );
@@ -671,16 +702,18 @@ class AssistantController {
       } else {
         this.markdown.update(body, message.text);
       }
+      const searches = message.role === "assistant" ? message.webSearches ?? [] : [];
+      renderWebSearches(article.children[2] as HTMLElement, searches, this.openLink);
       const showUsage = message.role === "assistant" && Boolean(message.completed);
-      const usage = article.children[2] as HTMLElement;
+      const usage = article.children[3] as HTMLElement;
       const tokenUsage = message.totalTokens == null
         ? "本次 token 用量未返回"
         : `本次消耗 ${message.totalTokens.toLocaleString("en-US")} tokens`;
       const skills = message.usedSkills?.length ? ` · Skill：${message.usedSkills.join("、")}` : "";
       setText(usage, tokenUsage + skills);
       usage.hidden = !showUsage;
-      this.memory.renderFeedback(article.children[3] as HTMLElement, message.memoryFeedback);
-      (article as HTMLElement).hidden = !message.text && !showUsage;
+      this.memory.renderFeedback(article.children[4] as HTMLElement, message.memoryFeedback);
+      (article as HTMLElement).hidden = !message.text && !showUsage && !searches.length;
     });
   }
 
