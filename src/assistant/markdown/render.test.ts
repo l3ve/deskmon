@@ -63,4 +63,121 @@ describe("assistant Markdown", () => {
     const selected = "🙂乙\n一项\nconst value = 1;\n  next()";
     expect(markdownSelection(body, range)).toEqual({ start: 4, end: 4 + selected.length, text: selected });
   });
+
+  it("presents a completed chart in stream order and keeps it if the next chart is interrupted", () => {
+    const { body, update } = reply();
+    const opening = "**本月支出**\n\n```deskmon-chart\n";
+    const data = '{"type":"pie","title":"支出构成","slices":[{"label":"房租","value":3},{"label":"其他","value":1}]}';
+    update(opening + data.slice(0, 28));
+    expect(body.querySelector("strong")?.textContent).toBe("本月支出");
+    expect(body.querySelector("figure")).toBeNull();
+    expect(body.textContent).toBe("本月支出");
+    update(opening + data + "\n``");
+    expect(body.querySelector("figure")).toBeNull();
+    update(opening + data + "\n```");
+    const chart = body.querySelector("figure[aria-label='支出构成']");
+    expect(chart?.textContent).toContain("房租");
+    const continuing = opening + data + "\n```\n\n本月房租最高。";
+    update(continuing + "\n\n```deskmon-chart\n" + data);
+    expect(body.querySelectorAll("figure")).toHaveLength(1);
+    expect(body.children[1]).toBe(chart);
+    expect(chart?.nextElementSibling?.textContent).toBe("本月房租最高。");
+    expect(body.textContent).not.toContain("deskmon-chart");
+    expect(body.textContent).not.toContain("图表无法显示");
+  });
+
+  it("shows a pie slice's original value, unit and computed share on hover and keyboard focus", () => {
+    const { body, update } = reply();
+    const source = '```deskmon-chart\n{"type":"pie","unit":"元","slices":[{"label":"房租","value":300},{"label":"日用品","value":100},{"label":"交通","value":0}]}\n```';
+    document.body.append(body);
+    try {
+      update(source);
+      const chart = body.querySelector("figure[aria-label='饼图']")!;
+      const tooltip = chart.querySelector<HTMLElement>("[role='tooltip']")!;
+      const rent = chart.querySelector<HTMLElement>("[tabindex='0'][aria-label='房租：300 元（75%）']")!;
+      const transit = chart.querySelector<HTMLElement>("[tabindex='0'][aria-label='交通：0 元（0%）']")!;
+      const slice = chart.querySelector("svg path")!;
+      expect(tooltip.hidden).toBe(true);
+      slice.dispatchEvent(new MouseEvent("mouseenter"));
+      expect(tooltip.hidden).toBe(false);
+      expect(tooltip.textContent).toBe("房租：300 元（75%）");
+      slice.dispatchEvent(new MouseEvent("mouseleave"));
+      expect(tooltip.hidden).toBe(true);
+      transit.focus();
+      expect(document.activeElement).toBe(transit);
+      expect(tooltip.hidden).toBe(false);
+      expect(tooltip.textContent).toBe("交通：0 元（0%）");
+      rent.focus();
+      expect(tooltip.textContent).toBe("房租：300 元（75%）");
+    } finally {
+      body.remove();
+    }
+  });
+
+  it("compares named series on one axis, with a gap at null and a readable zero point", () => {
+    const { body, update } = reply();
+    update('```deskmon-chart\n{"type":"line","title":"月度支出","unit":"元","labels":["1 月","2 月","3 月"],"series":[{"name":"今年","values":[3200,null,3600]},{"name":"去年","values":[2900,0,3300]}]}\n```');
+    const chart = body.querySelector("figure[aria-label='月度支出']")!;
+    expect(chart.textContent).toContain("今年");
+    expect(chart.textContent).toContain("去年");
+    expect(chart.textContent).toContain("2 月");
+    expect(chart.querySelector("[aria-label^='今年 · 2 月']")).toBeNull();
+    const zero = chart.querySelector("[tabindex='0'][aria-label='去年 · 2 月：0 元']")!;
+    zero.dispatchEvent(new MouseEvent("mouseenter"));
+    const tooltip = chart.querySelector<HTMLElement>("[role='tooltip']")!;
+    expect(tooltip.hidden).toBe(false);
+    expect(tooltip.textContent).toBe("去年 · 2 月：0 元");
+    const strokes = [...chart.querySelectorAll("svg path")].map(path => path.getAttribute("d"));
+    expect(strokes.some(stroke => stroke?.match(/M[^LM]+M[^LM]+$/))).toBe(true);
+    expect(strokes.some(stroke => stroke?.match(/M[^LM]+L[^LM]+L[^LM]+$/))).toBe(true);
+  });
+
+  it.each([
+    ["malformed JSON", '{"type":'],
+    ["a zero-total pie", '{"type":"pie","slices":[{"label":"空","value":0}]}'],
+    ["a negative pie value", '{"type":"pie","slices":[{"label":"有","value":1},{"label":"负","value":-1}]}'],
+    ["a mismatched series", '{"type":"line","labels":["一月","二月"],"series":[{"name":"今年","values":[1]}]}'],
+    ["a non-finite point", '{"type":"line","labels":["一月"],"series":[{"name":"今年","values":[1e999]}]}'],
+  ])("shows a local fallback for %s", (_reason, data) => {
+    const { body, update } = reply();
+    update(`开头\n\n\`\`\`deskmon-chart\n${data}\n\`\`\`\n\n**接续正文**`);
+    expect([...body.children].map(element => element.textContent)).toEqual(["开头", "图表无法显示", "接续正文"]);
+    expect(body.querySelector("strong")?.textContent).toBe("接续正文");
+  });
+
+  it("leaves nested chart content hidden until Markdown recognizes its matching closing fence", () => {
+    const { body, update } = reply();
+    const opening = '> ````deskmon-chart\n> {"type":"pie","slices":[{"label":"房租","value":1}]}\n> ';
+    update(opening + "```");
+    expect(body.textContent).toBe("");
+    update(opening + "````");
+    expect(body.querySelector("blockquote figure")?.textContent).toContain("房租");
+  });
+
+  it("projects prose, table cells and ordinary code into a selection that crosses a chart", () => {
+    const { body, update } = reply();
+    const data = '{"type":"line","title":"趋势","labels":["一月"],"series":[{"name":"今年","values":[12]}]}';
+    update(`**开头**\n\n\`\`\`deskmon-chart\n${data}\n\`\`\`\n\n| 月份 | 数值 |\n| --- | --- |\n| 一月 | 12 |\n\n\`\`\`text\n末尾\n\`\`\``);
+    const range = document.createRange();
+    const start = body.querySelector("strong")!.firstChild!;
+    const end = body.querySelector("pre code")!.firstChild!;
+    range.setStart(start, 0);
+    range.setEnd(end, 2);
+    expect(body.querySelector("figure[aria-label='趋势'] [tabindex='0'][aria-label='今年 · 一月：12']")).not.toBeNull();
+    expect(markdownSelection(body, range)?.text).toBe("开头\n月份\t数值\n一月\t12\n末尾");
+  });
+
+  it("retains usable shares and positions for finite values at the limits of the number range", () => {
+    const { body, update } = reply();
+    update([
+      '```deskmon-chart\n{"type":"pie","slices":[{"label":"甲","value":1e308},{"label":"乙","value":1e308}]}\n```',
+      '```deskmon-chart\n{"type":"line","title":"大值","labels":["甲","乙"],"series":[{"name":"差值","values":[-1e308,1e308]}]}\n```',
+      '```deskmon-chart\n{"type":"line","title":"小值","labels":["甲"],"series":[{"name":"测量","values":[5e-324]}]}\n```',
+    ].join("\n\n"));
+    expect(body.querySelector("[aria-label='甲：1e+308（50%）']")).not.toBeNull();
+    const low = body.querySelector<HTMLElement>("[aria-label='差值 · 甲：-1e+308']")!;
+    const high = body.querySelector<HTMLElement>("[aria-label='差值 · 乙：1e+308']")!;
+    expect(Number.parseFloat(low.style.top)).toBeGreaterThan(Number.parseFloat(high.style.top));
+    expect(body.querySelector("figure[aria-label='小值'] svg text")?.textContent).toBe("4.9e-324");
+  });
 });

@@ -22,6 +22,20 @@ use tokio_util::sync::CancellationToken;
 const MAX_TOOL_ROUNDS: u8 = 3;
 const MAX_WEB_ROUNDS_WITHOUT_REQUESTS: u8 = 2;
 const TOOL_ROUNDS_LIMIT: &str = "这轮对话的工具调用次数已达到上限";
+pub(super) const REPLY_CHART_PROMPT: &str = r#"
+
+回答正文支持内嵌饼图和折线图。数据足够且适合比较构成或有序趋势时，可在相关解释旁输出图表。其他问题用普通 Markdown 回答。用户要求复制一组数值时，可提供 Markdown 表格。
+每张图使用下面所示的 deskmon-chart 代码围栏，写入合法 JSON 并单独闭合围栏。title 和 unit 可省略。饼图只比较同一整体的组成，数值为有限的非负数，至少一项大于零，填原始值，由界面计算占比。
+
+```deskmon-chart
+{"type":"pie","title":"支出构成","unit":"元","slices":[{"label":"房租","value":3000},{"label":"餐饮","value":1000}]}
+```
+
+折线图可以有一个或多个带名称的序列。每组 values 与有序的 labels 一一对应，实际为零填 0，缺值处填 null。各组共用单位和统计口径；单位或统计口径不同的数据分别画图。用户要求完整走势或关键数据缺失而无法画图时，说明缺少哪些数据，给出已有数据支持的结论。不要编造或补齐缺失数据。
+
+```deskmon-chart
+{"type":"line","title":"月度支出对比","unit":"元","labels":["1 月","2 月","3 月"],"series":[{"name":"今年","values":[3200,null,3600]},{"name":"去年","values":[2900,0,3300]}]}
+```"#;
 
 #[derive(Debug)]
 pub(super) enum TurnFailure {
@@ -361,6 +375,7 @@ pub(super) fn system_message(
     uses_attachments: bool,
     supports_web_search: bool,
 ) -> ChatMessage {
+    system_prompt.push_str(REPLY_CHART_PROMPT);
     system_prompt.push_str(skills.prompt());
     if uses_attachments || has_attachment_history {
         system_prompt.push_str("\n\n历史附件的名称和来源路径可用于理解用户的后续要求。用户继续要求修改此前文件时，请使用历史附件来源中的 path 调用 edit_file；需要最新正文时用 path 调用 read_file，Deskmon 会检查相应权限，无需要求用户重复拖入或提供已知路径。附件编号仅属于它所在的那条用户消息，不能在后续消息中复用。历史来源元数据不包含文件正文。");

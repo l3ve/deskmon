@@ -1,5 +1,7 @@
 import type { Definition, RootContent, Table } from "mdast";
 import { createExternalLink } from "../external-link";
+import { renderReplyChart } from "./charts";
+import { CHART_LANGUAGE } from "./charts/data";
 import type { HighlightedCode, ParsedMarkdown } from "./parser";
 
 export interface Actions {
@@ -133,6 +135,9 @@ function renderNode(node: RootContent, context: Context): Node {
       return code;
     }
     case "code": {
+      if (node.lang === CHART_LANGUAGE) {
+        return node.data?.closedReplyChart ? renderReplyChart(document, node.value) : document.createComment("");
+      }
       const offset = node.position?.start.offset;
       const tokens = offset === undefined ? undefined : context.highlights.get(offset);
       return renderCode(document, node.value, node.lang, tokens, context.actions);
