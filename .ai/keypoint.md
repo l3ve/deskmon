@@ -67,7 +67,7 @@
 - `docs/prds/017-ai-assistant-memory.md`: 个性记忆的证据判定、作用域、候选计分、提示词组装和管理需求。
 - `docs/designs/agent-preferences.md`: Agent 标签页、共用模型服务和个性记忆入口的设计决策。
 - `docs/prds/018-ai-context-compaction.md`：对话上下文预算、手动压缩、超限恢复和诊断日志的规格。
-- `docs/prds/019-ai-conversation-streaming-markdown.md`：AI 对话回答正文的流式 Markdown 格式、工具调用边界与验收场景。
+- `docs/prds/019-ai-conversation-streaming-markdown.md`：AI 对话回答正文的流式 Markdown 格式、工具调用边界、验收场景和内嵌图表需求。
 - `docs/prds/020-ai-web-search.md`：AI 对话网页搜索的工具执行、逐次联网审批、结果展示和验收规格。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
