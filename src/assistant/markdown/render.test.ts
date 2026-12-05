@@ -1,5 +1,7 @@
+/// <reference types="vite/client" />
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
+import replyChartGuide from "../../../src-tauri/src/assistant/reply-charts.md?raw";
 import { parseMarkdown } from "./parser";
 import { displaysReply, renderReply } from "./render";
 import { markdownSelection } from "./selection";
@@ -86,6 +88,20 @@ describe("assistant Markdown", () => {
     expect(body.textContent).not.toContain("图表无法显示");
   });
 
+  it("renders both fenced examples from the model's reply chart guide", () => {
+    const { body, update } = reply();
+    update(replyChartGuide);
+
+    const figures = [...body.querySelectorAll("figure")];
+    expect(figures.map(figure => figure.querySelector("figcaption")?.textContent)).toEqual(["支出构成", "月度支出对比"]);
+    const [pie, line] = figures;
+    expect(pie.querySelector("[aria-label='房租：3000 元（75%）']")).not.toBeNull();
+    expect(line.querySelector("[aria-label='去年 · 2 月：0 元']")).not.toBeNull();
+    expect(line.querySelector("[aria-label^='今年 · 2 月']")).toBeNull();
+    expect(body.querySelector("pre")).toBeNull();
+    expect(body.textContent).not.toContain("图表无法显示");
+  });
+
   it("shows a pie slice's original value, unit and computed share on hover and keyboard focus", () => {
     const { body, update } = reply();
     const source = '```deskmon-chart\n{"type":"pie","unit":"元","slices":[{"label":"房租","value":300},{"label":"日用品","value":100},{"label":"交通","value":0}]}\n```';
@@ -130,6 +146,52 @@ describe("assistant Markdown", () => {
     const strokes = [...chart.querySelectorAll("svg path")].map(path => path.getAttribute("d"));
     expect(strokes.some(stroke => stroke?.match(/M[^LM]+M[^LM]+$/))).toBe(true);
     expect(strokes.some(stroke => stroke?.match(/M[^LM]+L[^LM]+L[^LM]+$/))).toBe(true);
+  });
+
+  it("shows nearby same-label values on mouse hover and individual values on keyboard focus", () => {
+    const { body, update } = reply();
+    const series = [
+      { name: "今年", values: [100, 0] },
+      { name: "去年", values: [101, 1000] },
+      { name: "预算", values: [600, null] },
+    ];
+    const chart = { type: "line", unit: "元", labels: ["1 月", "2 月"], series };
+    update(`\`\`\`deskmon-chart\n${JSON.stringify(chart)}\n\`\`\``);
+    document.body.append(body);
+    try {
+      const tooltip = body.querySelector<HTMLElement>("[role='tooltip']")!;
+      const labels = ["今年 · 1 月：100 元", "去年 · 1 月：101 元"];
+      for (const label of labels) {
+        const point = body.querySelector<HTMLElement>(`[tabindex='0'][aria-label='${label}']`)!;
+        point.dispatchEvent(new MouseEvent("mouseenter"));
+        expect(tooltip.hidden).toBe(false);
+        expect(tooltip.textContent?.split("\n")).toEqual(labels);
+        point.focus();
+        expect(document.activeElement).toBe(point);
+        expect(tooltip.textContent).toBe(label);
+      }
+    } finally {
+      body.remove();
+    }
+  });
+
+  it("uses matching, distinct strokes in the plot and legend when series share a color", () => {
+    const { body, update } = reply();
+    const series = Array.from({ length: 17 }, (_, index) => ({ name: `序列 ${index + 1}`, values: [index, index + 1] }));
+    const chart = { type: "line", labels: ["1 月", "2 月"], series };
+    update(`\`\`\`deskmon-chart\n${JSON.stringify(chart)}\n\`\`\``);
+
+    const strokes = [...body.querySelectorAll("figure svg path[stroke-width]")]
+      .filter(path => !path.closest("li"))
+      .map(path => [path.getAttribute("stroke"), path.getAttribute("stroke-dasharray")]);
+    const legend = [...body.querySelectorAll("figure li")].map(item => {
+      const path = item.querySelector("svg path");
+      return [item.textContent, path?.getAttribute("stroke"), path?.getAttribute("stroke-dasharray")];
+    });
+    expect(strokes).toHaveLength(series.length);
+    expect(new Set(strokes.map(stroke => stroke[0])).size).toBeLessThan(strokes.length);
+    expect(new Set(strokes.map(stroke => stroke.join("/"))).size).toBe(strokes.length);
+    expect(legend).toEqual(strokes.map((stroke, index) => [series[index].name, ...stroke]));
   });
 
   it.each([

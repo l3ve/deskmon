@@ -27,8 +27,11 @@ export function renderPie(document: Document, chart: PieChart, inspect: InspectP
     const percentage = value > 0 && share < 0.001 ? "<0.1%" : percent.format(share);
     const text = `${label}：${valueWithUnit(value, chart.unit)}（${percentage}）`;
     const fill = chartColor(index);
+    const swatch = document.createElement("span");
+    swatch.className = "assistant-chart-swatch";
+    swatch.style.backgroundColor = fill;
     const row = document.createElement("li");
-    const item = describePoint(legendItem(document, label, fill), text, inspect);
+    const item = describePoint(legendItem(document, label, swatch), text, inspect);
     item.append(` ${percentage}`);
     row.append(item);
     legend.append(row);

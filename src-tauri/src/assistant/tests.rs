@@ -1497,25 +1497,8 @@ async fn chat_requests_keep_custom_instructions_and_guide_inline_charts_on_both_
         let server = thread::spawn(move || {
             let (socket, body) = recv_request(&listener);
             let prompt = body["messages"][0]["content"].as_str().unwrap();
-            assert!(prompt.starts_with("用简短的中文回答。"));
-            assert!(prompt.contains("适合"));
-            assert!(prompt.contains("缺少哪些数据"));
-            let examples = prompt
-                .split("```deskmon-chart\n")
-                .skip(1)
-                .collect::<Vec<_>>();
-            assert_eq!(examples.len(), 2);
-            let examples = examples
-                .iter()
-                .map(|example| {
-                    serde_json::from_str::<Value>(example.split_once("\n```").unwrap().0).unwrap()
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(examples[0]["type"], "pie");
-            assert!(examples[0]["slices"][0]["value"].is_number());
-            assert_eq!(examples[1]["type"], "line");
-            assert_eq!(examples[1]["series"][0]["values"][1], Value::Null);
-            assert_eq!(examples[1]["series"][1]["values"][1], 0);
+            let guidance = prompt.strip_prefix("用简短的中文回答。").unwrap();
+            assert!(guidance.starts_with(turn::REPLY_CHART_PROMPT));
             reply(socket, json!({"content":"可以用图表比较。"}), "stop");
         });
         let context = Session::default()

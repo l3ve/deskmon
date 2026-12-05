@@ -55,12 +55,20 @@
   font-size: 12px;
 }
 
-.assistant-chart-swatch {
+.assistant-chart-swatch,
+.assistant-chart-line-swatch {
   display: inline-block;
-  width: 0.7em;
   height: 0.7em;
   margin-inline-end: 0.45em;
+}
+
+.assistant-chart-swatch {
+  width: 0.7em;
   border-radius: 50%;
+}
+
+.assistant-chart-line-swatch {
+  width: 2em;
 }
 
 .assistant-chart-line-surface {
@@ -90,8 +98,8 @@
 .assistant-chart-line-point {
   display: grid;
   position: absolute;
-  width: 16px;
-  height: 16px;
+  width: var(--point-target-size);
+  height: var(--point-target-size);
   place-items: center;
   transform: translate(-50%, -50%);
   border-radius: 50%;

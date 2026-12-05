@@ -1,5 +1,5 @@
 import type { LineChart } from "./data";
-import { chartColor, describePoint, legendItem, svg, valueWithUnit, type InspectPoint } from "./plot";
+import { describePoint, legendItem, lineStroke, svg, valueWithUnit, type InspectPoint } from "./plot";
 
 const HEIGHT = 184;
 const LEFT = 52;
@@ -7,6 +7,14 @@ const RIGHT = 34;
 const TOP = 12;
 const BOTTOM = 153;
 const LABEL_WIDTH = 64;
+const POINT_TARGET_SIZE = 16;
+
+interface LinePoint {
+  labelIndex: number;
+  y: number;
+  color: string;
+  texts: string[];
+}
 
 function extent(chart: LineChart): { min: number; max: number } {
   let min = Infinity;
@@ -65,6 +73,7 @@ export function renderLine(document: Document, chart: LineChart, inspect: Inspec
   surface.className = "assistant-chart-line-surface";
   const width = Math.max(300, LEFT + RIGHT + LABEL_WIDTH * (chart.labels.length - 1));
   surface.style.width = `${width}px`;
+  surface.style.setProperty("--point-target-size", `${POINT_TARGET_SIZE}px`);
   const plot = svg(document, "svg", { viewBox: `0 0 ${width} ${HEIGHT}`, "aria-hidden": "true" });
   plot.classList.add("assistant-chart-line-plot");
   surface.append(plot);
@@ -90,11 +99,14 @@ export function renderLine(document: Document, chart: LineChart, inspect: Inspec
   const legend = document.createElement("ul");
   legend.className = "assistant-chart-legend";
   legend.setAttribute("role", "list");
-  const points = new Map<string, { x: number; y: number; color: string; texts: string[] }>();
+  const columns = chart.labels.map(() => new Map<number, LinePoint>());
+  const points: LinePoint[] = [];
   chart.series.forEach(({ name, values }, index) => {
-    const color = chartColor(index);
+    const stroke = lineStroke(index);
+    const swatch = svg(document, "svg", { viewBox: "0 0 24 8", class: "assistant-chart-line-swatch" });
+    swatch.append(svg(document, "path", { d: "M 0 4 H 24", ...stroke }));
     const item = document.createElement("li");
-    item.append(legendItem(document, name, color));
+    item.append(legendItem(document, name, swatch));
     legend.append(item);
 
     let connected = false;
@@ -108,25 +120,34 @@ export function renderLine(document: Document, chart: LineChart, inspect: Inspec
       const py = y(value);
       path.push(`${connected ? "L" : "M"} ${px} ${py}`);
       connected = true;
-      const key = `${px}:${py}`;
-      const match = points.get(key) ?? { x: px, y: py, color, texts: [] };
-      match.texts.push(`${name} · ${chart.labels[labelIndex]}：${valueWithUnit(value, chart.unit)}`);
-      points.set(key, match);
+      const column = columns[labelIndex];
+      let point = column.get(py);
+      if (!point) {
+        point = { labelIndex, y: py, color: stroke.stroke, texts: [] };
+        column.set(py, point);
+        points.push(point);
+      }
+      point.texts.push(`${name} · ${chart.labels[labelIndex]}：${valueWithUnit(value, chart.unit)}`);
     });
     if (path.length) {
       plot.append(svg(document, "path", {
-        d: path.join(" "), fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round",
+        d: path.join(" "), fill: "none", "stroke-linejoin": "round", ...stroke,
       }));
     }
   });
 
-  for (const { x, y, color, texts } of points.values()) {
+  for (const { labelIndex, y: py, color, texts } of points) {
     const point = document.createElement("span");
     point.className = "assistant-chart-line-point";
-    point.style.left = `${x}px`;
-    point.style.top = `${y}px`;
+    point.style.left = `${x(labelIndex)}px`;
+    point.style.top = `${py}px`;
     point.style.setProperty("--point-color", color);
-    surface.append(describePoint(point, texts.join("\n"), inspect));
+    // Mouse targets can overlap at this x position even when keyboard targets are distinct.
+    const column = columns[labelIndex];
+    const hoverText = () => [...column.values()].flatMap(other =>
+      Math.abs(py - other.y) < POINT_TARGET_SIZE ? other.texts : []
+    ).join("\n");
+    surface.append(describePoint(point, texts.join("\n"), inspect, hoverText));
   }
 
   container.append(scroll, legend);
