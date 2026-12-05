@@ -1489,6 +1489,29 @@ async fn compatible_provider_completes_a_read_then_edit_tool_round_trip() {
 }
 
 #[tokio::test]
+async fn chat_requests_keep_custom_instructions_and_guide_inline_charts_on_both_providers() {
+    for build_client in [ChatClient::for_test, ChatClient::for_compatible_test] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (socket, body) = recv_request(&listener);
+            let prompt = body["messages"][0]["content"].as_str().unwrap();
+            let guidance = prompt.strip_prefix("用简短的中文回答。").unwrap();
+            assert!(guidance.starts_with(turn::REPLY_CHART_PROMPT));
+            reply(socket, json!({"content":"可以用图表比较。"}), "stop");
+        });
+        let context = Session::default()
+            .begin_reply("比较一下月度支出".into(), "用简短的中文回答。".into())
+            .unwrap();
+        let client = build_client(endpoint).unwrap();
+        let result = complete_turn(&client, "sk-test", context, |_| {}).await;
+        server.join().unwrap();
+        assert!(result.is_ok());
+    }
+}
+
+#[tokio::test]
 async fn a_folder_request_starts_an_ordinary_chat_turn() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1507,7 +1530,7 @@ async fn a_folder_request_starts_an_ordinary_chat_turn() {
         assert_eq!(
             body["messages"],
             json!([
-                {"role":"system", "content":format!("{}{}",crate::assistant::DEFAULT_SYSTEM_PROMPT, tools::web_search::PROMPT)},
+                {"role":"system", "content":format!("{}{}{}",crate::assistant::DEFAULT_SYSTEM_PROMPT, turn::REPLY_CHART_PROMPT, tools::web_search::PROMPT)},
                 {"role":"user", "content":"你好"},
                 {"role":"assistant", "content":"有什么可以帮你？"},
                 {"role":"user", "content":text},

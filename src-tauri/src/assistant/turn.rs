@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 const MAX_TOOL_ROUNDS: u8 = 3;
 const MAX_WEB_ROUNDS_WITHOUT_REQUESTS: u8 = 2;
 const TOOL_ROUNDS_LIMIT: &str = "这轮对话的工具调用次数已达到上限";
+pub(super) const REPLY_CHART_PROMPT: &str = concat!("\n\n", include_str!("reply-charts.md"));
 
 #[derive(Debug)]
 pub(super) enum TurnFailure {
@@ -361,6 +362,7 @@ pub(super) fn system_message(
     uses_attachments: bool,
     supports_web_search: bool,
 ) -> ChatMessage {
+    system_prompt.push_str(REPLY_CHART_PROMPT);
     system_prompt.push_str(skills.prompt());
     if uses_attachments || has_attachment_history {
         system_prompt.push_str("\n\n历史附件的名称和来源路径可用于理解用户的后续要求。用户继续要求修改此前文件时，请使用历史附件来源中的 path 调用 edit_file；需要最新正文时用 path 调用 read_file，Deskmon 会检查相应权限，无需要求用户重复拖入或提供已知路径。附件编号仅属于它所在的那条用户消息，不能在后续消息中复用。历史来源元数据不包含文件正文。");
