@@ -176,7 +176,7 @@
 - 有明确后续用途的近期偏好可入库，保留时间和适用场景，由模型结合更新时间使用。记忆工具按提案序号反馈拒绝原因，证据错误可由模型重新摘录本轮原话重试，完整工具载荷继续脱敏。
 - 自动记忆按 `turnId` 排查。`memoryToolCallCount` 表示模型调用次数，`memory_proposal_validation` 记录脱敏后的模型主题及拒绝原因，`memory_commit` 记录暂存数、保存数和入库状态。历史日志缺少这些事件时，用原话和模拟提案重放 `Capture::stage`。
 - AI 回复结束后显示本轮各次模型请求的 total_tokens 合计。缓存命中包含在输入 token 内。统计缺失或中断时显示用量未返回。
-- 流式 Markdown 以带 `replyId` 的回答正文为源，工具调用前后的正文持续累积。个性记忆选区由可见正文投影，并校验其所属的已结束回复。
+- 流式 Markdown 以带 `replyId` 的回答正文为源，工具调用前后的正文持续累积。个性记忆选区由可见正文投影，并校验其所属的已结束回复。内嵌图表沿用正文流，Markdown 解析确认 `deskmon-chart` 围栏闭合后再验证数据，图表控件不进入选区投影。
 - macOS 的 Tauri 自定义协议使用 Vite 内联的 Markdown Worker。字符实体解码应解析到 `decode-named-character-reference` 的通用入口，浏览器入口依赖 `document`。
 - 文件工具的 path 为绝对路径或 ~/ 路径。执行权限以规范化后的实际文件授权为准，取代本轮消息文字匹配。读取与搜索共享单文件会话授权。
 - 文件权限等级：0 全部询问（默认）、1 自动读取搜索、2 自动读写删除；仅提供 read/search/edit，本轮不新增创建或删除工具。持久设置为 defaultLevel + directories，旧 ask/allow/deny 配置迁移为默认 0。
