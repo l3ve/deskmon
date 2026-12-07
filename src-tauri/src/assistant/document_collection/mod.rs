@@ -5,7 +5,10 @@ mod index;
 mod passages;
 mod root;
 mod runtime;
+#[cfg(all(test, target_os = "macos"))]
+mod tests;
 mod turn;
+mod watch;
 
 pub(super) use index::Snapshot;
 pub(super) use root::CollectionRoot;
@@ -17,5 +20,3 @@ pub(super) use turn::{
 
 #[cfg(test)]
 pub(in crate::assistant) mod test_fixtures;
-#[cfg(all(test, target_os = "macos"))]
-mod tests;

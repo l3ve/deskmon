@@ -1,4 +1,4 @@
-use super::{runtime::Status, CollectionRoot, Preferences, Runtime, Snapshot};
+use super::{runtime::Status, CollectionRoot, Preferences, Runtime};
 use crate::{
     assistant::desktop::{require_window, with_state, WINDOW},
     platform::{
@@ -7,6 +7,7 @@ use crate::{
     },
     settings::{window::WINDOW as SETTINGS_WINDOW, PreferencesState},
 };
+use std::thread;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 
@@ -22,25 +23,48 @@ pub(in crate::assistant) fn enabled_by_default(app: &AppHandle) -> Result<bool, 
 }
 
 pub(crate) fn initialize(app: &AppHandle) -> Result<(), String> {
-    reconfigure(app, preferences(app)?)
+    reconfigure(app, preferences(app)?, true)
 }
 
-fn reconfigure(app: &AppHandle, preferences: Preferences) -> Result<(), String> {
-    let refresh = app.state::<Runtime>().reconfigure(preferences)?;
+fn reconfigure(
+    app: &AppHandle,
+    preferences: Preferences,
+    restore_cache: bool,
+) -> Result<(), String> {
+    let refresh = app
+        .state::<Runtime>()
+        .reconfigure(preferences, restore_cache)?;
     let _ = app.emit(STATE_EVENT, ());
     if let Some(refresh) = refresh {
-        let app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let result = app
-                .path()
-                .app_data_dir()
-                .map_err(|_| "无法打开 Deskmon 的应用数据目录".to_owned())
-                .and_then(|data| Snapshot::build(refresh.root, &data, &refresh.cancel));
-            let runtime = app.state::<Runtime>();
-            if runtime.publish(refresh.generation, result).unwrap_or(false) {
+        let worker_app = app.clone();
+        let worker_refresh = refresh.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("deskmon-document-collection".into())
+            .spawn(move || {
+                let runtime = worker_app.state::<Runtime>();
+                match worker_app.path().app_data_dir() {
+                    Ok(data) => runtime.watch(worker_refresh, &data, || {
+                        let _ = worker_app.emit(STATE_EVENT, ());
+                    }),
+                    Err(_) => {
+                        if runtime.fail(
+                            &worker_refresh,
+                            "无法打开 Deskmon 的应用数据目录".into(),
+                            false,
+                        ) {
+                            let _ = worker_app.emit(STATE_EVENT, ());
+                        }
+                    }
+                }
+            })
+        {
+            if app
+                .state::<Runtime>()
+                .fail(&refresh, format!("无法启动资料集更新：{error}"), false)
+            {
                 let _ = app.emit(STATE_EVENT, ());
             }
-        });
+        }
     }
     Ok(())
 }
@@ -102,7 +126,7 @@ async fn set_root(app: AppHandle, root: Option<CollectionRoot>) -> Result<(), St
                 settings.document_collection.root = root;
                 Ok(settings.document_collection.clone())
             })?;
-        reconfigure(&app, preferences)
+        reconfigure(&app, preferences, false)
     })
     .await?
 }
