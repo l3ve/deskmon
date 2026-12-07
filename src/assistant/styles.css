@@ -716,3 +716,50 @@
   margin: 0;
   padding-inline-start: 1.25rem;
 }
+
+.assistant-document-collection {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--assistant-border);
+  border-radius: 6px;
+  background: var(--assistant-panel);
+  color: var(--assistant-muted);
+  font-size: 12px;
+}
+
+.assistant-document-collection [aria-pressed="true"] {
+  background: var(--assistant-surface);
+  color: var(--assistant-text);
+  font-weight: 650;
+  outline: 1px solid currentColor;
+}
+
+.assistant-document-citations:not(:empty) {
+  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--assistant-border);
+  color: var(--assistant-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.assistant-document-citations summary {
+  padding-block: 3px;
+  cursor: pointer;
+}
+
+.assistant-document-citations :is(p, pre) {
+  margin: 3px 0 5px;
+}
+
+.assistant-document-citations pre {
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--assistant-panel);
+  color: var(--assistant-text);
+  white-space: pre-wrap;
+}

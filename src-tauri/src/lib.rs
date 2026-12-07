@@ -28,21 +28,25 @@ pub fn run() {
             remember::desktop::cancel_paste,
         ))
         .manage(screenshot::shortcut::ScreenshotShortcut::default())
-        .manage(assistant::Assistant::default())
+        .manage(assistant::document_collection::Runtime::default())
         .manage(assistant::memory::desktop::Runtime::default())
         .manage(countdown::desktop::CountdownDesktop::default())
         .manage(pet::PetDesktop::default())
         .manage(menus::Menus::default())
         .setup(|app| {
             let preferences = PreferencesState::load(app.handle());
-            let (trace_enabled, screenshot_shortcut) = preferences.read(|settings| {
-                (
-                    settings.assistant.trace_enabled,
-                    settings.screenshot.shortcut.clone(),
-                )
-            })?;
+            let (trace_enabled, screenshot_shortcut, document_collection_enabled) = preferences
+                .read(|settings| {
+                    (
+                        settings.assistant.trace_enabled,
+                        settings.screenshot.shortcut.clone(),
+                        settings.assistant.document_collection.enabled_by_default(),
+                    )
+                })?;
             app.manage(preferences);
+            app.manage(assistant::Assistant::new(document_collection_enabled));
             assistant::configure_trace(app.handle(), trace_enabled);
+            assistant::document_collection::desktop::initialize(app.handle())?;
             remember::desktop::initialize(app.handle());
             screenshot::desktop::initialize(app.handle(), screenshot_shortcut.as_deref());
 
@@ -65,6 +69,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             assistant::desktop::assistant_snapshot,
+            assistant::desktop::assistant_set_document_collection_enabled,
+            assistant::document_collection::desktop::document_collection_chat_state,
+            assistant::document_collection::desktop::document_collection_status,
+            assistant::document_collection::desktop::document_collection_choose_directory,
+            assistant::document_collection::desktop::document_collection_remove_directory,
+            assistant::document_collection::desktop::document_collection_set_default,
+            assistant::document_collection::desktop::document_collection_open_citation,
             assistant::desktop::assistant_copy_reply_code,
             assistant::memory::desktop::assistant_memory_snapshot,
             assistant::memory::desktop::assistant_memory_mutate,

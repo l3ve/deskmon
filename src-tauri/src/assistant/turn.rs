@@ -1,5 +1,6 @@
 use super::{
     context::{self, LimitReason},
+    document_collection,
     memory::{policy as memory_policy, turn as memory},
     session::message_bytes,
     skills::{TurnSkills, LOAD_SKILL},
@@ -59,6 +60,8 @@ pub(super) struct TurnResult {
     pub(super) messages: Vec<ChatMessage>,
     pub(super) total_tokens: Option<u64>,
     pub(super) used_skills: Vec<String>,
+    pub(super) document_citations: Option<Vec<document_collection::Citation>>,
+    pub(super) document_coverage: Option<document_collection::Report>,
     pub(super) has_attachment_reference: bool,
     pub(super) memory: Option<memory::Staged>,
 }
@@ -77,6 +80,7 @@ pub(super) struct TurnContext {
     pub(super) has_attachment_history: bool,
     pub(super) requests: Arc<ModelRequests>,
     pub(super) web_search: Option<web_search::Turn>,
+    pub(super) document_collection: Option<document_collection::Snapshot>,
 }
 
 pub(super) struct ModelRequests {
@@ -257,6 +261,7 @@ fn redact_private_content(
 
 fn private_tool(name: &str) -> bool {
     matches!(name, memory_policy::TOOL_NAME | web_search::NAME)
+        || document_collection::is_collection_tool(name)
 }
 
 fn redact_private_tool_calls(message: &mut Value, ids: &mut HashSet<String>) -> usize {
@@ -361,6 +366,7 @@ pub(super) fn system_message(
     has_attachment_history: bool,
     uses_attachments: bool,
     supports_web_search: bool,
+    document_collection_ready: bool,
 ) -> ChatMessage {
     system_prompt.push_str(REPLY_CHART_PROMPT);
     system_prompt.push_str(skills.prompt());
@@ -375,6 +381,9 @@ pub(super) fn system_message(
     if supports_web_search {
         system_prompt.push_str(web_search::PROMPT);
     }
+    if document_collection_ready {
+        system_prompt.push_str(document_collection::GUIDANCE);
+    }
     if let Some(memory) = memory {
         system_prompt.push_str(memory.prompt());
     }
@@ -385,11 +394,16 @@ pub(super) fn request_tools(
     client: &ChatClient,
     skills: &TurnSkills,
     memory: Option<&memory::Capture>,
+    document_collection_ready: bool,
 ) -> Vec<ToolDefinition> {
     let mut tools = tools::definitions();
     tools.extend(skills.definition());
     if client.supports_web_search() {
         tools.push(web_search::definition());
+    }
+    if document_collection_ready {
+        tools.push(document_collection::definition());
+        tools.push(document_collection::coverage_definition());
     }
     if memory.is_some_and(memory::Capture::proposing) {
         tools.push(memory_policy::definition());
@@ -410,6 +424,9 @@ where
 {
     let mut skills = context.skills;
     let mut memory = context.memory;
+    let mut documents = context
+        .document_collection
+        .map(document_collection::Turn::new);
     let trace = context.trace.with_secret(key);
     let has_attachment_reference = context.user_reference.is_some();
     let uses_attachments = context.user_content.is_some();
@@ -420,6 +437,7 @@ where
         context.has_attachment_history,
         uses_attachments,
         client.supports_web_search(),
+        documents.is_some(),
     )];
     messages.extend(context.history);
     let turn_start = messages.len();
@@ -428,9 +446,34 @@ where
 
     let mut call_ids = std::collections::HashSet::new();
     let mut tool_outcomes = Vec::new();
-    let tools = request_tools(client, &skills, memory.as_ref());
+    let tools = request_tools(client, &skills, memory.as_ref(), documents.is_some());
     let window = client.context_window();
     let image_tokens = window.map_or(0, |window| window.image_tokens);
+    if !uses_attachments {
+        if let (Some(documents), ChatMessage::User(question)) = (&mut documents, &display) {
+            let room = window.map_or(usize::MAX, |window| {
+                let fixed = context::tool_tokens(&tools)
+                    + messages
+                        .iter()
+                        .map(|message| context::message_tokens(message, image_tokens))
+                        .sum::<usize>();
+                context::send_threshold(window.tokens)
+                    .min(window.tokens.saturating_sub(window.reply_tokens))
+                    .saturating_sub(fixed)
+            });
+            if let Some((call, content)) = documents.prefetch(question, room, context.id).await {
+                let call_id = call.id.clone();
+                call_ids.insert(call_id.clone());
+                let request = ChatMessage::AssistantToolCalls {
+                    content: String::new(),
+                    calls: vec![call],
+                };
+                let response = ChatMessage::ToolResult { call_id, content };
+                skills.account_for(message_bytes([&request, &response]));
+                messages.extend([request, response]);
+            }
+        }
+    }
     let mut tool_rounds = 0;
     let mut web_rounds_without_requests = 0;
     let mut search_stop: Option<web_search::Stop> = None;
@@ -440,10 +483,16 @@ where
     loop {
         let ordinary_open = tool_rounds < MAX_TOOL_ROUNDS;
         let web_search_open = client.supports_web_search() && search_stop.is_none();
+        let coverage_open = documents
+            .as_ref()
+            .is_some_and(document_collection::Turn::coverage_open);
+        let coverage_tool = document_collection::CHECK_TOOL_NAME;
         let offered_tools: Vec<_> = tools
             .iter()
             .filter(|tool| {
-                !answer_without_tools && (tool.name != web_search::NAME || web_search_open)
+                !answer_without_tools
+                    && (tool.name != web_search::NAME || web_search_open)
+                    && (tool.name != coverage_tool || coverage_open)
             })
             .cloned()
             .collect();
@@ -457,19 +506,18 @@ where
                     display.clone(),
                     has_attachment_reference,
                     uses_attachments || skills.has_loaded(),
+                    documents
+                        .as_ref()
+                        .and_then(document_collection::Turn::coverage_report),
                 )
             }),
         };
-        if window.is_some()
-            && context::input_exceeds_window(
-                window,
-                schema_tokens
-                    + messages
-                        .iter()
-                        .map(|message| context::message_tokens(message, image_tokens))
-                        .sum::<usize>(),
-            )
-        {
+        let request_tokens = schema_tokens
+            + messages
+                .iter()
+                .map(|message| context::message_tokens(message, image_tokens))
+                .sum::<usize>();
+        if context::input_exceeds_window(window, request_tokens) {
             return Err(over_limit(LimitReason::FollowUp));
         }
         let completion = context
@@ -489,6 +537,9 @@ where
                 ChatError::Request(message) => TurnFailure::Request(message),
             })?;
         first_request = false;
+        if let Some(documents) = &mut documents {
+            documents.confirm_coverage();
+        }
         let completion = match completion {
             Completion::ToolCalls { total_tokens, .. } if answer_without_tools => {
                 // A model can emit a call even when it was asked for text without tools.
@@ -498,6 +549,23 @@ where
                 let content =
                     format!("{reason}。如有命中，可在本轮结果中查看。暂无法给出进一步核实的结论。");
                 on_text("\n\n");
+                on_text(&content);
+                Completion::Text {
+                    content,
+                    total_tokens,
+                }
+            }
+            Completion::ToolCalls {
+                ref calls,
+                total_tokens,
+                ..
+            } if !coverage_open
+                && documents
+                    .as_ref()
+                    .is_some_and(document_collection::Turn::has_coverage)
+                && calls.iter().all(|call| call.name == coverage_tool) =>
+            {
+                let content = "本轮资料核对已停止，当前进度见下方记录。".to_owned();
                 on_text(&content);
                 Completion::Text {
                     content,
@@ -522,10 +590,16 @@ where
                     messages.split_off(turn_start)
                 };
                 memory::remove_tool_history(&mut history);
+                document_collection::remove_tool_history(&mut history);
                 return Ok(TurnResult {
                     messages: history,
                     total_tokens: context.requests.total_tokens(),
                     used_skills: skills.into_used_names(),
+                    document_coverage: documents
+                        .as_ref()
+                        .and_then(document_collection::Turn::coverage_report),
+                    document_citations: documents
+                        .and_then(document_collection::Turn::into_citations),
                     has_attachment_reference,
                     memory: memory.and_then(memory::Capture::finish),
                 });
@@ -535,12 +609,16 @@ where
             } => {
                 let has_web_calls = calls.iter().any(|call| call.name == web_search::NAME);
                 let runs_web = web_search_open && has_web_calls;
-                let runs_ordinary =
-                    ordinary_open && calls.iter().any(|call| call.name != web_search::NAME);
+                let runs_coverage =
+                    coverage_open && calls.iter().any(|call| call.name == coverage_tool);
+                let runs_ordinary = ordinary_open
+                    && calls
+                        .iter()
+                        .any(|call| call.name != web_search::NAME && call.name != coverage_tool);
                 let unsupported_web_call =
                     ordinary_open && has_web_calls && !client.supports_web_search();
                 if search_stop.is_some() && has_web_calls {
-                    if !runs_ordinary {
+                    if !runs_ordinary && !runs_coverage {
                         answer_without_tools = true;
                         add_system_guidance(
                             &mut messages[0],
@@ -551,7 +629,7 @@ where
                     }
                     calls.retain(|call| call.name != web_search::NAME);
                 }
-                if !(runs_web || runs_ordinary || unsupported_web_call) {
+                if !(runs_web || runs_ordinary || runs_coverage || unsupported_web_call) {
                     break;
                 }
                 if runs_ordinary || unsupported_web_call {
@@ -562,6 +640,8 @@ where
                 let blocked = |name: &str| {
                     if name == web_search::NAME {
                         (!web_search_open).then_some("当前模型服务不支持网页搜索")
+                    } else if name == coverage_tool {
+                        (!coverage_open).then_some("本轮资料核对不可继续，请依据已有结果回答")
                     } else {
                         (!ordinary_open).then_some(TOOL_ROUNDS_LIMIT)
                     }
@@ -575,11 +655,24 @@ where
                 };
                 skills.account_for(message_bytes([&message]));
                 messages.push(message);
+                let evidence_room = window.map_or(usize::MAX, |window| {
+                    let tool_call_tokens = context::message_tokens(
+                        messages
+                            .last()
+                            .expect("the assistant tool calls were appended"),
+                        image_tokens,
+                    );
+                    context::send_threshold(window.tokens)
+                        .min(window.tokens.saturating_sub(window.reply_tokens))
+                        .saturating_sub(request_tokens + tool_call_tokens + 120)
+                });
                 let batch = execute_tools(
                     calls,
                     context.cancel.clone(),
                     &mut skills,
                     memory.as_mut(),
+                    documents.as_mut(),
+                    evidence_room,
                     &trace,
                     blocked,
                     &mut execute_tool,
@@ -628,6 +721,7 @@ fn interrupted_history(
     display: ChatMessage,
     has_attachment_reference: bool,
     private_material: bool,
+    document_coverage: Option<document_collection::Report>,
 ) -> InterruptedTurn {
     let mut operations = vec!["本轮已停止，下一次模型请求超过上下文容量。".to_owned()];
     for outcome in tool_outcomes {
@@ -643,13 +737,21 @@ fn interrupted_history(
         };
         operations.push(format!("{} {status}{detail}", outcome.name));
     }
-    let status = operations.join("\n");
+    let mut status = operations.join("\n");
+    if let Some(report) = &document_coverage {
+        status.push_str("\n\n");
+        status.push_str(&report.summary);
+    }
     let mut retained = vec![display];
     if !private_material {
         retained.extend_from_slice(tool_messages);
         memory::remove_tool_history(&mut retained);
+        document_collection::remove_tool_history(&mut retained);
     }
     retained.push(ChatMessage::Assistant(status.clone()));
+    if let Some(report) = document_coverage {
+        status.push_str(&report.details);
+    }
     InterruptedTurn {
         messages: retained,
         has_attachment_reference,
@@ -668,6 +770,8 @@ async fn execute_tools<F, Fut>(
     cancel: CancellationToken,
     skills: &mut TurnSkills,
     mut memory: Option<&mut memory::Capture>,
+    mut documents: Option<&mut document_collection::Turn>,
+    mut evidence_room: usize,
     trace: &TraceContext,
     blocked: impl Fn(&str) -> Option<&'static str>,
     mut execute: F,
@@ -706,6 +810,16 @@ where
                     Err(error.tool_message().into())
                 }
             }
+        } else if call.name == document_collection::TOOL_NAME {
+            match documents.as_deref_mut() {
+                Some(documents) => documents.search(&call.arguments, evidence_room).await,
+                None => Err("当前对话未启用可用的资料集".into()),
+            }
+        } else if call.name == document_collection::CHECK_TOOL_NAME {
+            match documents.as_deref_mut() {
+                Some(documents) => documents.check(&call.arguments, evidence_room).await,
+                None => Err("当前对话未启用可用的资料集".into()),
+            }
         } else if call.name == LOAD_SKILL {
             skills.load(&call.arguments, &cancel).await
         } else {
@@ -716,26 +830,28 @@ where
         }
         let failed = result.is_err();
         let content = result.unwrap_or_else(|error| json!({"error":error}).to_string());
-        let outcome =
-            (!matches!(name.as_str(), LOAD_SKILL | memory_policy::TOOL_NAME)).then(|| {
-                let detail = if name == web_search::NAME {
-                    String::new()
+        let outcome = (!matches!(name.as_str(), LOAD_SKILL | memory_policy::TOOL_NAME)
+            && !document_collection::is_collection_tool(&name))
+        .then(|| {
+            let detail = if name == web_search::NAME {
+                String::new()
+            } else {
+                let preview: String = content.chars().take(240).collect();
+                let suffix = if preview.len() < content.len() {
+                    "…"
                 } else {
-                    let preview: String = content.chars().take(240).collect();
-                    let suffix = if preview.len() < content.len() {
-                        "…"
-                    } else {
-                        ""
-                    };
-                    format!(" · {preview}{suffix}")
+                    ""
                 };
-                ToolOutcome {
-                    name,
-                    failed,
-                    detail,
-                }
-            });
+                format!(" · {preview}{suffix}")
+            };
+            ToolOutcome {
+                name,
+                failed,
+                detail,
+            }
+        });
         let message = ChatMessage::ToolResult { call_id, content };
+        evidence_room = evidence_room.saturating_sub(context::message_tokens(&message, 0));
         skills.account_for(message_bytes([&message]));
         messages.push((message, outcome));
     }

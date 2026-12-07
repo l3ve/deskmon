@@ -8,6 +8,7 @@ import {
 import type { AssistantPreferences, AssistantPreferencesPatch } from "../assistant/preferences";
 import { element } from "./dom";
 import { AssistantSkillsPanel } from "./assistantSkillsPanel";
+import { DocumentCollectionPanel } from "./documentCollectionPanel";
 
 type AssistantLogOperation = "reading" | "saving" | "opening";
 
@@ -41,6 +42,7 @@ export class AssistantSettingsPanel {
   private permissionSnapshot: PermissionSnapshot | null = null;
   private permissionBusy = false;
   private readonly skills = new AssistantSkillsPanel();
+  private readonly documentCollection = new DocumentCollectionPanel();
   readonly element = this.buildAssistantPanel();
 
   constructor(
@@ -50,6 +52,7 @@ export class AssistantSettingsPanel {
 
   async start(): Promise<void> {
     void this.skills.start();
+    void this.documentCollection.start();
     void this.updateAssistantLogStatus();
     await listen<PermissionSnapshot>("deskmon-assistant-permissions", ({ payload }) => this.acceptPermissionSnapshot(payload))
       .catch(() => { /* Refresh on focus still recovers the current grants. */ });
@@ -76,7 +79,8 @@ export class AssistantSettingsPanel {
     header.append(heading);
     panel.append(
       header,
-      this.buildAssistantPromptSettings(), this.skills.element, this.buildToolPermissionSettings(), this.buildAssistantLogSettings(),
+      this.buildAssistantPromptSettings(), this.documentCollection.element, this.skills.element,
+      this.buildToolPermissionSettings(), this.buildAssistantLogSettings(),
     );
     return panel;
   }

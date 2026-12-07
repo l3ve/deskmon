@@ -27,7 +27,7 @@ jq -c 'select(.type == "llm_request") | {turnId, requestId, body: .data.body}' /
 
 开启后，对话内容、模型请求和流式回复会保存在本机。模型调用 `read_file` 后，回传的文件正文会出现在下一条 `llm_request` 的 `role: "tool"` 消息中。应用读取的模型服务 API Key 与 HTTP 认证头会从日志数据中排除。
 
-个性记忆区和记忆工具的原始参数、证据、工具结果继续脱敏。网页搜索工具的原始查询和工具结果也在日志中脱敏。`memoryContextBytes` 表示请求中省略的记忆区大小，`memoryToolCallCount` 记录记忆工具调用数，`redactedToolDeltas` 记录脱敏的流片段数。普通消息和回答正文按原有规则记录，包括用户或模型在正文里写出的查询和链接。
+个性记忆区和记忆工具的原始参数、证据、工具结果继续脱敏。网页搜索和资料集工具的原始参数、工具结果也在日志中脱敏。`memoryContextBytes` 表示请求中省略的记忆区大小，`memoryToolCallCount` 记录记忆工具调用数，`redactedToolDeltas` 记录脱敏的流片段数。普通消息和回答正文按原有规则记录，包括用户或模型在正文里写出的查询和链接。
 
 排查自动记忆时，通过同一个 `turnId` 查看下列事件。
 
@@ -44,6 +44,10 @@ jq -c 'select(.type == "llm_request") | {turnId, requestId, body: .data.body}' /
 ```sh
 jq -c 'select(.type == "memory_proposal_validation" or .type == "memory_commit") | {turnId, type, data}' /path/to/conversation.jsonl
 ```
+
+## 资料集检索日志
+
+资料集启用且本地前置检索命中时，首个 `llm_request` 会带有一对 `search_document_collection` 调用和工具消息，调用 ID 以 `deskmon-collection-` 开头。通过相同的 `tool_call_id` 可以核对配对关系。日志把工具消息的 `content` 记为 `null`，模型请求仍携带命中的原文。回答正文按常规规则记录。
 
 ## 上下文压缩日志
 

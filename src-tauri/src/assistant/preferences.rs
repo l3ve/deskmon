@@ -1,4 +1,4 @@
-use super::{permissions::ToolPermissions, skills::SkillRegistry};
+use super::{document_collection, permissions::ToolPermissions, skills::SkillRegistry};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = "你是 Deskmon 桌面助手，用用户的语言回复。";
@@ -22,6 +22,8 @@ pub(crate) struct AssistantPreferences {
     pub(crate) tool_permissions: ToolPermissions,
     #[serde(default, rename = "assistantSkills")]
     pub(crate) skills: SkillRegistry,
+    #[serde(default, rename = "assistantDocumentCollection")]
+    pub(crate) document_collection: document_collection::Preferences,
 }
 
 impl Default for AssistantPreferences {
@@ -31,6 +33,7 @@ impl Default for AssistantPreferences {
             system_prompt: default_system_prompt(),
             tool_permissions: ToolPermissions::default(),
             skills: SkillRegistry::default(),
+            document_collection: document_collection::Preferences::default(),
         }
     }
 }
