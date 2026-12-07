@@ -48,9 +48,14 @@ async fn interrupted_and_corrupt_downloads_surface_failures_and_allow_retry() {
     let status =
         || serde_json::to_value(runtime.status().unwrap()).unwrap()["semanticModel"].clone();
 
-    for (body, message) in [
-        (b"incomplete".to_vec(), "不完整"),
-        (vec![0; 439_125], "校验失败"),
+    for (content_length, body, message) in [
+        ("", b"incomplete".to_vec(), "不完整"),
+        (
+            "Content-Length: 439125\r\n",
+            b"incomplete".to_vec(),
+            "下载中断",
+        ),
+        ("", vec![0; 439_125], "校验失败"),
     ] {
         let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let source = format!("http://{}", server.local_addr().unwrap());
@@ -62,9 +67,11 @@ async fn interrupted_and_corrupt_downloads_surface_failures_and_allow_retry() {
                 connection.read_exact(&mut byte).unwrap();
                 request.push(byte[0]);
             }
-            connection
-                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
-                .unwrap();
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\n{content_length}Connection: close\r\n\r\n"
+            )
+            .unwrap();
             connection.write_all(&body).unwrap();
         });
 
