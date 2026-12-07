@@ -22,12 +22,27 @@ it("通过聊天里的资料集开关切换，并使用回答中的引用打开�
     messages: [{
       role: "assistant",
       replyId: 7,
-      text: "酒店 15:00 入住。[资料1]",
+      text: "酒店 15:00 入住。[资料1] 航班、休息室和早餐见资料。[资料2] [资料3] [资料4]",
       completed: true,
       documentCitations: [{
         id: 1, relativePath: "travel/hotel.md",
         location: { kind: "lines", heading: "入住说明", startLine: 4, endLine: 5 },
         excerpt,
+      }, {
+        id: 2, relativePath: "travel/ticket.pdf",
+        location: { kind: "pdfPage", page: 2 },
+        excerpt: "FL26 arrives at 11:20.",
+      }, {
+        id: 3, relativePath: "travel/services.docx",
+        location: { kind: "wordParagraph", heading: "配套服务", paragraph: 2 },
+        excerpt: "M31 lounge & Wi-Fi",
+      }, {
+        id: 4, relativePath: "travel/services.docx",
+        location: {
+          kind: "wordTableRow", heading: "配套服务", parentCells: [], table: 1, row: 1,
+          startCell: 1, endCell: 2,
+        },
+        excerpt: "早餐 | 07:00–10:00",
       }],
     }],
     replyRunning: false,
@@ -76,6 +91,10 @@ it("通过聊天里的资料集开关切换，并使用回答中的引用打开�
   expect(source.textContent).toContain("第 4–5 行");
   expect(source.querySelector("pre")?.textContent).toBe(excerpt);
   expect(source.querySelector("b")).toBeNull();
+  const [, pdf, wordParagraph, wordTable] = root.querySelectorAll<HTMLDetailsElement>("article details");
+  expect(pdf.textContent).toContain("第 2 页");
+  expect(wordParagraph.textContent).toContain("配套服务 · 正文第 2 段");
+  expect(wordTable.textContent).toContain("配套服务 · 表 1 / 行 1 / 单元格 1–2");
   source.querySelector("button")!.click();
   await vi.waitFor(() => expect(source.textContent).toContain("原文件当前无法打开"));
   expect(receive).toHaveBeenCalledWith("document_collection_open_citation", { replyId: 7, citationId: 1 });

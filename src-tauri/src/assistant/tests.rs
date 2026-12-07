@@ -1368,7 +1368,9 @@ async fn document_collection_question_cites_the_original_passage_and_opens_the_c
 #[cfg(unix)]
 #[tokio::test]
 async fn document_collection_uses_chinese_keywords_across_files_and_respects_the_chat_toggle() {
-    use crate::assistant::document_collection::{CollectionRoot, Snapshot};
+    use crate::assistant::document_collection::{
+        test_fixtures::word_fixture, CollectionRoot, Snapshot,
+    };
     use std::{fs, os::unix::fs::symlink};
 
     let directory = tempfile::tempdir().unwrap();
@@ -1377,6 +1379,19 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
     let flight = "我的航班计划 11:20 落地。";
     let hotel = "本订单的酒店入住时间为 15:00。";
     let conflict = "另一份确认单写着 16:00 入住。";
+    let pdf_evidence = "FL26 arrives at 11:20.";
+    let word_paragraph = "M31 lounge & Wi-Fi";
+    let word_row = "早餐 | 07:00–10:00";
+    let word_body = r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>配套服务</w:t></w:r></w:p>
+        <w:p><w:r><w:t>M31</w:t></w:r><w:r><w:t xml:space="preserve"> lounge &amp; Wi-Fi</w:t></w:r></w:p>
+        <w:tbl><w:tr><w:tc><w:p><w:r><w:t>早餐</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>07:00–10:00</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+    fs::write(materials.join("services.docx"), word_fixture(word_body)).unwrap();
+    fs::write(
+        materials.join("ticket.pdf"),
+        include_bytes!("fixtures/collection-text-and-image.pdf"),
+    )
+    .unwrap();
     fs::write(materials.join("flight.txt"), format!("行程\n\n{flight}\n")).unwrap();
     fs::write(
         materials.join("hotel.markdown"),
@@ -1412,7 +1427,7 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
             json!({"tool_calls":[{
                 "index":0,"id":"collection-search","type":"function",
                 "function":{"name":"search_document_collection","arguments":
-                    json!({"queries":["落地","入住","OUTSIDE_TAG"]}).to_string()}
+                    json!({"queries":["落地","入住","FL26","M31","早餐","OUTSIDE_TAG"]}).to_string()}
             }]}),
             "tool_calls",
         );
@@ -1431,11 +1446,40 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
                 .unwrap()
         };
         assert!(!results.to_string().contains("OUTSIDE_TAG"));
+        let pdf_hit = hits.iter().find(|hit| hit["relativePath"] == "ticket.pdf");
+        let Some(pdf_hit) = pdf_hit else {
+            // Send a valid terminal response so a failing assertion cannot leave the model client waiting.
+            reply(socket, json!({"content":"PDF 没有返回证据。"}), "stop");
+            panic!("PDF text was absent from the model's search results");
+        };
+        assert_eq!(pdf_hit["location"], json!({"kind":"pdfPage","page":2}));
+        let word_hits = hits
+            .iter()
+            .filter(|hit| hit["relativePath"] == "services.docx")
+            .collect::<Vec<_>>();
+        assert_eq!(word_hits.len(), 2);
+        assert_eq!(
+            word_hits
+                .iter()
+                .find(|hit| hit["excerpt"] == word_paragraph)
+                .unwrap()["location"],
+            json!({"kind":"wordParagraph","heading":"配套服务","paragraph":2}),
+        );
+        assert_eq!(
+            word_hits
+                .iter()
+                .find(|hit| hit["excerpt"] == word_row)
+                .unwrap()["location"],
+            json!({"kind":"wordTableRow","heading":"配套服务","parentCells":[],"table":1,"row":1,"startCell":1,"endCell":2}),
+        );
         let answer = format!(
-            "11:20 落地。{} 入住时间存在冲突。{} {}",
+            "11:20 落地。{} {} 入住时间存在冲突。{} {} M31 休息室和早餐信息见资料。{} {}",
             cite(flight),
+            cite(pdf_evidence),
             cite(hotel),
-            cite(conflict)
+            cite(conflict),
+            cite(word_paragraph),
+            cite(word_row)
         );
         reply(socket, json!({"content":answer}), "stop");
 
@@ -1517,7 +1561,7 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
             .as_array()
             .unwrap()
             .len(),
-        3
+        6
     );
     assert!(snapshot["messages"][5]["documentCitations"].is_null());
     assert_eq!(snapshot["messages"][7]["text"], "资料里没有找到退房时间。");

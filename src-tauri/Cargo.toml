@@ -35,6 +35,10 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "str
 tokio = { version = "1", features = ["macros", "time", "sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tempfile = "3"
+cfb = "0.14"
+percent-encoding = "2"
+quick-xml = "0.39"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
 rustix = { version = "1", features = ["fs"] }
 tauri-plugin-dialog = "2"
@@ -47,7 +51,8 @@ core-graphics = { version = "0.25", features = ["elcapitan"] }
 libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSPasteboard", "NSRunningApplication", "NSWorkspace", "libc"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSString"] }
+objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["PDFDocument", "PDFPage"] }
 security-framework = "3"
 
 [patch.crates-io]

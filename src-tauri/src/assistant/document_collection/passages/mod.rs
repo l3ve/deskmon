@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::{io::Read, path::Path};
 
+mod docx;
+#[cfg(target_os = "macos")]
+mod pdf;
+
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const PASSAGE_BYTES: usize = 1600;
 
@@ -11,11 +15,49 @@ const PASSAGE_BYTES: usize = 1600;
     rename_all_fields = "camelCase"
 )]
 pub(in crate::assistant) enum Location {
+    PdfPage {
+        page: usize,
+    },
+    WordParagraph {
+        heading: Option<String>,
+        paragraph: usize,
+    },
+    WordTableRow {
+        heading: Option<String>,
+        parent_cells: Vec<TableCell>,
+        table: usize,
+        row: usize,
+        start_cell: usize,
+        end_cell: usize,
+    },
     Lines {
         heading: Option<String>,
         start_line: usize,
         end_line: usize,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(in crate::assistant) struct TableCell {
+    table: usize,
+    row: usize,
+    cell: usize,
+}
+
+impl Location {
+    pub(super) fn heading(&self) -> Option<&str> {
+        match self {
+            Self::Lines { heading, .. }
+            | Self::WordParagraph { heading, .. }
+            | Self::WordTableRow { heading, .. } => heading.as_deref(),
+            Self::PdfPage { .. } => None,
+        }
+    }
+}
+
+pub(super) struct Parsed {
+    pub(super) passages: Vec<Passage>,
+    pub(super) missing: Option<String>,
 }
 
 pub(super) struct Passage {
@@ -26,6 +68,9 @@ pub(super) struct Passage {
 enum Format {
     Markdown,
     Text,
+    Pdf,
+    Docx,
+    LegacyWord,
 }
 
 fn format(path: &Path) -> Option<Format> {
@@ -33,6 +78,9 @@ fn format(path: &Path) -> Option<Format> {
     match extension.as_str() {
         "md" | "markdown" => Some(Format::Markdown),
         "txt" => Some(Format::Text),
+        "pdf" => Some(Format::Pdf),
+        "docx" => Some(Format::Docx),
+        "doc" => Some(Format::LegacyWord),
         _ => None,
     }
 }
@@ -41,8 +89,11 @@ pub(super) fn supports(path: &Path) -> bool {
     format(path).is_some()
 }
 
-pub(super) fn parse(path: &Path, reader: impl Read) -> Result<Vec<Passage>, String> {
+pub(super) fn parse(path: &Path, reader: impl Read) -> Result<Parsed, String> {
     let format = format(path).ok_or("暂不支持该文件格式")?;
+    if matches!(format, Format::LegacyWord) {
+        return Err("暂不支持旧版 Word（.doc）格式".into());
+    }
     let mut bytes = Vec::new();
     reader
         .take(MAX_FILE_BYTES + 1)
@@ -51,13 +102,44 @@ pub(super) fn parse(path: &Path, reader: impl Read) -> Result<Vec<Passage>, Stri
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("文件超过 16 MiB".into());
     }
+    if matches!(format, Format::Pdf) {
+        #[cfg(target_os = "macos")]
+        return pdf::parse(&bytes);
+        #[cfg(not(target_os = "macos"))]
+        return Err("当前系统不支持提取 PDF 文字".into());
+    }
+    if matches!(format, Format::Docx) {
+        return docx::parse(&bytes);
+    }
     let text = std::str::from_utf8(&bytes).map_err(|_| "文件不是有效的 UTF-8")?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let passages = split_passages(text, matches!(format, Format::Markdown));
     if passages.is_empty() {
         return Err("没有可检索的文字".into());
     }
-    Ok(passages)
+    Ok(Parsed {
+        passages,
+        missing: None,
+    })
+}
+
+fn append_located_text(result: &mut Vec<Passage>, location: Location, text: &str) {
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let mut end = rest.floor_char_boundary(PASSAGE_BYTES);
+        if end < rest.len() {
+            if let Some(boundary) = rest[..end].rfind(char::is_whitespace) {
+                if boundary >= PASSAGE_BYTES / 2 {
+                    end = boundary;
+                }
+            }
+        }
+        result.push(Passage {
+            location: location.clone(),
+            excerpt: rest[..end].trim_end().to_owned(),
+        });
+        rest = rest[end..].trim_start();
+    }
 }
 
 #[derive(Default)]

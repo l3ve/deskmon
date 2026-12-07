@@ -11,22 +11,61 @@ export interface DocumentCollectionStatus {
   error: string | null;
   files: {
     readableCount: number;
-    issues: { relativePath: string; reason: string }[];
+    issues: { relativePath: string; kind: "partial" | "failed"; reason: string }[];
   };
 }
 
-interface LineLocation {
-  kind: "lines";
-  heading: string | null;
-  startLine: number;
-  endLine: number;
+interface TableCell {
+  table: number;
+  row: number;
+  cell: number;
 }
+
+type DocumentLocation =
+  | { kind: "lines"; heading: string | null; startLine: number; endLine: number }
+  | { kind: "pdfPage"; page: number }
+  | { kind: "wordParagraph"; heading: string | null; paragraph: number }
+  | {
+    kind: "wordTableRow";
+    heading: string | null;
+    parentCells: TableCell[];
+    table: number;
+    row: number;
+    startCell: number;
+    endCell: number;
+  };
 
 export interface DocumentCitation {
   id: number;
   relativePath: string;
-  location: LineLocation;
+  location: DocumentLocation;
   excerpt: string;
+}
+
+function locationLabel(location: DocumentLocation): string {
+  const labels: string[] = [];
+  if ("heading" in location && location.heading) labels.push(location.heading);
+  switch (location.kind) {
+    case "lines": {
+      const { startLine, endLine } = location;
+      labels.push(startLine === endLine ? `第 ${startLine} 行` : `第 ${startLine}–${endLine} 行`);
+      break;
+    }
+    case "pdfPage":
+      labels.push(`第 ${location.page} 页`);
+      break;
+    case "wordParagraph":
+      labels.push(`正文第 ${location.paragraph} 段`);
+      break;
+    case "wordTableRow": {
+      const { table, row, startCell, endCell, parentCells } = location;
+      const cells = startCell === endCell ? String(startCell) : `${startCell}–${endCell}`;
+      labels.push([...parentCells.map(parent => `表 ${parent.table} / 行 ${parent.row} / 单元格 ${parent.cell}`),
+        `表 ${table} / 行 ${row} / 单元格 ${cells}`].join(" / "));
+      break;
+    }
+  }
+  return labels.join(" · ");
 }
 
 export function getDocumentCollectionStatus(): Promise<DocumentCollectionStatus> {
@@ -53,9 +92,7 @@ export function renderDocumentCitations(
     const name = citation.relativePath.slice(citation.relativePath.lastIndexOf("/") + 1);
     summary.textContent = `[资料${citation.id}] · ${name}`;
     const meta = doc.createElement("p");
-    const { heading, startLine, endLine } = citation.location;
-    const lineLabel = startLine === endLine ? `第 ${startLine} 行` : `第 ${startLine}–${endLine} 行`;
-    meta.textContent = [citation.relativePath, heading, lineLabel].filter(Boolean).join(" · ");
+    meta.textContent = [citation.relativePath, locationLabel(citation.location)].join(" · ");
 
     const excerpt = doc.createElement("pre");
     excerpt.textContent = citation.excerpt;

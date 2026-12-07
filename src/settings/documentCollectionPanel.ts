@@ -57,10 +57,16 @@ export class DocumentCollectionPanel {
       this.status = status;
       const issues = status.files.issues;
       this.issues.hidden = !issues.length;
-      this.issueSummary.textContent = `${issues.length} 项读取失败`;
+      const partialCount = issues.filter(issue => issue.kind === "partial").length;
+      const failureCount = issues.length - partialCount;
+      const result = [];
+      if (partialCount) result.push(`${partialCount} 项部分可读`);
+      if (failureCount) result.push(`${failureCount} 项读取失败`);
+      this.issueSummary.textContent = result.join("，");
       const items = document.createDocumentFragment();
       for (const issue of issues) {
-        items.append(element("li", "", `${issue.relativePath} · ${issue.reason}`));
+        const label = issue.kind === "partial" ? "部分可读" : "读取失败";
+        items.append(element("li", "", `${issue.relativePath} · ${label} · ${issue.reason}`));
       }
       this.issueList.replaceChildren(items);
     } catch (error) {

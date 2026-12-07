@@ -33,6 +33,14 @@ pub(super) struct FileSummary {
 struct FileIssue {
     relative_path: String,
     reason: String,
+    kind: FileIssueKind,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum FileIssueKind {
+    Partial,
+    Failed,
 }
 
 #[derive(Clone)]
@@ -63,7 +71,8 @@ impl Snapshot {
             .execute_batch(
                 "CREATE TABLE files (
                     relative_path TEXT PRIMARY KEY NOT NULL,
-                    failure TEXT
+                    failure TEXT,
+                    missing TEXT
                  );
                  CREATE TABLE passages (
                     id INTEGER PRIMARY KEY,
@@ -82,18 +91,26 @@ impl Snapshot {
                 .map_err(|error| format!("无法打开：{error}"))
                 .and_then(|file| passages::parse(path, file));
             match parsed {
-                Ok(passages) => {
-                    insert_file(&transaction, &relative, None)?;
-                    for passage in passages {
+                Ok(parsed) => {
+                    insert_file(&transaction, &relative, None, parsed.missing.as_deref())?;
+                    for passage in parsed.passages {
                         insert_passage(&transaction, &relative, passage)?;
                     }
                     files.readable_count += 1;
+                    if let Some(reason) = parsed.missing {
+                        files.issues.push(FileIssue {
+                            relative_path: relative.into_owned(),
+                            reason,
+                            kind: FileIssueKind::Partial,
+                        });
+                    }
                 }
                 Err(reason) => {
-                    insert_file(&transaction, &relative, Some(&reason))?;
+                    insert_file(&transaction, &relative, Some(&reason), None)?;
                     files.issues.push(FileIssue {
                         relative_path: relative.into_owned(),
                         reason,
+                        kind: FileIssueKind::Failed,
                     });
                 }
             }
@@ -194,11 +211,12 @@ fn insert_file(
     transaction: &Transaction<'_>,
     relative: &str,
     failure: Option<&str>,
+    missing: Option<&str>,
 ) -> Result<(), String> {
     transaction
         .execute(
-            "INSERT INTO files VALUES (?1, ?2)",
-            params![relative, failure],
+            "INSERT INTO files VALUES (?1, ?2, ?3)",
+            params![relative, failure, missing],
         )
         .map_err(index_error)?;
     Ok(())
@@ -211,8 +229,7 @@ fn insert_passage(
 ) -> Result<(), String> {
     let location = serde_json::to_string(&passage.location).map_err(index_error)?;
     let mut searchable_terms = terms(&passage.excerpt, true);
-    let passages::Location::Lines { heading, .. } = &passage.location;
-    if let Some(heading) = heading {
+    if let Some(heading) = passage.location.heading() {
         searchable_terms.extend(terms(heading, true));
     }
     let name = PathBuf::from(relative);

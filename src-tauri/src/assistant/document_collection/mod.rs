@@ -14,3 +14,8 @@ pub(crate) use runtime::Runtime;
 pub(super) use turn::{
     definition, remove_tool_history, resolve_markers, Citation, Turn, GUIDANCE, TOOL_NAME,
 };
+
+#[cfg(test)]
+pub(in crate::assistant) mod test_fixtures;
+#[cfg(all(test, target_os = "macos"))]
+mod tests;
