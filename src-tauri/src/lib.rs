@@ -73,6 +73,8 @@ pub fn run() {
             assistant::document_collection::desktop::document_collection_chat_state,
             assistant::document_collection::desktop::document_collection_status,
             assistant::document_collection::desktop::document_collection_download_model,
+            assistant::document_collection::desktop::document_collection_retry_semantic_index,
+            assistant::document_collection::desktop::document_collection_set_semantic_enabled,
             assistant::document_collection::desktop::document_collection_choose_directory,
             assistant::document_collection::desktop::document_collection_remove_directory,
             assistant::document_collection::desktop::document_collection_set_default,

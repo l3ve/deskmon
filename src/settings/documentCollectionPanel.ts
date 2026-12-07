@@ -5,7 +5,9 @@ import {
   downloadDocumentCollectionModel,
   getDocumentCollectionStatus,
   removeDocumentCollectionDirectory,
+  retryDocumentCollectionSemanticIndex,
   setDocumentCollectionDefault,
+  setDocumentCollectionSemanticEnabled,
   type DocumentCollectionStatus,
 } from "../documentCollectionClient";
 import { element } from "./dom";
@@ -26,7 +28,10 @@ export class DocumentCollectionPanel {
   private readonly issueSummary = element("summary", "");
   private readonly issueList = element("ul", "");
   private readonly model = element("div", "settings-document-model");
+  private readonly semanticEnabled = element("input", "");
+  private readonly semanticLabel = element("label", "settings-document-default");
   private readonly modelStatus = element("p", "cli-tool-feedback");
+  private readonly retryIndex = element("button", "ghost-button", "重试建立索引");
   private readonly downloadModel = element("button", "ghost-button", "下载模型");
   readonly element = element("section", "settings-assistant-form");
 
@@ -44,14 +49,22 @@ export class DocumentCollectionPanel {
     this.progress.setAttribute("role", "status");
     this.issues.append(this.issueSummary, this.issueList);
     this.downloadModel.type = "button";
+    this.retryIndex.type = "button";
+    this.semanticEnabled.type = "checkbox";
+    this.semanticLabel.append(this.semanticEnabled, "启用语义检索");
     this.modelStatus.setAttribute("role", "status");
     const modelActions = element("div", "screenshot-directory-actions");
-    modelActions.append(this.downloadModel);
-    this.model.append(element("h4", "field-label", "语义检索"), this.modelStatus, modelActions);
+    modelActions.append(this.downloadModel, this.retryIndex);
+    this.model.append(element("h4", "field-label", "语义检索"), this.semanticLabel, this.modelStatus, modelActions);
     this.element.append(title, description, this.directory, actions, defaultLabel, this.progress, this.issues, this.model);
     this.choose.addEventListener("click", () => void this.change(chooseDocumentCollectionDirectory));
     this.remove.addEventListener("click", () => void this.change(removeDocumentCollectionDirectory));
     this.downloadModel.addEventListener("click", () => void this.change(downloadDocumentCollectionModel));
+    this.retryIndex.addEventListener("click", () => void this.change(retryDocumentCollectionSemanticIndex));
+    this.semanticEnabled.addEventListener("change", () => {
+      const enabled = this.semanticEnabled.checked;
+      void this.change(() => setDocumentCollectionSemanticEnabled(enabled));
+    });
     this.defaultEnabled.addEventListener("change", () => {
       const enabled = this.defaultEnabled.checked;
       void this.change(() => setDocumentCollectionDefault(enabled));
@@ -134,7 +147,14 @@ export class DocumentCollectionPanel {
   }
 
   private renderModel(): void {
-    const model = this.status?.semanticModel;
+    const status = this.status;
+    const model = status?.semanticModel;
+    const index = status?.semanticIndex;
+    this.semanticLabel.hidden = model?.kind !== "ready";
+    this.semanticEnabled.checked = status?.semanticEnabled ?? false;
+    this.semanticEnabled.disabled = this.busy;
+    this.retryIndex.hidden = model?.kind !== "ready" || index?.kind !== "failed";
+    this.retryIndex.disabled = this.busy;
     this.model.hidden = !model;
     if (!model) return;
     let message: string;
@@ -151,7 +171,15 @@ export class DocumentCollectionPanel {
         message = `正在下载本地模型 ${Math.floor((100 * model.downloadedBytes) / model.totalBytes)}%`;
         break;
       case "ready":
-        message = "本地模型已就绪";
+        if (index?.kind === "building") {
+          message = `正在建立语义索引 ${index.completed}/${index.total}`;
+        } else if (index?.kind === "ready") {
+          message = "语义索引已就绪";
+        } else if (index?.kind === "failed") {
+          message = index.error;
+        } else {
+          message = status?.directory ? "正在准备语义索引" : "本地模型已就绪";
+        }
         break;
       case "incompatible":
         message = model.error;
@@ -163,7 +191,7 @@ export class DocumentCollectionPanel {
         break;
     }
     this.modelStatus.textContent = message;
-    this.modelStatus.classList.toggle("error", model.kind === "failed" || model.kind === "incompatible");
+    this.modelStatus.classList.toggle("error", model.kind === "failed" || model.kind === "incompatible" || index?.kind === "failed");
     this.downloadModel.textContent = action;
     this.downloadModel.hidden = !action;
     this.downloadModel.disabled = this.busy;

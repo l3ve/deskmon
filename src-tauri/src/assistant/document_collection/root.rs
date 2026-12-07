@@ -24,6 +24,7 @@ const FILE: OFlags = OFlags::RDONLY
 pub(crate) struct Preferences {
     pub(super) root: Option<CollectionRoot>,
     pub(super) enabled_by_default: bool,
+    pub(super) semantic_enabled: bool,
 }
 
 impl Default for Preferences {
@@ -31,6 +32,7 @@ impl Default for Preferences {
         Self {
             root: None,
             enabled_by_default: true,
+            semantic_enabled: true,
         }
     }
 }
@@ -38,6 +40,14 @@ impl Default for Preferences {
 impl Preferences {
     pub(crate) fn enabled_by_default(&self) -> bool {
         self.enabled_by_default
+    }
+
+    pub(super) fn semantic_enabled(&self) -> bool {
+        self.semantic_enabled
+    }
+
+    pub(super) fn set_semantic_enabled(&mut self, enabled: bool) {
+        self.semantic_enabled = enabled;
     }
 }
 

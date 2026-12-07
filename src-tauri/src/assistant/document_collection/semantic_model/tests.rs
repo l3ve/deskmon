@@ -117,7 +117,7 @@ async fn settings_download_and_restart_replace_a_damaged_installation() {
         .await;
     let status = serde_json::to_value(runtime.status().unwrap()).unwrap();
     assert_eq!(status["semanticModel"]["kind"], "ready", "{status}");
-    let version = model.encoder().unwrap().unwrap().version();
+    let version = model.encoder().unwrap().unwrap().version().to_owned();
 
     let restarted = Runtime::default();
     restarted.semantic_model().restore(Ok(app_data.path()));

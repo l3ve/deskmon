@@ -26,13 +26,23 @@ async fn an_automatic_update_keeps_the_turns_original_evidence_until_the_next_tu
     let worker = thread::spawn({
         let runtime = runtime.clone();
         move || {
-            let pause = std::cell::Cell::new(true);
-            runtime.watch(refresh, &app_data, || {
-                let status = serde_json::to_value(runtime.status().unwrap()).unwrap();
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Mutex,
+            };
+            let pause = AtomicBool::new(true);
+            let waiting = Mutex::new(waiting);
+            let observed = runtime.clone();
+            runtime.watch(refresh, &app_data, move || {
+                let status = serde_json::to_value(observed.status().unwrap()).unwrap();
                 let block = status["usable"] == true && status["updating"] == true;
                 changed.send(status).unwrap();
-                if block && pause.replace(false) {
-                    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+                if block && pause.swap(false, Ordering::Relaxed) {
+                    waiting
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
                 }
             });
         }
@@ -193,10 +203,9 @@ fn run_watch(
     let runtime = runtime.clone();
     let (events, updates) = mpsc::channel();
     let worker = thread::spawn(move || {
-        runtime.watch(refresh, &app_data, || {
-            events
-                .send(serde_json::to_value(runtime.status().unwrap()).unwrap())
-                .unwrap();
+        let observed = runtime.clone();
+        runtime.watch(refresh, &app_data, move || {
+            let _ = events.send(serde_json::to_value(observed.status().unwrap()).unwrap());
         });
     });
     (updates, worker)
@@ -340,4 +349,283 @@ fn collection_reports_missing_ranges_and_keeps_readable_evidence_from_other_file
     assert!(evidence
         .iter()
         .all(|hit| !hit.excerpt.contains("INCOMPLETE")));
+}
+
+#[tokio::test]
+async fn semantic_evidence_is_available_to_prefetch_and_followup_with_exact_matches_first() {
+    use super::semantic_model::{Embedding, EmbeddingModel};
+    use serde_json::json;
+
+    struct FixtureModel;
+
+    impl EmbeddingModel for FixtureModel {
+        fn version(&self) -> &'static str {
+            "evidence-fixture"
+        }
+
+        fn encode_query(&self, _: &str) -> Result<Embedding, String> {
+            let mut vector = [0.0; 512];
+            vector[0] = 1.0;
+            Ok(vector)
+        }
+
+        fn encode_passages(&self, passages: &[&str]) -> Result<Vec<Embedding>, String> {
+            Ok(passages
+                .iter()
+                .map(|passage| {
+                    let mut vector = [0.0; 512];
+                    vector[usize::from(!passage.contains("bags"))] = 1.0;
+                    vector
+                })
+                .collect())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let materials = directory.path().join("materials");
+    fs::create_dir(&materials).unwrap();
+    fs::write(
+        materials.join("welcome.txt"),
+        "The front desk stores bags until check-in.",
+    )
+    .unwrap();
+    fs::write(materials.join("gateway.txt"), "ERR-42 清除缓存后重试。").unwrap();
+    fs::write(
+        materials.join("gateway-extra.txt"),
+        "ERR-420 联系值班工程师。",
+    )
+    .unwrap();
+    fs::write(
+        materials.join("退款.txt"),
+        "已出票价款遵循航空公司改签条款。",
+    )
+    .unwrap();
+    fs::write(materials.join("预订退款.txt"), "未出票价款按原渠道退回。").unwrap();
+
+    let runtime = Arc::new(Runtime::default());
+    let (updates, watcher) = run_watch(
+        &runtime,
+        Preferences {
+            root: Some(CollectionRoot::select(&materials).unwrap()),
+            ..Preferences::default()
+        },
+        directory.path().join("app-data"),
+    );
+    wait_for(&updates, ready);
+    let question = "能在入住前寄存行李吗";
+    let mut keyword_turn = Turn::new(runtime.snapshot().unwrap().unwrap());
+    assert!(keyword_turn.prefetch(question, 10_000, 1).await.is_none());
+
+    runtime
+        .semantic_model()
+        .install_fixture(Arc::new(FixtureModel));
+    let (events, semantic) = mpsc::channel();
+    let observed = runtime.clone();
+    runtime
+        .schedule_semantic(false, move || {
+            events
+                .send(serde_json::to_value(observed.status().unwrap()).unwrap())
+                .unwrap();
+        })
+        .unwrap();
+    wait_for(&semantic, |status| {
+        status["semanticIndex"]["kind"] == "ready"
+    });
+
+    let mut hybrid_turn = Turn::new(runtime.snapshot().unwrap().unwrap());
+    let (_, result) = hybrid_turn.prefetch(question, 10_000, 2).await.unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["evidence"][0]["relativePath"], "welcome.txt");
+    assert_eq!(
+        serde_json::to_value(&hybrid_turn.into_citations().unwrap()[0]).unwrap()["excerpt"],
+        "The front desk stores bags until check-in."
+    );
+
+    for (query, expected) in [
+        (question, "welcome.txt"),
+        ("错误码ERR-42怎么处理", "gateway.txt"),
+        ("gateway-extra.txt里写了什么", "gateway-extra.txt"),
+        ("预订退款.txt里的退款政策是什么", "预订退款.txt"),
+    ] {
+        let mut turn = Turn::new(runtime.snapshot().unwrap().unwrap());
+        let result = turn
+            .search(&json!({"queries": [query]}).to_string(), 10_000)
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["evidence"][0]["relativePath"], expected, "{query}");
+    }
+    assert!(keyword_turn.prefetch(question, 10_000, 3).await.is_none());
+    runtime.reconfigure(Preferences::default(), false).unwrap();
+    watcher.join().unwrap();
+}
+
+#[tokio::test]
+async fn keyword_revision_publishes_while_vectors_build_and_old_turns_keep_their_citations() {
+    use super::semantic_model::{Embedding, EmbeddingModel};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    struct PausedModel {
+        encoded: mpsc::Sender<String>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl EmbeddingModel for PausedModel {
+        fn version(&self) -> &str {
+            "revision-fixture"
+        }
+
+        fn encode_query(&self, _: &str) -> Result<Embedding, String> {
+            let mut vector = [0.0; 512];
+            vector[0] = 1.0;
+            Ok(vector)
+        }
+
+        fn encode_passages(&self, passages: &[&str]) -> Result<Vec<Embedding>, String> {
+            passages
+                .iter()
+                .map(|passage| {
+                    if passage.contains("Revised") {
+                        self.resume
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))
+                            .map_err(|err| err.to_string())?;
+                    }
+                    self.encoded.send((*passage).to_owned()).unwrap();
+                    let mut vector = [0.0; 512];
+                    vector[usize::from(!passage.contains("bags"))] = 1.0;
+                    Ok(vector)
+                })
+                .collect()
+        }
+    }
+
+    async fn paths(turn: &mut Turn, query: &str) -> Vec<String> {
+        let content = turn
+            .search(&json!({"queries": [query]}).to_string(), 10_000)
+            .await
+            .unwrap();
+        serde_json::from_str::<Value>(&content).unwrap()["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["relativePath"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let materials = directory.path().join("materials");
+    let alternate = directory.path().join("alternate");
+    let app_data = directory.path().join("app-data");
+    fs::create_dir(&materials).unwrap();
+    fs::create_dir(&alternate).unwrap();
+    let hotel = materials.join("hotel.md");
+    fs::write(&hotel, "ZK42 Original policy stores bags at reception.").unwrap();
+    fs::write(
+        materials.join("breakfast.txt"),
+        "Breakfast is served at seven.",
+    )
+    .unwrap();
+    fs::write(
+        alternate.join("other.txt"),
+        "Visitors may store bags in lockers.",
+    )
+    .unwrap();
+    let settings = Preferences {
+        root: Some(CollectionRoot::select(&materials).unwrap()),
+        ..Preferences::default()
+    };
+    let (encoded, encoded_passages) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let encoder = Arc::new(PausedModel {
+        encoded,
+        resume: Mutex::new(paused),
+    });
+    let runtime = Arc::new(Runtime::default());
+    runtime.semantic_model().install_fixture(encoder.clone());
+    let (updates, watcher) = run_watch(&runtime, settings.clone(), app_data.clone());
+    let semantic_ready =
+        |status: &Value| ready(status) && status["semanticIndex"]["kind"] == "ready";
+    wait_for(&updates, semantic_ready);
+    assert_eq!(encoded_passages.try_iter().count(), 2);
+
+    let question = "能在入住前寄存行李吗";
+    let mut old_turn = Turn::new(runtime.snapshot().unwrap().unwrap());
+    fs::write(&hotel, "ZK42 Revised policy keeps bags in a locked room.").unwrap();
+    wait_for(&updates, |status| {
+        ready(status) && status["semanticIndex"]["kind"] == "building"
+    });
+    let mut keyword_turn = Turn::new(runtime.snapshot().unwrap().unwrap());
+    assert!(paths(&mut keyword_turn, question).await.is_empty());
+    assert_eq!(
+        excerpt(&mut keyword_turn).await,
+        "ZK42 Revised policy keeps bags in a locked room."
+    );
+    assert_eq!(paths(&mut old_turn, question).await[0], "hotel.md");
+    let cited = old_turn.into_citations().unwrap();
+    assert_eq!(
+        serde_json::to_value(&cited[0]).unwrap()["excerpt"],
+        "ZK42 Original policy stores bags at reception."
+    );
+    resume.send(()).unwrap();
+    wait_for(&updates, semantic_ready);
+    assert_eq!(
+        encoded_passages.try_iter().collect::<Vec<_>>(),
+        ["ZK42 Revised policy keeps bags in a locked room."]
+    );
+
+    let mut enabled_turn = Turn::new(runtime.snapshot().unwrap().unwrap());
+    runtime.set_semantic_enabled(false).unwrap();
+    let mut disabled_turn = Turn::new(runtime.snapshot().unwrap().unwrap());
+    assert_eq!(paths(&mut enabled_turn, question).await[0], "hotel.md");
+    assert!(paths(&mut disabled_turn, question).await.is_empty());
+    runtime.reconfigure(Preferences::default(), false).unwrap();
+    watcher.join().unwrap();
+
+    let mut settings = settings;
+    settings.set_semantic_enabled(false);
+    let stored = serde_json::to_value(settings).unwrap();
+    assert_eq!(stored["semanticEnabled"], json!(false));
+    let settings: Preferences = serde_json::from_value(stored).unwrap();
+    let restarted = Arc::new(Runtime::default());
+    restarted.semantic_model().install_fixture(encoder);
+    let (updates, watcher) = run_watch(&restarted, settings, app_data.clone());
+    wait_for(&updates, semantic_ready);
+    let mut disabled_turn = Turn::new(restarted.snapshot().unwrap().unwrap());
+    assert!(paths(&mut disabled_turn, question).await.is_empty());
+
+    restarted.set_semantic_enabled(true).unwrap();
+    let mut reenabled_turn = Turn::new(restarted.snapshot().unwrap().unwrap());
+    assert_eq!(paths(&mut reenabled_turn, question).await[0], "hotel.md");
+    assert!(encoded_passages.try_recv().is_err());
+
+    fs::remove_file(hotel).unwrap();
+    wait_for(&updates, |status| {
+        semantic_ready(status) && status["files"]["readableCount"] == 1
+    });
+    let mut after_delete = Turn::new(restarted.snapshot().unwrap().unwrap());
+    assert_eq!(paths(&mut after_delete, question).await, ["breakfast.txt"]);
+    assert_eq!(
+        serde_json::to_value(&reenabled_turn.into_citations().unwrap()[0]).unwrap()["excerpt"],
+        "ZK42 Revised policy keeps bags in a locked room."
+    );
+
+    let (updates, alternate_watcher) = run_watch(
+        &restarted,
+        Preferences {
+            root: Some(CollectionRoot::select(&alternate).unwrap()),
+            ..Preferences::default()
+        },
+        app_data,
+    );
+    wait_for(&updates, semantic_ready);
+    let mut after_switch = Turn::new(restarted.snapshot().unwrap().unwrap());
+    assert_eq!(paths(&mut after_switch, question).await, ["other.txt"]);
+    restarted
+        .reconfigure(Preferences::default(), false)
+        .unwrap();
+    watcher.join().unwrap();
+    alternate_watcher.join().unwrap();
 }

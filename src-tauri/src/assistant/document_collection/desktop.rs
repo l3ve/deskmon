@@ -43,6 +43,14 @@ pub(crate) fn initialize(app: &AppHandle) -> Result<(), String> {
 
 fn semantic_model_changed(app: &AppHandle) {
     let _ = app.emit(STATE_EVENT, ());
+    let _ = schedule_semantic(app, false);
+}
+
+fn schedule_semantic(app: &AppHandle, retry: bool) -> Result<(), String> {
+    let notifier = app.clone();
+    app.state::<Runtime>().schedule_semantic(retry, move || {
+        let _ = notifier.emit(STATE_EVENT, ());
+    })
 }
 
 fn reconfigure(
@@ -62,9 +70,12 @@ fn reconfigure(
             .spawn(move || {
                 let runtime = worker_app.state::<Runtime>();
                 match worker_app.path().app_data_dir() {
-                    Ok(data) => runtime.watch(worker_refresh, &data, || {
-                        let _ = worker_app.emit(STATE_EVENT, ());
-                    }),
+                    Ok(data) => {
+                        let notifier = worker_app.clone();
+                        runtime.watch(worker_refresh, &data, move || {
+                            let _ = notifier.emit(STATE_EVENT, ());
+                        });
+                    }
                     Err(_) => {
                         if runtime.fail(
                             &worker_refresh,
@@ -186,6 +197,33 @@ pub(crate) async fn document_collection_set_default(
                 Ok(())
             })?;
         app.state::<Runtime>().set_default(enabled)?;
+        let _ = app.emit(STATE_EVENT, ());
+        Ok(())
+    })
+    .await?
+}
+
+#[tauri::command]
+pub(crate) fn document_collection_retry_semantic_index(
+    window: WebviewWindow,
+) -> Result<(), String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    schedule_semantic(window.app_handle(), true)
+}
+
+#[tauri::command]
+pub(crate) async fn document_collection_set_semantic_enabled(
+    window: WebviewWindow,
+    enabled: bool,
+) -> Result<(), String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    on_main_thread(window.app_handle().clone(), move |app| {
+        app.state::<PreferencesState>()
+            .update_assistant(&app, |settings| {
+                settings.document_collection.set_semantic_enabled(enabled);
+                Ok(())
+            })?;
+        app.state::<Runtime>().set_semantic_enabled(enabled)?;
         let _ = app.emit(STATE_EVENT, ());
         Ok(())
     })

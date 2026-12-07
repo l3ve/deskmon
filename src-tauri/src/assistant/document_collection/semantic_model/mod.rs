@@ -14,8 +14,16 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-#[allow(unused_imports)] // The vector index consumes this interface.
-pub(super) use encoder::{Embedding, Encoder, EMBEDDING_DIM, MAX_BATCH_SIZE};
+pub(super) use encoder::Encoder;
+
+pub(super) const EMBEDDING_DIM: usize = 512;
+pub(super) type Embedding = [f32; EMBEDDING_DIM];
+
+pub(super) trait EmbeddingModel: Send + Sync {
+    fn version(&self) -> &str;
+    fn encode_query(&self, query: &str) -> Result<Embedding, String>;
+    fn encode_passages(&self, passages: &[&str]) -> Result<Vec<Embedding>, String>;
+}
 
 const UNAVAILABLE: &str = "本地模型状态暂不可用";
 
@@ -28,7 +36,7 @@ pub(super) struct Model {
 struct State {
     revision: u64,
     status: Status,
-    encoder: Option<Arc<Encoder>>,
+    encoder: Option<Arc<dyn EmbeddingModel>>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -48,7 +56,7 @@ pub(super) enum Status {
         total_bytes: u64,
     },
     Ready {
-        version: &'static str,
+        version: String,
     },
     Incompatible {
         error: String,
@@ -68,11 +76,11 @@ impl State {
         self.status = status;
     }
 
-    fn ready(&mut self, encoder: Encoder) {
+    fn ready(&mut self, encoder: Arc<dyn EmbeddingModel>) {
         self.set_status(Status::Ready {
-            version: encoder.version(),
+            version: encoder.version().into(),
         });
-        self.encoder = Some(Arc::new(encoder));
+        self.encoder = Some(encoder);
     }
 }
 
@@ -95,7 +103,7 @@ impl Model {
             });
         if let Ok(mut state) = self.state.lock() {
             match outcome {
-                Ok(Some(encoder)) => state.ready(encoder),
+                Ok(Some(encoder)) => state.ready(Arc::new(encoder)),
                 Ok(None) => state.set_status(Status::Missing {
                     total_bytes: cache::TOTAL_BYTES,
                 }),
@@ -104,10 +112,27 @@ impl Model {
         }
     }
 
-    #[allow(dead_code)] // The vector index consumes this interface.
-    pub(super) fn encoder(&self) -> Result<Option<Arc<Encoder>>, String> {
+    pub(super) fn encoder(&self) -> Result<Option<Arc<dyn EmbeddingModel>>, String> {
         let state = self.state.lock().map_err(|_| UNAVAILABLE)?;
         Ok(state.encoder.clone())
+    }
+
+    pub(super) fn with_current<T>(
+        &self,
+        candidate: &Arc<dyn EmbeddingModel>,
+        publish: impl FnOnce() -> T,
+    ) -> Result<Option<T>, String> {
+        let state = self.state.lock().map_err(|_| UNAVAILABLE)?;
+        Ok(state
+            .encoder
+            .as_ref()
+            .filter(|current| Arc::ptr_eq(current, candidate))
+            .map(|_| publish()))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn install_fixture(&self, encoder: Arc<dyn EmbeddingModel>) {
+        self.state.lock().unwrap().ready(encoder);
     }
 
     pub(super) fn begin_download(&self) -> Result<Option<Download>, String> {
@@ -203,7 +228,7 @@ impl Download {
     fn finish(self, result: Result<Encoder, String>, changed: impl Fn()) {
         if let Ok(mut state) = self.model.state.lock() {
             match result {
-                Ok(encoder) => state.ready(encoder),
+                Ok(encoder) => state.ready(Arc::new(encoder)),
                 Err(error) => state.set_status(Status::Failed { error }),
             }
             drop(state);
@@ -225,8 +250,19 @@ impl Encoder {
     fn initialize_runtime() -> Result<(), String> {
         Err("当前系统不支持本地语义模型".into())
     }
+}
 
-    fn version(&self) -> &'static str {
+#[cfg(not(target_os = "macos"))]
+impl EmbeddingModel for Encoder {
+    fn version(&self) -> &str {
         ""
+    }
+
+    fn encode_query(&self, _: &str) -> Result<Embedding, String> {
+        Err("当前系统不支持本地语义模型".into())
+    }
+
+    fn encode_passages(&self, _: &[&str]) -> Result<Vec<Embedding>, String> {
+        Err("当前系统不支持本地语义模型".into())
     }
 }
