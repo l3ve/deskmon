@@ -29,6 +29,7 @@
 - `src-tauri/src/assistant/skills/` 管本地 Skill 登记、目录验证、按轮加载和管理命令。
 - `src-tauri/src/assistant/memory/` 管个性记忆。采集、作用域与检索规则从 `policy.rs` 接入，`store/mod.rs` 拥有计分、删除、撤销与本机原子写入，`store/organization.rs` 管整理提案、作用域快照和恢复，`desktop.rs` 编排模型与管理命令。
 - `src-tauri/src/assistant/tools/bash.rs` 管 Bash 工具参数与授权声明，`platform/bash/` 管 macOS 沙箱和进程生命周期。
+- `src-tauri/src/assistant/document_collection/` 管资料集授权根、文件提取、本地 SQLite/FTS5、后台更新、按轮索引版本和资料引用。
 - `src-tauri/src/assistant/attachments.rs` 管结构化草稿、会话附件引用、元数据预检和发送时读取；`attachment_edit.rs` 管写回附件的冲突和同一授权下重试。
 - `src-tauri/src/model/mod.rs`: AI 对话与截图识别的模型路由、适配器接口及统一消息和工具类型。
 - `src-tauri/src/model/deepseek.rs`: DeepSeek 专属模型、端点、请求字段、图片限制及旧钥匙串标识。
@@ -202,6 +203,7 @@
 - 附件写回把本轮文本快照绑定到原文件和现有写入授权。强行写入仅替换最新版中仍唯一匹配的原文；重新读取复用本次授权；取消后本轮对该路径的写入被拒绝。
 - Skill 登记源目录路径，正文按轮加载。回复完成后在 token 用量后显示本轮成功加载的 Skill 名称。Bash 受限模式按命令批准多目录及联网范围。全局 3 级才使用「完全访问」，持久化确认标记避免旧无效值在升级后生效。
 - Bash 启动共用授权撤销与提交锁。撤销嵌套只读 Bash 授权时，同时撤销覆盖该范围的上层读写授权。
+- 资料集选择单一真实根目录。FSEvents 触发后台同步，SQLite 事务发布一致索引，发送时固定索引版本。资料引用保留当轮用到的原文及位置。
 - 网页搜索工具在统一授权后发送审批所示查询词，每轮最多 7 次实际请求。模型收到摘要和出处，聊天记录只接收搜索查询、标题和链接。见 PRD 020。
 - AI 对话日志由用户在偏好设置主动开启，默认关闭。每个会话独立写入本地 JSONL，记录实际请求及 SSE，API Key 和认证头排除。见 `docs/assistant-trace.md`。
 - AI 对话日志文件名使用 `ai-log-年月日时分-会话标识.jsonl`，取会话首次写日志时的本地时间并固定到会话结束。

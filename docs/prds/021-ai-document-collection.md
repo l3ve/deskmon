@@ -1,6 +1,6 @@
 # PRD 021 · AI 对话资料集
 
-- **状态** 待实现。需求来自 2026-12-05 至 2026-12-07 的资料集讨论。
+- **状态** 已实现。需求来自 2026-12-05 至 2026-12-07 的资料集讨论。 [实现 Issue #44](https://github.com/l3ve/deskmon/issues/44)
 - **创建日期** 2026-12-07。
 - **关联需求** 文件工具授权见 [PRD 013](013-ai-file-tool-permissions.md)，附件见 [PRD 015](015-ai-conversation-attachments.md)，对话上下文见 [PRD 018](018-ai-context-compaction.md)，网页搜索见 [PRD 020](020-ai-web-search.md)。
 
