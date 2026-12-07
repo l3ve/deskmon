@@ -32,10 +32,17 @@ struct State {
 }
 
 impl State {
-    fn invalidate_semantic(&mut self) {
+    fn cancel_semantic_build(&mut self, model: &semantic_model::Model) {
         if let Some(build) = self.semantic_build.take() {
             build.cancel.cancel();
+            if build.upgrade {
+                model.candidate_waiting();
+            }
         }
+    }
+
+    fn invalidate_semantic(&mut self, model: &semantic_model::Model) {
+        self.cancel_semantic_build(model);
         self.semantic_index = SemanticStatus::Waiting;
     }
 
@@ -49,8 +56,11 @@ impl State {
 struct SemanticBuild {
     revision: i64,
     encoder: Arc<dyn semantic_model::EmbeddingModel>,
+    upgrade: bool,
     cancel: CancellationToken,
 }
+
+type SemanticNotifier = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Default, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -109,6 +119,11 @@ enum ChatAvailability {
 const UNAVAILABLE: &str = "资料集状态暂不可用";
 
 impl Runtime {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn with_model(model: semantic_model::Model) -> Self {
+        Self(Arc::default(), model)
+    }
+
     pub(super) fn chat_state(&self) -> Result<ChatState, String> {
         let state = self.0.lock().map_err(|_| UNAVAILABLE)?;
         let availability = if state.updating {
@@ -177,7 +192,7 @@ impl Runtime {
             state.published = None;
         }
         state.preferences = preferences;
-        state.invalidate_semantic();
+        state.invalidate_semantic(self.semantic_model());
         state.error = None;
         state.index_changed();
         state.generation += 1;
@@ -217,68 +232,84 @@ impl Runtime {
         retry: bool,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), String> {
+        self.schedule_semantic_with(retry, Arc::new(changed))
+    }
+
+    fn schedule_semantic_with(&self, retry: bool, changed: SemanticNotifier) -> Result<(), String> {
         let mut state = self.0.lock().map_err(|_| UNAVAILABLE)?;
-        let Some(encoder) = self.semantic_model().encoder()? else {
+        let model = self.semantic_model();
+        let Some(active) = model.encoder()? else {
             return Ok(());
         };
         let Some(snapshot) = state.published.clone() else {
             return Ok(());
         };
-        if snapshot.has_semantic(encoder.version()) {
-            if state.semantic_index != SemanticStatus::Ready {
-                state.invalidate_semantic();
-                state.semantic_index = SemanticStatus::Ready;
-                state.revision += 1;
-                drop(state);
+        let active_matches = snapshot.has_semantic(active.version());
+        let ready_changed = active_matches && state.semantic_index != SemanticStatus::Ready;
+        if ready_changed {
+            state.semantic_index = SemanticStatus::Ready;
+            state.revision += 1;
+        }
+        let reset_failed = retry && matches!(state.semantic_index, SemanticStatus::Failed { .. });
+        if reset_failed {
+            state.semantic_index = SemanticStatus::Waiting;
+            state.revision += 1;
+        }
+        let status_changed = ready_changed || reset_failed;
+        if state.updating || state.semantic_build.is_some() {
+            drop(state);
+            if status_changed {
                 changed();
             }
             return Ok(());
         }
-        if state.updating {
-            if retry && matches!(state.semantic_index, SemanticStatus::Failed { .. }) {
-                state.invalidate_semantic();
-                state.revision += 1;
-                drop(state);
+        // Keep the currently selected model usable on the new document
+        // revision while an explicit model update is waiting to build.
+        let build_active =
+            !active_matches && !matches!(state.semantic_index, SemanticStatus::Failed { .. });
+        let (encoder, upgrade) = if build_active {
+            (active, false)
+        } else if let Some(candidate) = model.candidate()? {
+            (candidate, true)
+        } else {
+            drop(state);
+            if status_changed {
                 changed();
             }
             return Ok(());
-        }
-        if state.semantic_build.as_ref().is_some_and(|build| {
-            build.revision == snapshot.revision() && Arc::ptr_eq(&build.encoder, &encoder)
-        }) && !(retry && matches!(state.semantic_index, SemanticStatus::Failed { .. }))
-        {
-            return Ok(());
-        }
-        state.invalidate_semantic();
+        };
         let build = SemanticBuild {
             revision: snapshot.revision(),
             encoder,
+            upgrade,
             cancel: CancellationToken::new(),
         };
         state.semantic_build = Some(build.clone());
         state.revision += 1;
         drop(state);
 
+        if status_changed {
+            changed();
+        }
         let runtime = self.clone();
         let worker_build = build.clone();
-        let worker_changed = Arc::new(changed);
-        let notify = worker_changed.clone();
+        let notifier = changed.clone();
         if let Err(error) = thread::Builder::new()
             .name("deskmon-document-vectors".into())
-            .spawn(move || runtime.build_semantic(snapshot, worker_build, notify.as_ref()))
+            .spawn(move || runtime.build_semantic(snapshot, worker_build, notifier))
         {
             self.semantic_status(
                 &build,
                 SemanticStatus::Failed {
                     error: format!("无法启动资料集语义索引：{error}"),
                 },
-                worker_changed.as_ref(),
+                &changed,
             );
         }
         Ok(())
     }
 
-    fn build_semantic(&self, snapshot: Snapshot, build: SemanticBuild, changed: &impl Fn()) {
+    fn build_semantic(&self, snapshot: Snapshot, build: SemanticBuild, changed: SemanticNotifier) {
         let result = snapshot.build_semantic(
             build.encoder.as_ref(),
             &build.cancel,
@@ -286,46 +317,94 @@ impl Runtime {
                 self.semantic_status(
                     &build,
                     SemanticStatus::Building { completed, total },
-                    changed,
+                    &changed,
                 )
             },
-            |staged| {
-                let mut state = self.0.lock().map_err(|_| UNAVAILABLE)?;
-                if build.cancel.is_cancelled() {
-                    return Ok(());
-                }
-                let Some(snapshot) = self
-                    .semantic_model()
-                    .with_current(&build.encoder, || staged.commit())?
-                    .transpose()?
-                else {
-                    return Ok(());
-                };
-                state.published = Some(snapshot);
-                state.semantic_index = SemanticStatus::Ready;
-                state.semantic_build = None;
-                state.revision += 1;
-                drop(state);
-                changed();
-                Ok(())
-            },
+            |staged| self.publish_semantic(&build, staged, &changed),
         );
         if let Err(error) = result {
-            self.semantic_status(&build, SemanticStatus::Failed { error }, changed);
+            self.semantic_status(&build, SemanticStatus::Failed { error }, &changed);
         }
+        let _ = self.schedule_semantic_with(false, changed);
     }
 
-    fn semantic_status(&self, build: &SemanticBuild, status: SemanticStatus, changed: &impl Fn()) {
+    fn publish_semantic(
+        &self,
+        build: &SemanticBuild,
+        staged: Staged<'_>,
+        changed: &SemanticNotifier,
+    ) -> Result<(), String> {
+        let mut state = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        if build.cancel.is_cancelled()
+            || state.updating
+            || !state
+                .published
+                .as_ref()
+                .is_some_and(|current| current.revision() == build.revision)
+        {
+            return Ok(());
+        }
+        let model = self.semantic_model();
+        // Readers pin both the SQLite snapshot and encoder under this same
+        // Runtime guard. SQLite also commits the selection with its vectors,
+        // so restart can observe either complete pair.
+        let published = if build.upgrade {
+            model.promote(&build.encoder, || {
+                staged.commit_model(build.encoder.version())
+            })?
+        } else {
+            model
+                .with_current(&build.encoder, || staged.commit())?
+                .transpose()?
+        };
+        if let Some(snapshot) = published {
+            state.published = Some(snapshot);
+            state.semantic_index = SemanticStatus::Ready;
+            state.semantic_build = None;
+            state.revision += 1;
+            drop(state);
+            changed();
+        }
+        Ok(())
+    }
+
+    fn semantic_status(
+        &self,
+        build: &SemanticBuild,
+        status: SemanticStatus,
+        changed: &SemanticNotifier,
+    ) {
         let Ok(mut state) = self.0.lock() else {
             return;
         };
-        if build.cancel.is_cancelled() || state.semantic_index == status {
+        if build.cancel.is_cancelled() {
             return;
         }
-        state.semantic_index = status;
-        state.revision += 1;
+        let terminal = matches!(status, SemanticStatus::Failed { .. });
+        let did_change = if build.upgrade {
+            let update = match status {
+                SemanticStatus::Building { completed, total } => {
+                    semantic_model::UpdateStatus::Building { completed, total }
+                }
+                SemanticStatus::Failed { error } => semantic_model::UpdateStatus::Failed { error },
+                _ => return,
+            };
+            self.semantic_model()
+                .candidate_progress(&build.encoder, update)
+        } else if state.semantic_index != status {
+            state.semantic_index = status;
+            state.revision += 1;
+            true
+        } else {
+            false
+        };
+        if terminal {
+            state.semantic_build = None;
+        }
         drop(state);
-        changed();
+        if did_change {
+            changed();
+        }
     }
 
     pub(super) fn watch(
@@ -413,10 +492,11 @@ impl Runtime {
         if load_cache || !state.updating || state.error.is_some() {
             // Reconciliation should be able to publish a new keyword snapshot
             // even while embeddings for the previous publication are in flight.
-            if state.semantic_build.is_some()
-                && !matches!(state.semantic_index, SemanticStatus::Failed { .. })
-            {
-                state.invalidate_semantic();
+            if state.semantic_build.is_some() {
+                state.cancel_semantic_build(self.semantic_model());
+                if matches!(state.semantic_index, SemanticStatus::Building { .. }) {
+                    state.semantic_index = SemanticStatus::Waiting;
+                }
             }
             state.updating = true;
             state.error = None;
@@ -458,7 +538,7 @@ impl Runtime {
             // Configuration changes and publication share this guard. A superseded
             // transaction rolls back instead of touching the on-disk publication.
             state.published = Some(staged.commit()?);
-            state.invalidate_semantic();
+            state.invalidate_semantic(self.semantic_model());
         }
         state.updating = false;
         state.error = None;
@@ -475,7 +555,7 @@ impl Runtime {
         }
         if root_unavailable {
             state.published = None;
-            state.invalidate_semantic();
+            state.invalidate_semantic(self.semantic_model());
         }
         if !state.updating && state.error.as_ref() == Some(&error) {
             return false;

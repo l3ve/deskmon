@@ -103,7 +103,7 @@ it("只有主动点击才下载模型，后台失败可重试且关键词状态�
   button("重试下载")!.click();
   await vi.waitFor(() => expect(downloads).toBe(2));
 
-  model = { kind: "ready" };
+  model = { kind: "ready", version: "bge/v1", label: "BGE", update: null };
   await emit(DOCUMENT_COLLECTION_CHANGED);
   await vi.waitFor(() => expect(panel.element.textContent).toContain("正在准备语义索引"));
 });
@@ -129,7 +129,7 @@ it("语义检索开关独立于对话默认启用，并随索引状态更新", a
       usable: true,
       error: null,
       files: { readableCount: 2, issues: [], unreadableDirectories: [] },
-      semanticModel: { kind: "ready" },
+      semanticModel: { kind: "ready", version: "bge/v1", label: "BGE", update: null },
       semanticEnabled: enabled,
       semanticIndex: index,
     };
@@ -164,4 +164,55 @@ it("语义检索开关独立于对话默认启用，并随索引状态更新", a
   await emit(DOCUMENT_COLLECTION_CHANGED);
   await vi.waitFor(() => expect(panel.element.textContent).toContain("语义索引已就绪"));
   expect(checkbox("启用语义检索")?.checked).toBe(false);
+});
+
+it("显示当前模型和可用新版本，更新失败后可主动重试", async () => {
+  mockWindows("settings");
+  let update: unknown = { kind: "available", version: "bge/v2", label: "新版 BGE" };
+  let updates = 0;
+  mockIPC(command => {
+    if (command === "document_collection_update_model") updates++;
+    if (command === "document_collection_status") return {
+      revision: 1,
+      directory: "/Users/example/materials",
+      enabledByDefault: true,
+      updating: false,
+      usable: true,
+      error: null,
+      files: { readableCount: 2, issues: [], unreadableDirectories: [] },
+      semanticModel: { kind: "ready", version: "bge/v1", label: "当前 BGE", update },
+      semanticEnabled: true,
+      semanticIndex: { kind: "ready" },
+    };
+  }, { shouldMockEvents: true });
+  const panel = new DocumentCollectionPanel();
+  document.body.append(panel.element);
+  await panel.start();
+  const button = (text: string) =>
+    Array.from(panel.element.querySelectorAll("button")).find(item => !item.hidden && item.textContent === text);
+
+  await vi.waitFor(() => expect(button("更新模型")).toBeDefined());
+  expect(panel.element.textContent).toContain("当前 BGE");
+  expect(panel.element.textContent).toContain("新版 BGE");
+  expect(updates).toBe(0);
+  button("更新模型")!.click();
+  await vi.waitFor(() => expect(updates).toBe(1));
+
+  update = { kind: "downloading", version: "bge/v2", label: "新版 BGE", downloadedBytes: 5_000_000, totalBytes: 20_000_000 };
+  await emit(DOCUMENT_COLLECTION_CHANGED);
+  await vi.waitFor(() => expect(panel.element.textContent).toContain("正在下载新版模型 25%"));
+  expect(button("更新模型")).toBeUndefined();
+
+  update = { kind: "building", version: "bge/v2", label: "新版 BGE", completed: 2, total: 3 };
+  await emit(DOCUMENT_COLLECTION_CHANGED);
+  await vi.waitFor(() => expect(panel.element.textContent).toContain("正在建立新版语义索引 2/3"));
+  expect(panel.element.textContent).toContain("语义索引已就绪");
+
+  update = { kind: "failed", version: "bge/v2", label: "新版 BGE", error: "候选模型校验失败" };
+  await emit(DOCUMENT_COLLECTION_CHANGED);
+  await vi.waitFor(() => expect(button("重试更新")).toBeDefined());
+  expect(panel.element.textContent).toContain("候选模型校验失败");
+  expect(panel.element.textContent).toContain("当前 BGE");
+  button("重试更新")!.click();
+  await vi.waitFor(() => expect(updates).toBe(2));
 });

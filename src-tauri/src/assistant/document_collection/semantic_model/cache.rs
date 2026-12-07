@@ -1,3 +1,4 @@
+use super::descriptor::{Artifact, Descriptor};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -5,30 +6,6 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
-
-pub(super) const MODEL_SOURCE: &str = "https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve";
-pub(super) const MODEL_NAME: &str = "bge-small-zh-v1.5";
-pub(super) const ARTIFACT_REVISION: &str = "75c43b069aac4d136ba6bc1122f995fedcfd2781";
-const WEIGHTS: Artifact = Artifact {
-    name: "model_quantized.onnx",
-    remote_path: "onnx/model_quantized.onnx",
-    bytes: 24_010_842,
-    sha256: "15b717c382bcb518ba457b93ea6850ede7f4f1cd8937454aa06972366cd19bcc",
-};
-const TOKENIZER: Artifact = Artifact {
-    name: "tokenizer.json",
-    remote_path: "tokenizer.json",
-    bytes: 439_125,
-    sha256: "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26",
-};
-pub(super) const TOTAL_BYTES: u64 = WEIGHTS.bytes + TOKENIZER.bytes;
-
-struct Artifact {
-    name: &'static str,
-    remote_path: &'static str,
-    bytes: u64,
-    sha256: &'static str,
-}
 
 pub(super) struct Verified {
     pub(super) weights: Vec<u8>,
@@ -41,18 +18,21 @@ pub(in super::super) fn cache_directory(app_data: &Path) -> PathBuf {
         .join("semantic-models")
 }
 
-pub(super) fn installation_path(app_data: &Path) -> PathBuf {
-    model_directory(app_data).join(ARTIFACT_REVISION)
+pub(super) fn installation_path(app_data: &Path, model: &Descriptor) -> PathBuf {
+    model_directory(app_data, model).join(model.revision)
 }
 
-fn model_directory(app_data: &Path) -> PathBuf {
-    cache_directory(app_data).join(MODEL_NAME)
+fn model_directory(app_data: &Path, model: &Descriptor) -> PathBuf {
+    cache_directory(app_data).join(model.name)
 }
 
-pub(super) fn restore(app_data: &Path) -> Result<Option<Verified>, String> {
-    let directory = installation_path(app_data);
+pub(super) fn restore(app_data: &Path, model: &Descriptor) -> Result<Option<Verified>, String> {
+    let directory = installation_path(app_data, model);
     match fs::symlink_metadata(&directory) {
-        Ok(metadata) if metadata.is_dir() => read(&directory).map(Some),
+        Ok(metadata) if metadata.is_dir() => Ok(Some(Verified {
+            weights: model.weights.read(&directory)?,
+            tokenizer: model.tokenizer.read(&directory)?,
+        })),
         Ok(_) => Err("本地模型的安装目录无效".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("无法检查本地模型目录：{error}")),
@@ -60,13 +40,20 @@ pub(super) fn restore(app_data: &Path) -> Result<Option<Verified>, String> {
 }
 
 pub(super) async fn download(
+    model: &Descriptor,
     client: &reqwest::Client,
     source: &str,
     report: impl Fn(u64),
 ) -> Result<Verified, String> {
-    let tokenizer = TOKENIZER.download(client, source, &report).await?;
-    let weights = WEIGHTS
-        .download(client, source, |bytes| report(TOKENIZER.bytes + bytes))
+    let tokenizer = model
+        .tokenizer
+        .download(client, source, model.revision, &report)
+        .await?;
+    let weights = model
+        .weights
+        .download(client, source, model.revision, |bytes| {
+            report(model.tokenizer.bytes + bytes)
+        })
         .await?;
     Ok(Verified { weights, tokenizer })
 }
@@ -79,8 +66,12 @@ pub(super) struct Staged {
 }
 
 impl Staged {
-    pub(super) fn write(app_data: &Path, verified: &Verified) -> Result<Self, String> {
-        let parent = model_directory(app_data);
+    pub(super) fn write(
+        app_data: &Path,
+        model: &Descriptor,
+        verified: &Verified,
+    ) -> Result<Self, String> {
+        let parent = model_directory(app_data, model);
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -90,15 +81,17 @@ impl Staged {
             .prefix(".download-")
             .tempdir_in(&parent)
             .map_err(cache_error)?;
-        TOKENIZER
+        model
+            .tokenizer
             .write(staging.path(), &verified.tokenizer)
             .map_err(cache_error)?;
-        WEIGHTS
+        model
+            .weights
             .write(staging.path(), &verified.weights)
             .map_err(cache_error)?;
         Ok(Self {
             staging,
-            destination: installation_path(app_data),
+            destination: installation_path(app_data, model),
         })
     }
 
@@ -127,24 +120,15 @@ fn cache_error(error: io::Error) -> String {
     format!("无法保存本地模型：{error}")
 }
 
-fn read(directory: &Path) -> Result<Verified, String> {
-    Ok(Verified {
-        weights: WEIGHTS.read(directory)?,
-        tokenizer: TOKENIZER.read(directory)?,
-    })
-}
-
 impl Artifact {
     async fn download(
         &self,
         client: &reqwest::Client,
         source: &str,
+        revision: &str,
         report: impl Fn(u64),
     ) -> Result<Vec<u8>, String> {
-        let url = format!(
-            "{source}/{ARTIFACT_REVISION}/{}?download=true",
-            self.remote_path
-        );
+        let url = format!("{source}/{revision}/{}?download=true", self.remote_path);
         let name = self.name;
         let download_error =
             |error: reqwest::Error| format!("无法下载模型文件 {name}：{}", error.without_url());

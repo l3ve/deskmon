@@ -8,6 +8,7 @@ import {
   retryDocumentCollectionSemanticIndex,
   setDocumentCollectionDefault,
   setDocumentCollectionSemanticEnabled,
+  updateDocumentCollectionModel,
   type DocumentCollectionStatus,
 } from "../documentCollectionClient";
 import { element } from "./dom";
@@ -31,6 +32,8 @@ export class DocumentCollectionPanel {
   private readonly semanticEnabled = element("input", "");
   private readonly semanticLabel = element("label", "settings-document-default");
   private readonly modelStatus = element("p", "cli-tool-feedback");
+  private readonly updateStatus = element("p", "cli-tool-feedback");
+  private readonly updateModel = element("button", "ghost-button", "更新模型");
   private readonly retryIndex = element("button", "ghost-button", "重试建立索引");
   private readonly downloadModel = element("button", "ghost-button", "下载模型");
   readonly element = element("section", "settings-assistant-form");
@@ -49,17 +52,20 @@ export class DocumentCollectionPanel {
     this.progress.setAttribute("role", "status");
     this.issues.append(this.issueSummary, this.issueList);
     this.downloadModel.type = "button";
+    this.updateModel.type = "button";
     this.retryIndex.type = "button";
     this.semanticEnabled.type = "checkbox";
     this.semanticLabel.append(this.semanticEnabled, "启用语义检索");
     this.modelStatus.setAttribute("role", "status");
+    this.updateStatus.setAttribute("role", "status");
     const modelActions = element("div", "screenshot-directory-actions");
-    modelActions.append(this.downloadModel, this.retryIndex);
-    this.model.append(element("h4", "field-label", "语义检索"), this.semanticLabel, this.modelStatus, modelActions);
+    modelActions.append(this.downloadModel, this.updateModel, this.retryIndex);
+    this.model.append(element("h4", "field-label", "语义检索"), this.semanticLabel, this.modelStatus, this.updateStatus, modelActions);
     this.element.append(title, description, this.directory, actions, defaultLabel, this.progress, this.issues, this.model);
     this.choose.addEventListener("click", () => void this.change(chooseDocumentCollectionDirectory));
     this.remove.addEventListener("click", () => void this.change(removeDocumentCollectionDirectory));
     this.downloadModel.addEventListener("click", () => void this.change(downloadDocumentCollectionModel));
+    this.updateModel.addEventListener("click", () => void this.change(updateDocumentCollectionModel));
     this.retryIndex.addEventListener("click", () => void this.change(retryDocumentCollectionSemanticIndex));
     this.semanticEnabled.addEventListener("change", () => {
       const enabled = this.semanticEnabled.checked;
@@ -156,7 +162,11 @@ export class DocumentCollectionPanel {
     this.retryIndex.hidden = model?.kind !== "ready" || index?.kind !== "failed";
     this.retryIndex.disabled = this.busy;
     this.model.hidden = !model;
-    if (!model) return;
+    if (!model) {
+      this.updateStatus.hidden = true;
+      this.updateModel.hidden = true;
+      return;
+    }
     let message: string;
     let action = "";
     switch (model.kind) {
@@ -190,10 +200,38 @@ export class DocumentCollectionPanel {
         action = "重试下载";
         break;
     }
-    this.modelStatus.textContent = message;
+    this.modelStatus.textContent = model.kind === "ready"
+      ? `${model.label} · ${message}`
+      : message;
     this.modelStatus.classList.toggle("error", model.kind === "failed" || model.kind === "incompatible" || index?.kind === "failed");
     this.downloadModel.textContent = action;
     this.downloadModel.hidden = !action;
     this.downloadModel.disabled = this.busy;
+
+    const update = model.kind === "ready" ? model.update : null;
+    this.updateStatus.hidden = !update;
+    this.updateStatus.classList.toggle("error", update?.kind === "failed");
+    this.updateModel.hidden = update?.kind !== "available" && update?.kind !== "failed";
+    this.updateModel.disabled = this.busy;
+    this.updateModel.textContent = update?.kind === "failed" ? "重试更新" : "更新模型";
+    switch (update?.kind) {
+      case "available":
+        this.updateStatus.textContent = `可更新至 ${update.label}`;
+        break;
+      case "downloading":
+        this.updateStatus.textContent = `正在下载新版模型 ${Math.floor((100 * update.downloadedBytes) / update.totalBytes)}% · ${update.label}`;
+        break;
+      case "waiting":
+        this.updateStatus.textContent = status?.directory
+          ? `等待当前资料索引就绪 · ${update.label}`
+          : `选择资料集目录后将建立新版语义索引 · ${update.label}`;
+        break;
+      case "building":
+        this.updateStatus.textContent = `正在建立新版语义索引 ${update.completed}/${update.total} · ${update.label}`;
+        break;
+      case "failed":
+        this.updateStatus.textContent = `${update.label} 更新失败。${update.error}`;
+        break;
+    }
   }
 }
