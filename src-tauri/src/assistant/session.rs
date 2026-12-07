@@ -28,7 +28,7 @@ pub(super) struct Session {
     trace: TraceLog,
     revision: u64,
     scope_id: u64,
-    document_collection_enabled: Option<bool>,
+    document_collection_enabled: bool,
     next_id: u64,
     key_status: Option<KeyStatus>,
     messages: Vec<Message>,
@@ -152,6 +152,13 @@ pub(crate) struct PermissionSnapshot {
     grants: Vec<SessionGrant>,
 }
 impl Session {
+    pub(super) fn new(document_collection_enabled: bool) -> Self {
+        Self {
+            document_collection_enabled,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn permission_snapshot(&self) -> PermissionSnapshot {
         PermissionSnapshot {
             revision: self.permissions.grants_revision(),
@@ -184,7 +191,7 @@ impl Session {
                 .map(|pending| self.approval_previews.card(&pending)),
             session_grants: self.permissions.grants(),
             attachments: self.attachments.all(),
-            document_collection_enabled: self.document_collection_enabled(),
+            document_collection_enabled: self.document_collection_enabled,
             attachment_conflict: self.attachment_conflicts.card(),
             context_revision: self.context_revision,
             can_compact: self.summary.is_some() || !self.history.is_empty(),
@@ -216,14 +223,14 @@ impl Session {
         }
     }
 
-    pub(super) fn reset_chat(&mut self) {
+    pub(super) fn reset_chat(&mut self, document_collection_enabled: bool) {
         self.cancel_reply();
         self.permissions.clear();
         if !self.messages.is_empty() {
             self.trace_scope().record("session_ended", || json!({}));
         }
         self.scope_id += 1;
-        self.document_collection_enabled = None;
+        self.document_collection_enabled = document_collection_enabled;
         self.messages.clear();
         self.history.clear();
         self.summary = None;
@@ -312,19 +319,15 @@ impl Session {
         })
     }
 
-    pub(super) fn document_collection_enabled(&self) -> bool {
-        self.document_collection_enabled.unwrap_or(true)
-    }
-
     pub(super) fn set_document_collection_enabled(&mut self, enabled: bool) {
-        self.document_collection_enabled = Some(enabled);
+        self.document_collection_enabled = enabled;
     }
 
     pub(super) fn document_collection_for_turn(
         &self,
         published: Option<document_collection::Snapshot>,
     ) -> Option<document_collection::Snapshot> {
-        published.filter(|_| self.document_collection_enabled())
+        published.filter(|_| self.document_collection_enabled)
     }
 
     pub(super) fn document_citation(
@@ -742,13 +745,14 @@ impl Session {
                         if !message.is_empty() {
                             message.push_str("\n\n");
                         }
-                        message.push_str(&report);
+                        message.push_str(&report.summary);
+                        message.push_str(&report.details);
                     }
                     if let Some(ChatMessage::Assistant(text)) = turn.messages.last_mut() {
                         if !text.is_empty() {
                             text.push_str("\n\n");
                         }
-                        text.push_str(&report);
+                        text.push_str(&report.summary);
                     }
                 }
                 self.history.push(HistoryTurn::new(

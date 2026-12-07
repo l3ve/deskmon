@@ -1,46 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
-
-export const DOCUMENT_COLLECTION_CHANGED = "deskmon-document-collection-state";
-
-export interface DocumentCollectionStatus {
-  revision: number;
-  directory: string | null;
-  enabledByDefault: boolean;
-  updating: boolean;
-  usable: boolean;
-  error: string | null;
-  files: {
-    readableCount: number;
-    issues: { relativePath: string; kind: "partial" | "failed"; reason: string }[];
-  };
-}
-
-interface TableCell {
-  table: number;
-  row: number;
-  cell: number;
-}
-
-type DocumentLocation =
-  | { kind: "lines"; heading: string | null; startLine: number; endLine: number }
-  | { kind: "pdfPage"; page: number }
-  | { kind: "wordParagraph"; heading: string | null; paragraph: number }
-  | {
-    kind: "wordTableRow";
-    heading: string | null;
-    parentCells: TableCell[];
-    table: number;
-    row: number;
-    startCell: number;
-    endCell: number;
-  };
-
-export interface DocumentCitation {
-  id: number;
-  relativePath: string;
-  location: DocumentLocation;
-  excerpt: string;
-}
+import { openDocumentCitation, type DocumentCitation, type DocumentLocation } from "../documentCollectionClient";
 
 function locationLabel(location: DocumentLocation): string {
   const labels: string[] = [];
@@ -68,10 +26,6 @@ function locationLabel(location: DocumentLocation): string {
   return labels.join(" · ");
 }
 
-export function getDocumentCollectionStatus(): Promise<DocumentCollectionStatus> {
-  return invoke("document_collection_status");
-}
-
 const renderedKeys = new WeakMap<Element, string>();
 
 export function renderDocumentCitations(
@@ -90,7 +44,7 @@ export function renderDocumentCitations(
     const card = doc.createElement("details");
     const summary = doc.createElement("summary");
     const name = citation.relativePath.slice(citation.relativePath.lastIndexOf("/") + 1);
-    summary.textContent = `[资料${citation.id}] · ${name}`;
+    summary.textContent = `${citation.marker} · ${name}`;
     const meta = doc.createElement("p");
     meta.textContent = [citation.relativePath, locationLabel(citation.location)].join(" · ");
 
@@ -107,7 +61,7 @@ export function renderDocumentCitations(
       open.disabled = true;
       feedback.hidden = true;
       try {
-        await invoke("document_collection_open_citation", { replyId, citationId: citation.id });
+        await openDocumentCitation(replyId, citation.id);
       } catch (error) {
         feedback.textContent = String(error);
         feedback.hidden = false;

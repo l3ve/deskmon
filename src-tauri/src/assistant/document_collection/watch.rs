@@ -37,7 +37,7 @@ impl Batch {
 
 struct Events {
     root: PathBuf,
-    index_directory: PathBuf,
+    excluded_paths: Vec<PathBuf>,
     pending: Arc<Mutex<Batch>>,
     wake: mpsc::SyncSender<()>,
 }
@@ -47,18 +47,10 @@ impl Events {
         let Ok(relative) = path.strip_prefix(&self.root) else {
             return;
         };
-        if path.starts_with(&self.index_directory)
-            && (self.index_directory != self.root
-                || path.file_name().is_some_and(|name| {
-                    matches!(
-                        name.to_str(),
-                        Some(
-                            "collection.sqlite3"
-                                | "collection.sqlite3-wal"
-                                | "collection.sqlite3-shm"
-                        )
-                    )
-                }))
+        if self
+            .excluded_paths
+            .iter()
+            .any(|excluded| path.starts_with(excluded))
         {
             return;
         }
@@ -75,12 +67,15 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    pub(super) fn start(root: &CollectionRoot, index_directory: PathBuf) -> Result<Self, String> {
+    pub(super) fn start(
+        root: &CollectionRoot,
+        excluded_paths: Vec<PathBuf>,
+    ) -> Result<Self, String> {
         let (send, wake) = mpsc::sync_channel(1);
         let pending = Arc::new(Mutex::new(Batch::Paths(Vec::new())));
         let stream = native::Stream::start(Events {
             root: root.path().into(),
-            index_directory,
+            excluded_paths,
             pending: pending.clone(),
             wake: send,
         })?;

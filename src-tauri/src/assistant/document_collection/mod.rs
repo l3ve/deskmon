@@ -11,6 +11,7 @@ mod tests;
 mod turn;
 mod watch;
 
+pub(super) use coverage::Report;
 pub(super) use index::Snapshot;
 pub(super) use root::CollectionRoot;
 pub(crate) use root::Preferences;

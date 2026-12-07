@@ -2,12 +2,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import {
+  DOCUMENT_COLLECTION_CHANGED, getDocumentCollectionChatState,
+  type DocumentCitation, type DocumentCollectionChatState,
+} from "../documentCollectionClient";
 import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
 import { DraftComposer } from "./composer";
-import {
-  DOCUMENT_COLLECTION_CHANGED, getDocumentCollectionStatus, renderDocumentCitations,
-  type DocumentCitation, type DocumentCollectionStatus,
-} from "./document-collection";
+import { renderDocumentCitations } from "./document-collection";
 import { attachmentIds, prepareDraft, type DraftPart } from "./draft";
 import { AssistantMemory } from "./memory";
 import { MarkdownReplies } from "./markdown";
@@ -109,7 +110,7 @@ class AssistantController {
   private skillListRequest = 0;
   private skillListError: string | null = null;
   private readingAttachments = false;
-  private documentCollection: DocumentCollectionStatus | null = null;
+  private documentCollection: DocumentCollectionChatState | null = null;
 
   private readonly sessionPermissions = element("details", "assistant-session-permissions");
   private readonly sessionSummary = element("summary", "", "本会话授权 (0)");
@@ -250,7 +251,7 @@ class AssistantController {
   }
 
   private async refreshDocumentCollection(): Promise<void> {
-    const status = await getDocumentCollectionStatus().catch(() => null);
+    const status = await getDocumentCollectionChatState().catch(() => null);
     if (!status || (this.documentCollection && status.revision <= this.documentCollection.revision)) return;
     this.documentCollection = status;
     this.exactUsage = null;
@@ -800,11 +801,11 @@ class AssistantController {
     setText(this.attachmentStatus, this.readingAttachments ? "正在读取附件…" : "正在添加附件…");
     this.shelf.render(this.attachments, this.removingAttachments, this.readingAttachments || this.operation === "assistant_send");
     const collection = this.documentCollection;
-    this.collectionShelf.hidden = !collection?.directory;
+    this.collectionShelf.hidden = !collection?.configured;
     this.collectionToggle.setAttribute("aria-pressed", String(Boolean(snapshot?.documentCollectionEnabled)));
     this.collectionToggle.disabled = !snapshot || busy;
-    setText(this.collectionStatus, collection?.updating ? "资料集更新中"
-      : collection?.error && !collection.usable ? "资料集暂不可用" : "");
+    setText(this.collectionStatus, collection?.availability === "updating" ? "资料集更新中"
+      : collection?.availability === "unavailable" ? "资料集暂不可用" : "");
     this.stopReply.hidden = !snapshot?.replyRunning && !snapshot?.compacting;
     setText(this.stopReply, snapshot?.compacting ? "取消压缩" : "停止回复");
     this.stopReply.disabled = busy;

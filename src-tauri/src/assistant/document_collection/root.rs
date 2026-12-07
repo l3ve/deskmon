@@ -1,6 +1,7 @@
 use rustix::fs::{self as fd, Dir, FileType, Mode, OFlags, CWD};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     fs::File,
     io,
@@ -31,6 +32,12 @@ impl Default for Preferences {
             root: None,
             enabled_by_default: true,
         }
+    }
+}
+
+impl Preferences {
+    pub(crate) fn enabled_by_default(&self) -> bool {
+        self.enabled_by_default
     }
 }
 
@@ -109,25 +116,17 @@ impl CollectionRoot {
         scope: &Path,
         cancel: &CancellationToken,
         supports: impl Fn(&Path) -> bool,
-        mut visit: impl FnMut(&Path, Candidate<'_>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let mut dir = self.open().map_err(scan_error)?;
-        if scope.as_os_str().is_empty() {
-            return visit_tree(&dir, scope, cancel, &supports, &mut visit);
-        }
-
-        let mut components = scope.components().peekable();
-        while let Some(Component::Normal(name)) = components.next() {
-            if components.peek().is_none() {
-                return visit_entry(&dir, Path::new(name), scope, cancel, &supports, &mut visit);
-            }
-            match fd::openat(&dir, name, DIRECTORY, Mode::empty()) {
-                Ok(child) => dir = File::from(child),
-                Err(error) if absent(error) => return Ok(()),
-                Err(error) => return Err(scan_error(error)),
-            }
-        }
-        Err("无效的资料相对路径".into())
+        visit: impl FnMut(&Path, Candidate<'_>) -> Result<(), String>,
+    ) -> Result<BTreeMap<PathBuf, String>, String> {
+        let dir = self.open().map_err(scan_error)?;
+        let mut scan = Scan {
+            cancel,
+            supports,
+            visit,
+            inaccessible: BTreeMap::new(),
+        };
+        scan.scope(dir, scope)?;
+        Ok(scan.inaccessible)
     }
 }
 
@@ -154,64 +153,97 @@ impl Candidate<'_> {
     }
 }
 
-fn visit_tree(
-    dir: &File,
-    relative: &Path,
-    cancel: &CancellationToken,
-    supports: &impl Fn(&Path) -> bool,
-    visit: &mut impl FnMut(&Path, Candidate<'_>) -> Result<(), String>,
-) -> Result<(), String> {
-    for entry in Dir::read_from(dir).map_err(scan_error)? {
-        let entry = entry.map_err(scan_error)?;
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        if matches!(name, "." | "..") {
-            continue;
-        }
-        visit_entry(
-            dir,
-            Path::new(name),
-            &relative.join(name),
-            cancel,
-            supports,
-            visit,
-        )?;
-    }
-    Ok(())
+struct Scan<'a, S, V> {
+    cancel: &'a CancellationToken,
+    supports: S,
+    visit: V,
+    inaccessible: BTreeMap<PathBuf, String>,
 }
 
-fn visit_entry(
-    dir: &File,
-    name: &Path,
-    relative: &Path,
-    cancel: &CancellationToken,
-    supports: &impl Fn(&Path) -> bool,
-    visit: &mut impl FnMut(&Path, Candidate<'_>) -> Result<(), String>,
-) -> Result<(), String> {
-    if cancel.is_cancelled() {
-        return Err("资料集索引更新已取消".into());
+impl<S, V> Scan<'_, S, V>
+where
+    S: Fn(&Path) -> bool,
+    V: FnMut(&Path, Candidate<'_>) -> Result<(), String>,
+{
+    fn scope(&mut self, mut dir: File, scope: &Path) -> Result<(), String> {
+        if scope.as_os_str().is_empty() {
+            return self.tree(&dir, scope);
+        }
+        let mut relative = PathBuf::new();
+        let mut components = scope.components().peekable();
+        while let Some(Component::Normal(name)) = components.next() {
+            relative.push(name);
+            if components.peek().is_none() {
+                return self.entry(&dir, Path::new(name), &relative);
+            }
+            match fd::openat(&dir, name, DIRECTORY, Mode::empty()) {
+                Ok(child) => dir = File::from(child),
+                Err(error) if absent(error) => return Ok(()),
+                Err(error) => return self.directory_error(&relative, error),
+            }
+        }
+        Err("无效的资料相对路径".into())
     }
-    let stat = match fd::statat(dir, name, fd::AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) => stat,
-        Err(error) if absent(error) => return Ok(()),
-        Err(error) => return Err(scan_error(error)),
-    };
-    match FileType::from_raw_mode(stat.st_mode) {
-        FileType::Directory => match fd::openat(dir, name, DIRECTORY, Mode::empty()) {
-            Ok(child) => visit_tree(&File::from(child), relative, cancel, supports, visit),
-            Err(error) if absent(error) => Ok(()),
-            Err(error) => Err(scan_error(error)),
-        },
-        FileType::RegularFile if supports(relative) => visit(
-            relative,
-            Candidate {
-                directory: dir,
-                name,
-                stamp: fingerprint(&stat),
+
+    fn tree(&mut self, dir: &File, relative: &Path) -> Result<(), String> {
+        let entries = match Dir::read_from(dir) {
+            Ok(entries) => entries,
+            Err(error) => return self.directory_error(relative, error),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return self.directory_error(relative, error),
+            };
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if !matches!(name, "." | "..") {
+                self.entry(dir, Path::new(name), &relative.join(name))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn entry(&mut self, dir: &File, name: &Path, relative: &Path) -> Result<(), String> {
+        if self.cancel.is_cancelled() {
+            return Err("资料集索引更新已取消".into());
+        }
+        let stat = match fd::statat(dir, name, fd::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(error) if absent(error) => return Ok(()),
+            Err(error) => {
+                return self.directory_error(relative.parent().unwrap_or(Path::new("")), error)
+            }
+        };
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => match fd::openat(dir, name, DIRECTORY, Mode::empty()) {
+                Ok(child) => self.tree(&File::from(child), relative),
+                Err(error) if absent(error) => Ok(()),
+                Err(error) => self.directory_error(relative, error),
             },
-        ),
-        _ => Ok(()),
+            FileType::RegularFile if (self.supports)(relative) => (self.visit)(
+                relative,
+                Candidate {
+                    directory: dir,
+                    name,
+                    stamp: fingerprint(&stat),
+                },
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    fn directory_error(&mut self, relative: &Path, error: rustix::io::Errno) -> Result<(), String> {
+        if relative.as_os_str().is_empty()
+            || !matches!(error, rustix::io::Errno::ACCESS | rustix::io::Errno::PERM)
+        {
+            return Err(scan_error(error));
+        }
+        self.inaccessible
+            .entry(relative.to_owned())
+            .or_insert_with(|| format!("无法读取目录：{error}"));
+        Ok(())
     }
 }
 

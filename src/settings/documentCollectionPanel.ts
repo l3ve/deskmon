@@ -1,16 +1,20 @@
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   DOCUMENT_COLLECTION_CHANGED,
+  chooseDocumentCollectionDirectory,
   getDocumentCollectionStatus,
+  removeDocumentCollectionDirectory,
+  setDocumentCollectionDefault,
   type DocumentCollectionStatus,
-} from "../assistant/document-collection";
+} from "../documentCollectionClient";
 import { element } from "./dom";
 
 export class DocumentCollectionPanel {
   private status: DocumentCollectionStatus | null = null;
   private busy = false;
-  private error: string | null = null;
+  private changeError: string | null = null;
+  private statusError: string | null = null;
+  private refreshRequest = 0;
 
   private readonly directory = element("p", "settings-document-directory");
   private readonly choose = element("button", "ghost-button", "选择目录");
@@ -36,10 +40,11 @@ export class DocumentCollectionPanel {
     this.progress.setAttribute("role", "status");
     this.issues.append(this.issueSummary, this.issueList);
     this.element.append(title, description, this.directory, actions, defaultLabel, this.progress, this.issues);
-    this.choose.addEventListener("click", () => void this.change("document_collection_choose_directory"));
-    this.remove.addEventListener("click", () => void this.change("document_collection_remove_directory"));
+    this.choose.addEventListener("click", () => void this.change(chooseDocumentCollectionDirectory));
+    this.remove.addEventListener("click", () => void this.change(removeDocumentCollectionDirectory));
     this.defaultEnabled.addEventListener("change", () => {
-      void this.change("document_collection_set_default", { enabled: this.defaultEnabled.checked });
+      const enabled = this.defaultEnabled.checked;
+      void this.change(() => setDocumentCollectionDefault(enabled));
     });
     this.render();
   }
@@ -51,40 +56,48 @@ export class DocumentCollectionPanel {
   }
 
   private async refresh(): Promise<void> {
+    const request = ++this.refreshRequest;
     try {
       const status = await getDocumentCollectionStatus();
+      if (request !== this.refreshRequest) return;
       if (this.status && status.revision < this.status.revision) return;
       this.status = status;
-      const issues = status.files.issues;
-      this.issues.hidden = !issues.length;
+      this.statusError = null;
+      const { issues, unreadableDirectories } = status.files;
+      this.issues.hidden = !issues.length && !unreadableDirectories.length;
       const partialCount = issues.filter(issue => issue.kind === "partial").length;
       const failureCount = issues.length - partialCount;
       const result = [];
       if (partialCount) result.push(`${partialCount} 项部分可读`);
       if (failureCount) result.push(`${failureCount} 项读取失败`);
+      if (unreadableDirectories.length) result.push(`${unreadableDirectories.length} 处目录无法读取`);
       this.issueSummary.textContent = result.join("，");
       const items = document.createDocumentFragment();
       for (const issue of issues) {
         const label = issue.kind === "partial" ? "部分可读" : "读取失败";
         items.append(element("li", "", `${issue.relativePath} · ${label} · ${issue.reason}`));
       }
+      for (const directory of unreadableDirectories) {
+        items.append(element("li", "", `${directory.relativePath} · 无法读取目录 · ${directory.reason}`));
+      }
       this.issueList.replaceChildren(items);
     } catch (error) {
-      this.error = String(error);
+      if (request !== this.refreshRequest) return;
+      this.statusError = String(error);
     }
     this.render();
   }
 
-  private async change(command: string, args?: Record<string, unknown>): Promise<void> {
+  private async change(command: () => Promise<void>): Promise<void> {
     if (this.busy) return;
     this.busy = true;
-    this.error = null;
+    this.changeError = null;
     this.render();
     try {
-      await invoke(command, args);
+      await command();
       await this.refresh();
     } catch (error) {
-      this.error = String(error);
+      this.changeError = String(error);
     } finally {
       this.busy = false;
       this.render();
@@ -98,9 +111,9 @@ export class DocumentCollectionPanel {
     this.choose.disabled = this.busy;
     this.remove.hidden = !status?.directory;
     this.remove.disabled = this.busy;
-    this.defaultEnabled.checked = status?.enabledByDefault ?? true;
+    if (status) this.defaultEnabled.checked = status.enabledByDefault;
     this.defaultEnabled.disabled = this.busy || !status;
-    const error = this.error ?? status?.error;
+    const error = this.changeError ?? this.statusError ?? status?.error;
     const message = error ?? (status?.updating ? "资料集更新中"
       : status?.usable ? `已收录 ${status.files.readableCount} 份资料` : "");
     this.progress.hidden = !message;

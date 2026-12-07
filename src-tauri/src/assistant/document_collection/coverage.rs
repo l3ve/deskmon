@@ -1,16 +1,15 @@
 use super::{
-    index::{File, Keywords, Match},
-    turn::validate_queries,
+    index::{DirectoryIssue, File, Keywords, Match},
+    turn::{citation_marker, validate_queries},
     Snapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fmt::Write, sync::Arc};
+use std::{fmt::Write, path::Path, sync::Arc};
 
 const MAX_BATCH_ITEMS: usize = 6;
 const MAX_BATCH_BYTES: usize = 5_000;
 const MAX_TURN_BYTES: usize = 48_000;
-const MAX_REPORTED_PATHS: usize = 8;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -84,8 +83,10 @@ pub(super) struct Coverage {
     keywords: Option<Keywords>,
     files: Arc<[File]>,
     unreadable: usize,
+    inaccessible_directories: Arc<[DirectoryIssue]>,
     position: Position,
     confirmed: Position,
+    no_matching_evidence: Vec<usize>,
     remaining_bytes: usize,
     pub(super) open: bool,
 }
@@ -128,7 +129,13 @@ struct FileBatch<'a> {
     missing: &'a Option<String>,
     failure: &'a Option<String>,
     complete: bool,
+    no_matching_evidence: bool,
     evidence: Vec<Value>,
+}
+
+pub(in crate::assistant) struct Report {
+    pub(in crate::assistant) summary: String,
+    pub(in crate::assistant) details: String,
 }
 
 impl Coverage {
@@ -142,13 +149,18 @@ impl Coverage {
             .manifest(&scope.directory, &scope.filename_contains.to_lowercase())?
             .into();
         let unreadable = files.iter().filter(|file| file.failure.is_some()).count();
+        let inaccessible_directories = snapshot
+            .inaccessible_directories(Path::new(&scope.directory))
+            .into();
         Ok(Self {
             scope,
             keywords,
             files,
             unreadable,
+            inaccessible_directories,
             position: Position::default(),
             confirmed: Position::default(),
+            no_matching_evidence: Vec::new(),
             remaining_bytes: MAX_TURN_BYTES,
             open: true,
         })
@@ -187,6 +199,11 @@ impl Coverage {
             };
             let complete = passages.len() < 2;
             let passage = passages.into_iter().next();
+            let no_matching_evidence = self.keywords.is_some()
+                && file.failure.is_none()
+                && file.missing.is_none()
+                && position.after == 0
+                && passage.is_none();
             let after = passage.as_ref().map_or(position.after, |hit| hit.id);
             let next = position.advance(file, after, complete);
             let mut candidate = files.clone();
@@ -196,6 +213,7 @@ impl Coverage {
                     missing: &file.missing,
                     failure: &file.failure,
                     complete,
+                    no_matching_evidence,
                     evidence: Vec::new(),
                 });
             }
@@ -203,7 +221,7 @@ impl Coverage {
             batch_file.complete = complete;
             if let Some(hit) = &passage {
                 batch_file.evidence.push(json!({
-                    "marker": format!("[资料{}]", first_citation + cited.len()),
+                    "marker": citation_marker(first_citation + cited.len()),
                     "location": hit.location,
                     "excerpt": hit.excerpt,
                 }));
@@ -211,6 +229,9 @@ impl Coverage {
             let response = self.output(&candidate, next, false);
             if response.len() > room {
                 break;
+            }
+            if no_matching_evidence {
+                self.no_matching_evidence.push(position.file);
             }
             last_file = Some(position.file);
             files = candidate;
@@ -251,41 +272,70 @@ impl Coverage {
             "scope": self.scope,
             "mode": if self.keywords.is_some() { "focused" } else { "fullDocument" },
             "coverage": self.counts(position),
+            "scopeIncomplete": !self.inaccessible_directories.is_empty(),
             "canContinue": can_continue,
             "files": files,
         })
         .to_string()
     }
 
-    pub(super) fn report(&self) -> String {
+    pub(super) fn report(&self) -> Report {
         let position = self.confirmed;
         let counts = self.counts(position);
-        let mut report = format!(
+        let mut summary = format!(
             "**Deskmon 资料集核对记录**
 
 已核对 {} / {} 份；部分核对 {} 份；无法读取 {} 份；尚未核对 {} 份。",
             counts.checked, counts.total, counts.partial, counts.unreadable, counts.unchecked,
         );
         if !self.scope.directory.is_empty() {
-            let _ = write!(report, " 目录为 {}。", inline_code(&self.scope.directory));
+            let _ = write!(summary, " 目录为 {}。", inline_code(&self.scope.directory));
         }
         if !self.scope.filename_contains.is_empty() {
             let _ = write!(
-                report,
+                summary,
                 " 文件名含 {}。",
                 inline_code(&self.scope.filename_contains)
             );
         }
         if self.scope == Scope::default() {
-            report.push_str(" 范围为整个资料集。");
+            summary.push_str(" 范围为整个资料集。");
         }
         if self.keywords.is_some() {
-            report.push_str(" 按关键词核对各文件的匹配片段。");
+            summary.push_str(" 按关键词核对各文件的匹配片段。");
         }
+        if !self.inaccessible_directories.is_empty() {
+            let _ = write!(
+                summary,
+                " {} 处目录无法读取，文件清单不完整。",
+                self.inaccessible_directories.len()
+            );
+        }
+        let mut details = String::new();
+        let checked = &self.files[..position.file];
         append_paths(
-            &mut report,
+            &mut details,
+            "已核对",
+            checked
+                .iter()
+                .enumerate()
+                .filter(|(index, file)| {
+                    file.failure.is_none()
+                        && file.missing.is_none()
+                        && self.no_matching_evidence.binary_search(index).is_err()
+                })
+                .map(|(_, file)| (&*file.relative_path, None)),
+        );
+        append_paths(
+            &mut details,
+            "未找到匹配证据",
+            self.no_matching_evidence
+                .iter()
+                .filter_map(|&index| checked.get(index).map(|file| (&*file.relative_path, None))),
+        );
+        append_paths(
+            &mut details,
             "无法读取",
-            counts.unreadable,
             self.files.iter().filter_map(|file| {
                 file.failure
                     .as_deref()
@@ -293,10 +343,9 @@ impl Coverage {
             }),
         );
         append_paths(
-            &mut report,
+            &mut details,
             "部分核对",
-            counts.partial,
-            self.files[..position.file]
+            checked
                 .iter()
                 .filter_map(|file| {
                     file.missing
@@ -307,34 +356,45 @@ impl Coverage {
                     self.files
                         .get(position.file)
                         .filter(|_| position.after != 0)
-                        .map(|file| (&*file.relative_path, Some("还有原文未核对"))),
+                        .map(|file| {
+                            (
+                                &*file.relative_path,
+                                Some(file.missing.as_deref().unwrap_or("还有原文未核对")),
+                            )
+                        }),
                 ),
         );
         let unchecked_start = position.file + usize::from(position.after != 0);
         append_paths(
-            &mut report,
+            &mut details,
             "尚未核对",
-            counts.unchecked,
             self.files[unchecked_start..]
                 .iter()
                 .filter(|file| file.failure.is_none())
-                .map(|file| (&*file.relative_path, None)),
+                .map(|file| (&*file.relative_path, file.missing.as_deref())),
         );
-        report
+        append_paths(
+            &mut details,
+            "无法读取的目录",
+            self.inaccessible_directories.iter().filter_map(|issue| {
+                Some((issue.relative_path.to_str()?, Some(issue.reason.as_str())))
+            }),
+        );
+        Report { summary, details }
     }
 }
 
 fn append_paths<'a>(
     report: &mut String,
     label: &str,
-    count: usize,
     files: impl Iterator<Item = (&'a str, Option<&'a str>)>,
 ) {
-    if count == 0 {
+    let mut files = files.peekable();
+    if files.peek().is_none() {
         return;
     }
     let _ = write!(report, "\n\n{label} ");
-    for (index, (path, reason)) in files.take(MAX_REPORTED_PATHS).enumerate() {
+    for (index, (path, reason)) in files.enumerate() {
         if index > 0 {
             report.push_str("；");
         }
@@ -342,9 +402,6 @@ fn append_paths<'a>(
         if let Some(reason) = reason {
             let _ = write!(report, "（{}）", inline_code(reason));
         }
-    }
-    if count > MAX_REPORTED_PATHS {
-        let _ = write!(report, " 等共 {count} 份");
     }
     report.push('。');
 }

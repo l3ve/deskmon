@@ -61,7 +61,7 @@ pub(super) struct TurnResult {
     pub(super) total_tokens: Option<u64>,
     pub(super) used_skills: Vec<String>,
     pub(super) document_citations: Option<Vec<document_collection::Citation>>,
-    pub(super) document_coverage: Option<String>,
+    pub(super) document_coverage: Option<document_collection::Report>,
     pub(super) has_attachment_reference: bool,
     pub(super) memory: Option<memory::Staged>,
 }
@@ -537,7 +537,7 @@ where
             } if !coverage_open
                 && documents
                     .as_ref()
-                    .is_some_and(|documents| documents.coverage_report().is_some())
+                    .is_some_and(document_collection::Turn::has_coverage)
                 && calls.iter().all(|call| call.name == coverage_tool) =>
             {
                 let content = "本轮资料核对已停止，当前进度见下方记录。".to_owned();
@@ -696,7 +696,7 @@ fn interrupted_history(
     display: ChatMessage,
     has_attachment_reference: bool,
     private_material: bool,
-    document_coverage: Option<String>,
+    document_coverage: Option<document_collection::Report>,
 ) -> InterruptedTurn {
     let mut operations = vec!["本轮已停止，下一次模型请求超过上下文容量。".to_owned()];
     for outcome in tool_outcomes {
@@ -713,9 +713,9 @@ fn interrupted_history(
         operations.push(format!("{} {status}{detail}", outcome.name));
     }
     let mut status = operations.join("\n");
-    if let Some(report) = document_coverage {
+    if let Some(report) = &document_coverage {
         status.push_str("\n\n");
-        status.push_str(&report);
+        status.push_str(&report.summary);
     }
     let mut retained = vec![display];
     if !private_material {
@@ -724,6 +724,9 @@ fn interrupted_history(
         document_collection::remove_tool_history(&mut retained);
     }
     retained.push(ChatMessage::Assistant(status.clone()));
+    if let Some(report) = document_coverage {
+        status.push_str(&report.details);
+    }
     InterruptedTurn {
         messages: retained,
         has_attachment_reference,

@@ -25,19 +25,19 @@ it("通过聊天里的资料集开关切换，并使用回答中的引用打开�
       text: "酒店 15:00 入住。[资料1] 航班、休息室和早餐见资料。[资料2] [资料3] [资料4]",
       completed: true,
       documentCitations: [{
-        id: 1, relativePath: "travel/hotel.md",
+        id: 1, marker: "[资料1]", relativePath: "travel/hotel.md",
         location: { kind: "lines", heading: "入住说明", startLine: 4, endLine: 5 },
         excerpt,
       }, {
-        id: 2, relativePath: "travel/ticket.pdf",
+        id: 2, marker: "[资料2]", relativePath: "travel/ticket.pdf",
         location: { kind: "pdfPage", page: 2 },
         excerpt: "FL26 arrives at 11:20.",
       }, {
-        id: 3, relativePath: "travel/services.docx",
+        id: 3, marker: "[资料3]", relativePath: "travel/services.docx",
         location: { kind: "wordParagraph", heading: "配套服务", paragraph: 2 },
         excerpt: "M31 lounge & Wi-Fi",
       }, {
-        id: 4, relativePath: "travel/services.docx",
+        id: 4, marker: "[资料4]", relativePath: "travel/services.docx",
         location: {
           kind: "wordTableRow", heading: "配套服务", parentCells: [], table: 1, row: 1,
           startCell: 1, endCell: 2,
@@ -53,14 +53,10 @@ it("通过聊天里的资料集开关切换，并使用回答中的引用打开�
     switch (command) {
       case "assistant_snapshot": return snapshot;
       case "assistant_list_skills": return [];
-      case "document_collection_status": return {
+      case "document_collection_chat_state": return {
         revision: 1,
-        directory: "/Users/example/materials",
-        enabledByDefault: true,
-        updating: true,
-        usable: true,
-        error: null,
-        files: { readableCount: 1, issues: [] },
+        configured: true,
+        availability: "updating",
       };
       case "assistant_set_document_collection_enabled":
         snapshot = { ...snapshot, revision: snapshot.revision + 1, documentCollectionEnabled: false };
@@ -77,6 +73,7 @@ it("通过聊天里的资料集开关切换，并使用回答中的引用打开�
   mountAssistant(root);
 
   await vi.waitFor(() => expect(root.textContent).toContain("资料集更新中"));
+  expect(receive.mock.calls.some(([command]) => command === "document_collection_status")).toBe(false);
   const toggle = [...root.querySelectorAll("button")].find(button => button.textContent === "资料集")!;
   expect(toggle.getAttribute("aria-pressed")).toBe("true");
   toggle.click();
@@ -86,6 +83,7 @@ it("通过聊天里的资料集开关切换，并使用回答中的引用打开�
   const source = root.querySelector<HTMLDetailsElement>("article details")!;
   source.querySelector("summary")!.click();
   expect(source.open).toBe(true);
+  expect(source.querySelector("summary")?.textContent).toBe("[资料1] · hotel.md");
   expect(source.textContent).toContain("travel/hotel.md");
   expect(source.textContent).toContain("入住说明");
   expect(source.textContent).toContain("第 4–5 行");

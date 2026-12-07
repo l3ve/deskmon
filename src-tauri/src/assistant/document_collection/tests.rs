@@ -79,6 +79,60 @@ async fn excerpt(turn: &mut Turn) -> String {
 }
 
 #[tokio::test]
+async fn an_unreadable_subdirectory_does_not_hide_the_rest_of_the_collection() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let materials = directory.path().join("materials");
+    let restricted = materials.join("restricted");
+    fs::create_dir_all(restricted.join("orders")).unwrap();
+    fs::write(materials.join("price.txt"), "ZK42 报价 800 元").unwrap();
+    fs::write(restricted.join("orders/hotel.txt"), "ZK42 入住时间 15:00").unwrap();
+    let root = CollectionRoot::select(&materials).unwrap();
+    let runtime = Arc::new(Runtime::default());
+    let settings = Preferences {
+        root: Some(root),
+        ..Preferences::default()
+    };
+    let (updated, worker) = run_watch(&runtime, settings, directory.path().join("app-data"));
+    assert_eq!(wait_for(&updated, ready)["files"]["readableCount"], 2);
+
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
+    let status = wait_for(&updated, |status| !status["updating"].as_bool().unwrap());
+    let snapshot = runtime.snapshot().unwrap().unwrap();
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700)).unwrap();
+    let recovered = wait_for(&updated, ready);
+    assert_eq!(recovered["files"]["readableCount"], 2);
+    assert_eq!(
+        recovered["files"]["unreadableDirectories"],
+        serde_json::json!([])
+    );
+    runtime.reconfigure(Preferences::default(), false).unwrap();
+    worker.join().unwrap();
+
+    assert!(ready(&status));
+    assert_eq!(status["error"], Value::Null);
+    assert_eq!(status["files"]["readableCount"], 1);
+    assert_eq!(
+        status["files"]["unreadableDirectories"][0]["relativePath"],
+        "restricted"
+    );
+    let mut turn = Turn::new(snapshot);
+    let hits = evidence(&mut turn).await;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["excerpt"], "ZK42 报价 800 元");
+    let batch = turn.check(r#"{"queries":["ZK42"]}"#, 10_000).await.unwrap();
+    let batch: Value = serde_json::from_str(&batch).unwrap();
+    assert_eq!(batch["coverage"]["total"], 1);
+    assert_eq!(batch["coverage"]["unreadable"], 0);
+    assert_eq!(batch["scopeIncomplete"], true);
+    turn.confirm_coverage();
+    let report = turn.coverage_report().unwrap();
+    assert!(report.summary.contains("文件清单不完整"));
+    assert!(report.details.contains("restricted"));
+}
+
+#[tokio::test]
 async fn startup_reconciles_changes_from_when_the_application_was_closed() {
     let directory = tempfile::tempdir().unwrap();
     let materials = directory.path().join("materials");

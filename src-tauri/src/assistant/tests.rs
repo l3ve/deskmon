@@ -324,7 +324,7 @@ fn memory_selection_uses_utf16_of_the_actual_message_and_rejects_stale_scope() {
     assert!(session.memory_selection(scope, 0, 3, 7, None).is_err());
     session.append_reply(context.id, "正在生成").unwrap();
     assert!(session.memory_selection(scope, 1, 0, 4, None).is_err());
-    session.reset_chat();
+    session.reset_chat(false);
     assert!(session.memory_selection(scope, 0, 1, 3, None).is_err());
 }
 
@@ -1251,7 +1251,7 @@ fn a_reset_invalidates_old_reply_events() {
     let first = state
         .begin_reply("你好".into(), default_system_prompt())
         .unwrap();
-    state.reset_chat();
+    state.reset_chat(false);
     assert!(first.cancel.is_cancelled());
     assert!(state.append_reply(first.id, "过期回复").is_err());
     assert!(state.snapshot().messages.is_empty());
@@ -1572,7 +1572,7 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
 
 #[cfg(unix)]
 #[tokio::test]
-async fn all_orders_are_checked_across_batches_with_real_citations_and_an_unreadable_file() {
+async fn all_orders_are_checked_across_batches_with_evidence_and_file_issues() {
     use crate::assistant::document_collection::{CollectionRoot, Snapshot};
     use std::{collections::BTreeMap, fs};
 
@@ -1584,9 +1584,28 @@ async fn all_orders_are_checked_across_batches_with_real_citations_and_an_unread
         if day == 1 {
             order.push_str("\n\n无关段落 PRIVATE_NOTE_DO_NOT_USE：遗失物品存放在接待处。");
         }
-        fs::write(materials.join(format!("订单{day:02}.txt")), order).unwrap();
+        if day == 19 {
+            fs::write(
+                materials.join("订单19.md"),
+                "## 入住日期\n\n2026-12-19\n\n## 失物\n\nPRIVATE_NOTE_DO_NOT_USE 附近有接待处。",
+            )
+            .unwrap();
+        } else {
+            fs::write(materials.join(format!("订单{day:02}.txt")), order).unwrap();
+        }
     }
-    fs::write(materials.join("订单20.pdf"), "无法解析的 PDF").unwrap();
+    fs::write(
+        materials.join("订单20.md"),
+        "## 入住日期\n\n## 失物\n\nPRIVATE_NOTE_DO_NOT_USE。",
+    )
+    .unwrap();
+    for day in 21..=29 {
+        fs::write(
+            materials.join(format!("订单{day:02}.doc")),
+            "无法解析的 Word",
+        )
+        .unwrap();
+    }
     let index = Snapshot::build(
         CollectionRoot::select(&materials).unwrap(),
         &directory.path().join("app-data"),
@@ -1614,7 +1633,7 @@ async fn all_orders_are_checked_across_batches_with_real_citations_and_an_unread
             batches += 1;
             assert!(
                 batches <= 8,
-                "the collection did not finish checking 20 short orders"
+                "the collection did not finish checking 29 short orders"
             );
             let arguments = if batches == 1 {
                 json!({"queries":["入住","订单"]})
@@ -1640,26 +1659,32 @@ async fn all_orders_are_checked_across_batches_with_real_citations_and_an_unread
             .unwrap();
             for file in batch["files"].as_array().unwrap() {
                 let path = file["relativePath"].as_str().unwrap().to_owned();
+                if path == "订单20.md" {
+                    assert_eq!(file["noMatchingEvidence"], true);
+                    assert_eq!(file["evidence"], json!([]));
+                }
                 for evidence in file["evidence"].as_array().unwrap() {
                     assert!(orders.insert(path.clone(), evidence.clone()).is_none());
                 }
             }
             if batch["canContinue"] == false {
-                assert_eq!(batch["coverage"]["checked"], 19);
-                assert_eq!(batch["coverage"]["unreadable"], 1);
-                assert!(batch["files"].to_string().contains("订单20.pdf"));
+                assert_eq!(batch["coverage"]["checked"], 20);
+                assert_eq!(batch["coverage"]["unreadable"], 9);
+                assert!(batch["files"].to_string().contains("订单29.doc"));
                 break;
             }
         }
         assert!(batches > 1);
         assert_eq!(orders.len(), 19);
-        for day in 1..=19 {
+        for day in 1..=18 {
             assert_eq!(
                 orders[&format!("订单{day:02}.txt")]["excerpt"],
                 format!("酒店订单 BK{day:02}，入住日期 12 月 {day} 日。"),
             );
         }
-        let marker = orders["订单19.txt"]["marker"].as_str().unwrap();
+        assert_eq!(orders["订单19.md"]["excerpt"], "2026-12-19");
+        assert_eq!(orders["订单19.md"]["location"]["heading"], "入住日期");
+        let marker = orders["订单19.md"]["marker"].as_str().unwrap();
         reply(
             socket,
             json!({"content":format!("BK19 的入住日期为 12 月 19 日。{marker} [资料999]")}),
@@ -1667,10 +1692,12 @@ async fn all_orders_are_checked_across_batches_with_real_citations_and_an_unread
         );
     });
 
-    let mut state = Session::default();
+    let mut state = Session::new(false);
+    assert!(!state.snapshot().document_collection_enabled);
+    state.set_document_collection_enabled(true);
     let mut context = state
         .begin_reply(
-            "把全部 20 份酒店订单的入住日期逐份列出来。".into(),
+            "把全部 29 份酒店订单的入住日期逐份列出来。".into(),
             default_system_prompt(),
         )
         .unwrap();
@@ -1691,13 +1718,21 @@ async fn all_orders_are_checked_across_batches_with_real_citations_and_an_unread
     let snapshot = serde_json::to_value(state.snapshot()).unwrap();
     let answer = &snapshot["messages"][1];
     let text = answer["text"].as_str().unwrap();
-    assert!(text.contains("已核对 19 / 20 份"));
-    assert!(text.contains("无法读取 1 份"));
-    assert!(text.contains("订单20.pdf"));
+    assert!(text.contains("已核对 20 / 29 份"));
+    assert!(text.contains("无法读取 9 份"));
+    for day in 1..=18 {
+        assert!(text.contains(&format!("订单{day:02}.txt")));
+    }
+    for day in 21..=29 {
+        assert!(text.contains(&format!("订单{day:02}.doc")));
+    }
+    assert!(text.contains("未找到匹配证据 ` 订单20.md `"));
     assert!(!text.contains("[资料999]"));
     assert_eq!(answer["documentCitations"].as_array().unwrap().len(), 1);
-    assert_eq!(answer["documentCitations"][0]["relativePath"], "订单19.txt");
-    assert_eq!(answer["documentCitations"][0]["location"]["startLine"], 1);
+    assert_eq!(answer["documentCitations"][0]["relativePath"], "订单19.md");
+    assert_eq!(answer["documentCitations"][0]["location"]["startLine"], 3);
+    state.reset_chat(false);
+    assert!(!state.snapshot().document_collection_enabled);
 }
 
 #[cfg(target_os = "macos")]
@@ -1780,6 +1815,7 @@ async fn an_early_answer_reports_partial_files_inside_the_requested_file_group()
         let (socket, request) = recv_request(&listener);
         assert!(!request.to_string().contains("ORDER_EVIDENCE"));
         assert!(!request.to_string().contains("check_document_collection"));
+        assert!(!request.to_string().contains("orders/2-bill.txt"));
         assert!(request
             .to_string()
             .contains("第一份文件的第 2 页有可读内容"));
@@ -2330,7 +2366,7 @@ async fn attachment_conflict_decisions_are_bound_to_the_active_reply() {
     let (id, decision) = state
         .begin_attachment_conflict(turn.id, path, true)
         .unwrap();
-    state.reset_chat();
+    state.reset_chat(false);
     assert!(state
         .resolve_attachment_conflict(id, ConflictDecision::Cancel)
         .is_err());

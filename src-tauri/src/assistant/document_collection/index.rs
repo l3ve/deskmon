@@ -4,7 +4,7 @@ use rusqlite::{
 };
 use serde::Serialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, OpenOptions},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -12,7 +12,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(super) const INDEX_DIRECTORY: &str = "document-collection";
+const INDEX_DIRECTORY: &str = "document-collection";
+const DATABASE_NAME: &str = "collection.sqlite3";
 
 #[derive(Clone)]
 pub(in crate::assistant) struct Snapshot(Arc<PublishedIndex>);
@@ -28,6 +29,14 @@ struct PublishedIndex {
 pub(super) struct FileSummary {
     readable_count: usize,
     issues: Vec<FileIssue>,
+    unreadable_directories: Vec<DirectoryIssue>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DirectoryIssue {
+    pub(super) relative_path: PathBuf,
+    pub(super) reason: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -100,9 +109,10 @@ impl Keywords {
         Some(Self { groups, expression })
     }
 
-    fn matches_excerpt(&self, excerpt: &str) -> bool {
+    fn matches_passage(&self, excerpt: &str, heading: Option<&str>) -> bool {
         let available: HashSet<_> = terms(excerpt, true)
             .into_iter()
+            .chain(heading.into_iter().flat_map(|heading| terms(heading, true)))
             .map(|term| term.to_lowercase())
             .collect();
         self.groups
@@ -116,12 +126,40 @@ pub(super) struct Index {
     database: PathBuf,
 }
 
+pub(super) struct Staged<'a> {
+    index: &'a Index,
+    transaction: Transaction<'a>,
+}
+
+impl Staged<'_> {
+    pub(super) fn commit(self) -> Result<Snapshot, String> {
+        self.transaction.commit().map_err(index_error)?;
+        self.index
+            .snapshot()?
+            .ok_or_else(|| index_error("未发布索引"))
+    }
+}
+
 struct Change {
     path: String,
     document: Option<(String, Result<passages::Parsed, String>)>,
 }
 
 impl Index {
+    pub(super) fn watch_exclusions(root: &CollectionRoot, app_data: &Path) -> Vec<PathBuf> {
+        let directory = app_data.join(INDEX_DIRECTORY);
+        if directory != root.path() {
+            return vec![directory];
+        }
+        [
+            DATABASE_NAME.to_owned(),
+            format!("{DATABASE_NAME}-wal"),
+            format!("{DATABASE_NAME}-shm"),
+        ]
+        .map(|name| directory.join(name))
+        .into()
+    }
+
     pub(super) fn open(root: CollectionRoot, app_data: &Path) -> Result<Self, String> {
         let directory = app_data.join(INDEX_DIRECTORY);
         fs::DirBuilder::new()
@@ -129,7 +167,7 @@ impl Index {
             .mode(0o700)
             .create(&directory)
             .map_err(index_error)?;
-        let database = directory.join("collection.sqlite3");
+        let database = directory.join(DATABASE_NAME);
         OpenOptions::new()
             .write(true)
             .create(true)
@@ -156,6 +194,10 @@ impl Index {
                     stamp TEXT NOT NULL,
                     failure TEXT,
                     missing TEXT
+                 );
+                 CREATE TABLE IF NOT EXISTS directory_issues (
+                    relative_path TEXT PRIMARY KEY NOT NULL,
+                    reason TEXT NOT NULL
                  );
                  CREATE TABLE IF NOT EXISTS passages (
                     id INTEGER PRIMARY KEY,
@@ -221,10 +263,28 @@ impl Index {
         previous: Option<&Snapshot>,
         scopes: &[PathBuf],
         cancel: &CancellationToken,
-        publish: impl FnOnce(Option<Transaction<'_>>) -> Result<(), String>,
+        publish: impl FnOnce(Option<Staged<'_>>) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut changes = Vec::new();
-        let dirty: HashSet<_> = scopes.iter().map(PathBuf::as_path).collect();
+        let previous_directories = previous.map_or(&[][..], |snapshot| {
+            snapshot.files().unreadable_directories.as_slice()
+        });
+        let mut directories: BTreeMap<_, _> = previous_directories
+            .iter()
+            .map(|issue| (issue.relative_path.clone(), issue.reason.clone()))
+            .collect();
+        // An event inside a previously inaccessible directory can make the
+        // rest of that subtree visible again.
+        let dirty: HashSet<_> = scopes
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(
+                previous_directories
+                    .iter()
+                    .map(|issue| issue.relative_path.as_path())
+                    .filter(|directory| scopes.iter().any(|scope| scope.starts_with(directory))),
+            )
+            .collect();
         // Reconcile each subtree once while rereading files explicitly named by an event.
         for scope in dirty.iter().filter(|scope| {
             !scope
@@ -234,22 +294,32 @@ impl Index {
         }) {
             let mut prior =
                 previous.map_or_else(|| Ok(HashMap::new()), |snapshot| snapshot.stamps(scope))?;
-            self.root
-                .visit(scope, cancel, passages::supports, |path, file| {
-                    let path_key = path.to_string_lossy();
-                    let prior = prior.remove(path_key.as_ref());
-                    let stamp = file.stamp.clone();
-                    if dirty.contains(path) || prior.as_ref() != Some(&stamp) {
-                        let document = file.read(|file| passages::parse(path, file))?;
-                        // Re-enter through the selected root in case a held directory moved during parsing.
-                        self.root.verify_stamp(path, &stamp)?;
-                        changes.push(Change {
-                            path: path_key.into_owned(),
-                            document: Some((stamp, document)),
-                        });
-                    }
-                    Ok(())
-                })?;
+            let inaccessible =
+                self.root
+                    .visit(scope, cancel, passages::supports, |path, file| {
+                        let path_key = path.to_string_lossy();
+                        let prior = prior.remove(path_key.as_ref());
+                        let stamp = file.stamp.clone();
+                        if dirty.contains(path) || prior.as_ref() != Some(&stamp) {
+                            let document = file.read(|file| passages::parse(path, file))?;
+                            // Re-enter through the selected root in case a held directory moved during parsing.
+                            self.root.verify_stamp(path, &stamp)?;
+                            changes.push(Change {
+                                path: path_key.into_owned(),
+                                document: Some((stamp, document)),
+                            });
+                        }
+                        Ok(())
+                    })?;
+            directories.retain(|path, _| !path.starts_with(scope));
+            for (path, reason) in inaccessible {
+                if let Some(snapshot) = previous.filter(|_| !path.starts_with(scope)) {
+                    // Descendant events can reveal that an ancestor is inaccessible.
+                    prior.extend(snapshot.stamps(&path)?);
+                }
+                directories.retain(|known, _| !known.starts_with(&path));
+                directories.insert(path, reason);
+            }
             changes.extend(prior.into_keys().map(|path| Change {
                 path,
                 document: None,
@@ -257,7 +327,14 @@ impl Index {
         }
         self.root.validate()?;
         check_cancel(cancel)?;
-        if changes.is_empty() && previous.is_some() {
+        let directories: Vec<_> = directories
+            .into_iter()
+            .map(|(relative_path, reason)| DirectoryIssue {
+                relative_path,
+                reason,
+            })
+            .collect();
+        if changes.is_empty() && previous.is_some() && directories == previous_directories {
             return publish(None);
         }
 
@@ -282,9 +359,26 @@ impl Index {
             check_cancel(cancel)?;
             apply_change(&transaction, change)?;
         }
+        if previous.is_none() || directories != previous_directories {
+            transaction
+                .execute("DELETE FROM directory_issues", [])
+                .map_err(index_error)?;
+            for issue in directories {
+                check_cancel(cancel)?;
+                transaction
+                    .execute(
+                        "INSERT INTO directory_issues (relative_path, reason) VALUES (?1, ?2)",
+                        params![issue.relative_path.to_string_lossy(), issue.reason],
+                    )
+                    .map_err(index_error)?;
+            }
+        }
         self.root.validate()?;
         check_cancel(cancel)?;
-        publish(Some(transaction))
+        publish(Some(Staged {
+            index: self,
+            transaction,
+        }))
     }
 }
 
@@ -297,16 +391,9 @@ impl Snapshot {
     ) -> Result<Self, String> {
         let index = Index::open(root, app_data)?;
         let previous = index.snapshot()?;
-        index.refresh(
-            previous.as_ref(),
-            &[PathBuf::new()],
-            cancel,
-            |transaction| {
-                transaction.map_or(Ok(()), |transaction| {
-                    transaction.commit().map_err(index_error)
-                })
-            },
-        )?;
+        index.refresh(previous.as_ref(), &[PathBuf::new()], cancel, |staged| {
+            staged.map_or(Ok(()), |staged| staged.commit().map(drop))
+        })?;
         index.snapshot()?.ok_or_else(|| index_error("未发布索引"))
     }
 
@@ -339,6 +426,17 @@ impl Snapshot {
 
     pub(super) fn files(&self) -> &FileSummary {
         &self.0.files
+    }
+
+    pub(super) fn inaccessible_directories(&self, scope: &Path) -> Vec<DirectoryIssue> {
+        self.files()
+            .unreadable_directories
+            .iter()
+            .filter(|issue| {
+                issue.relative_path.starts_with(scope) || scope.starts_with(&issue.relative_path)
+            })
+            .cloned()
+            .collect()
     }
 
     pub(super) fn root(&self) -> &CollectionRoot {
@@ -415,16 +513,21 @@ impl Snapshot {
                 break;
             };
             let excerpt: String = row.get(2).map_err(search_error)?;
-            // The ordinary index includes the filename and heading. Focused coverage
-            // only sends a passage if its text matches independently.
-            if keywords.is_some_and(|keywords| !keywords.matches_excerpt(&excerpt)) {
+            let location: String = row.get(1).map_err(search_error)?;
+            let location: passages::Location =
+                serde_json::from_str(&location).map_err(search_error)?;
+            // The section heading can label a bare value. A filename match or a
+            // heading with no accompanying content is not focused evidence.
+            if keywords.is_some_and(|keywords| {
+                location.is_heading_only(&excerpt)
+                    || !keywords.matches_passage(&excerpt, location.heading())
+            }) {
                 continue;
             }
-            let location: String = row.get(1).map_err(search_error)?;
             hits.push(Match {
                 id: row.get(0).map_err(search_error)?,
                 relative_path: relative_path.into(),
-                location: serde_json::from_str(&location).map_err(search_error)?,
+                location,
                 excerpt,
             });
         }
@@ -527,9 +630,22 @@ fn summarize(reader: &Connection) -> Result<FileSummary, String> {
         .map_err(index_error)?
         .collect::<Result<_, _>>()
         .map_err(index_error)?;
+    let unreadable_directories = reader
+        .prepare("SELECT relative_path, reason FROM directory_issues ORDER BY relative_path")
+        .map_err(index_error)?
+        .query_map([], |row| {
+            Ok(DirectoryIssue {
+                relative_path: PathBuf::from(row.get::<_, String>(0)?),
+                reason: row.get(1)?,
+            })
+        })
+        .map_err(index_error)?
+        .collect::<Result<_, _>>()
+        .map_err(index_error)?;
     Ok(FileSummary {
         readable_count,
         issues,
+        unreadable_directories,
     })
 }
 

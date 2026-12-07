@@ -1,4 +1,7 @@
-use super::{runtime::Status, CollectionRoot, Preferences, Runtime};
+use super::{
+    runtime::{ChatState, Status},
+    CollectionRoot, Preferences, Runtime,
+};
 use crate::{
     assistant::desktop::{require_window, with_state, WINDOW},
     platform::{
@@ -19,7 +22,7 @@ fn preferences(app: &AppHandle) -> Result<Preferences, String> {
 }
 
 pub(in crate::assistant) fn enabled_by_default(app: &AppHandle) -> Result<bool, String> {
-    Ok(preferences(app)?.enabled_by_default)
+    Ok(preferences(app)?.enabled_by_default())
 }
 
 pub(crate) fn initialize(app: &AppHandle) -> Result<(), String> {
@@ -71,10 +74,14 @@ fn reconfigure(
 
 #[tauri::command]
 pub(crate) fn document_collection_status(window: WebviewWindow) -> Result<Status, String> {
-    if !matches!(window.label(), WINDOW | SETTINGS_WINDOW) {
-        return Err("此窗口无法读取资料集状态".into());
-    }
+    require_window(&window, SETTINGS_WINDOW)?;
     window.state::<Runtime>().status()
+}
+
+#[tauri::command]
+pub(crate) fn document_collection_chat_state(window: WebviewWindow) -> Result<ChatState, String> {
+    require_window(&window, WINDOW)?;
+    window.state::<Runtime>().chat_state()
 }
 
 #[tauri::command]

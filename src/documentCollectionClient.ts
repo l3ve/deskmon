@@ -1,0 +1,75 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export const DOCUMENT_COLLECTION_CHANGED = "deskmon-document-collection-state";
+
+export interface DocumentCollectionChatState {
+  revision: number;
+  configured: boolean;
+  availability: "idle" | "updating" | "unavailable";
+}
+
+export interface DocumentCollectionStatus {
+  revision: number;
+  directory: string | null;
+  enabledByDefault: boolean;
+  updating: boolean;
+  usable: boolean;
+  error: string | null;
+  files: {
+    readableCount: number;
+    issues: { relativePath: string; kind: "partial" | "failed"; reason: string }[];
+    unreadableDirectories: { relativePath: string; reason: string }[];
+  };
+}
+
+interface TableCell {
+  table: number;
+  row: number;
+  cell: number;
+}
+
+export type DocumentLocation =
+  | { kind: "lines"; heading: string | null; startLine: number; endLine: number }
+  | { kind: "pdfPage"; page: number }
+  | { kind: "wordParagraph"; heading: string | null; paragraph: number }
+  | {
+    kind: "wordTableRow";
+    heading: string | null;
+    parentCells: TableCell[];
+    table: number;
+    row: number;
+    startCell: number;
+    endCell: number;
+  };
+
+export interface DocumentCitation {
+  id: number;
+  marker: string;
+  relativePath: string;
+  location: DocumentLocation;
+  excerpt: string;
+}
+
+export function getDocumentCollectionChatState(): Promise<DocumentCollectionChatState> {
+  return invoke("document_collection_chat_state");
+}
+
+export function getDocumentCollectionStatus(): Promise<DocumentCollectionStatus> {
+  return invoke("document_collection_status");
+}
+
+export function chooseDocumentCollectionDirectory(): Promise<void> {
+  return invoke("document_collection_choose_directory");
+}
+
+export function removeDocumentCollectionDirectory(): Promise<void> {
+  return invoke("document_collection_remove_directory");
+}
+
+export function setDocumentCollectionDefault(enabled: boolean): Promise<void> {
+  return invoke("document_collection_set_default", { enabled });
+}
+
+export function openDocumentCitation(replyId: number, citationId: number): Promise<void> {
+  return invoke("document_collection_open_citation", { replyId, citationId });
+}

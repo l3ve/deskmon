@@ -1,9 +1,8 @@
 use super::{
-    index::{index_error, FileSummary, Index, INDEX_DIRECTORY},
+    index::{index_error, FileSummary, Index, Staged},
     watch::{Batch, Watch},
     CollectionRoot, Preferences, Snapshot,
 };
-use rusqlite::Transaction;
 use serde::Serialize;
 use std::{
     fs,
@@ -21,11 +20,19 @@ pub(crate) struct Runtime(Mutex<State>);
 struct State {
     preferences: Preferences,
     revision: u64,
+    chat_revision: u64,
     generation: u64,
     cancel: Option<CancellationToken>,
     updating: bool,
     published: Option<Snapshot>,
     error: Option<String>,
+}
+
+impl State {
+    fn index_changed(&mut self) {
+        self.revision += 1;
+        self.chat_revision += 1;
+    }
 }
 
 #[derive(Clone)]
@@ -48,9 +55,41 @@ pub(crate) struct Status {
     files: FileSummary,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChatState {
+    revision: u64,
+    configured: bool,
+    availability: ChatAvailability,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ChatAvailability {
+    Idle,
+    Updating,
+    Unavailable,
+}
+
 const UNAVAILABLE: &str = "资料集状态暂不可用";
 
 impl Runtime {
+    pub(super) fn chat_state(&self) -> Result<ChatState, String> {
+        let state = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        let availability = if state.updating {
+            ChatAvailability::Updating
+        } else if state.error.is_some() && state.published.is_none() {
+            ChatAvailability::Unavailable
+        } else {
+            ChatAvailability::Idle
+        };
+        Ok(ChatState {
+            revision: state.chat_revision,
+            configured: state.preferences.root.is_some(),
+            availability,
+        })
+    }
+
     pub(super) fn status(&self) -> Result<Status, String> {
         let state = self.0.lock().map_err(|_| UNAVAILABLE)?;
         Ok(Status {
@@ -60,7 +99,7 @@ impl Runtime {
                 .root
                 .as_ref()
                 .map(|root| root.path().into()),
-            enabled_by_default: state.preferences.enabled_by_default,
+            enabled_by_default: state.preferences.enabled_by_default(),
             updating: state.updating,
             usable: state.published.is_some(),
             error: state.error.clone(),
@@ -88,7 +127,7 @@ impl Runtime {
         }
         state.preferences = preferences;
         state.error = None;
-        state.revision += 1;
+        state.index_changed();
         state.generation += 1;
         if let Some(old) = state.cancel.take() {
             old.cancel();
@@ -143,7 +182,10 @@ impl Runtime {
         refresh.root.validate()?;
         fs::create_dir_all(app_data).map_err(index_error)?;
         let app_data = app_data.canonicalize().map_err(index_error)?;
-        let watch = Watch::start(&refresh.root, app_data.join(INDEX_DIRECTORY))?;
+        let watch = Watch::start(
+            &refresh.root,
+            Index::watch_exclusions(&refresh.root, &app_data),
+        )?;
         refresh.root.validate()?;
         let index = Index::open(refresh.root.clone(), &app_data)?;
         let cached = if refresh.restore_cache {
@@ -185,7 +227,7 @@ impl Runtime {
         if load_cache || !state.updating || state.error.is_some() {
             state.updating = true;
             state.error = None;
-            state.revision += 1;
+            state.index_changed();
             drop(state);
             changed();
         }
@@ -206,33 +248,27 @@ impl Runtime {
             }
             state.published.clone()
         };
-        index.refresh(previous.as_ref(), scopes, &refresh.cancel, |transaction| {
-            if self.publish(refresh, index, transaction)? {
+        index.refresh(previous.as_ref(), scopes, &refresh.cancel, |staged| {
+            if self.publish(refresh, staged)? {
                 changed();
             }
             Ok(())
         })
     }
 
-    fn publish(
-        &self,
-        refresh: &Refresh,
-        index: &Index,
-        transaction: Option<Transaction<'_>>,
-    ) -> Result<bool, String> {
+    fn publish(&self, refresh: &Refresh, staged: Option<Staged<'_>>) -> Result<bool, String> {
         let mut state = self.0.lock().map_err(|_| UNAVAILABLE)?;
         if state.generation != refresh.generation {
             return Ok(false);
         }
-        if let Some(transaction) = transaction {
+        if let Some(staged) = staged {
             // Configuration changes and publication share this guard. A superseded
             // transaction rolls back instead of touching the on-disk publication.
-            transaction.commit().map_err(index_error)?;
-            state.published = index.snapshot()?;
+            state.published = Some(staged.commit()?);
         }
         state.updating = false;
         state.error = None;
-        state.revision += 1;
+        state.index_changed();
         Ok(true)
     }
 
@@ -251,7 +287,7 @@ impl Runtime {
         }
         state.updating = false;
         state.error = Some(error);
-        state.revision += 1;
+        state.index_changed();
         true
     }
 }

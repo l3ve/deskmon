@@ -53,6 +53,25 @@ impl Location {
             Self::PdfPage { .. } => None,
         }
     }
+
+    pub(super) fn is_heading_only(&self, excerpt: &str) -> bool {
+        let Some(heading) = self.heading() else {
+            return false;
+        };
+        match self {
+            Self::Lines { .. } => match excerpt.trim().lines().collect::<Vec<_>>().as_slice() {
+                [line] => atx_heading(line.trim())
+                    .is_some_and(|title| title.chars().take(160).eq(heading.chars())),
+                [line, underline] => {
+                    setext_underline(underline.trim())
+                        && line.trim().chars().take(160).eq(heading.chars())
+                }
+                _ => false,
+            },
+            Self::WordParagraph { .. } => excerpt.trim().chars().take(160).eq(heading.chars()),
+            _ => false,
+        }
+    }
 }
 
 pub(super) struct Parsed {

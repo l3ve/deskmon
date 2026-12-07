@@ -45,11 +45,20 @@ pub(crate) fn assistant_copy_reply_code(window: WebviewWindow, text: String) -> 
     clipboard::copy_text(&text).map_err(|_| "无法写入系统剪贴板，请重试".into())
 }
 
-#[derive(Default)]
 pub(crate) struct Assistant {
     state: Mutex<Session>,
     key_access: Mutex<()>,
     trace_access: Mutex<()>,
+}
+
+impl Assistant {
+    pub(crate) fn new(document_collection_enabled: bool) -> Self {
+        Self {
+            state: Mutex::new(Session::new(document_collection_enabled)),
+            key_access: Mutex::default(),
+            trace_access: Mutex::default(),
+        }
+    }
 }
 
 pub(crate) fn open_window(app: AppHandle) -> Result<(), String> {
@@ -75,14 +84,6 @@ pub(crate) fn handle_window_event(window: &Window, event: &WindowEvent) {
             let _ = window.hide();
         }
     }
-}
-
-pub(crate) fn initialize_document_collection(app: &AppHandle) -> Result<(), String> {
-    let enabled = document_collection::desktop::enabled_by_default(app)?;
-    update(app, |state| {
-        state.set_document_collection_enabled(enabled);
-        Ok(())
-    })
 }
 
 #[tauri::command]
@@ -378,8 +379,7 @@ pub(crate) async fn assistant_reset(
     }
     let collection_default = document_collection::desktop::enabled_by_default(app)?;
     update(app, |state| {
-        state.reset_chat();
-        state.set_document_collection_enabled(collection_default);
+        state.reset_chat(collection_default);
         memory::clear_pending(app);
         Ok(())
     })
