@@ -1,4 +1,7 @@
-use super::cache::{Verified, ARTIFACT_REVISION, MODEL_NAME};
+use super::{
+    cache::{Verified, ARTIFACT_REVISION, MODEL_NAME},
+    Embedding, EmbeddingModel, EMBEDDING_DIM,
+};
 use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
 use ort::{session::Session, value::Tensor};
 use std::{
@@ -7,9 +10,7 @@ use std::{
 };
 use tokenizers::{Tokenizer, TruncationParams};
 
-pub(in super::super) const EMBEDDING_DIM: usize = 512;
-pub(in super::super) const MAX_BATCH_SIZE: usize = 16;
-pub(in super::super) type Embedding = [f32; EMBEDDING_DIM];
+const MAX_BATCH_SIZE: usize = 16;
 
 const MAX_TOKENS: usize = 512;
 const QUERY_PREFIX: &str = "为这个句子生成表示以用于检索相关文章：";
@@ -83,22 +84,21 @@ impl Encoder {
             .commit();
         Ok(())
     }
+}
 
-    pub(in super::super) fn version(&self) -> &'static str {
+impl EmbeddingModel for Encoder {
+    fn version(&self) -> &str {
         &VERSION
     }
 
-    pub(in super::super) fn encode_query(&self, query: &str) -> Result<Embedding, String> {
+    fn encode_query(&self, query: &str) -> Result<Embedding, String> {
         let input = format!("{QUERY_PREFIX}{query}");
         self.encode_passages(&[&input])?
             .pop()
             .ok_or_else(|| encode_error("模型未输出查询向量"))
     }
 
-    pub(in super::super) fn encode_passages(
-        &self,
-        passages: &[&str],
-    ) -> Result<Vec<Embedding>, String> {
+    fn encode_passages(&self, passages: &[&str]) -> Result<Vec<Embedding>, String> {
         if passages.is_empty() {
             return Ok(Vec::new());
         }

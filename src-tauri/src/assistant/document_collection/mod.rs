@@ -6,6 +6,8 @@ mod index;
 mod passages;
 mod root;
 mod runtime;
+mod search;
+mod semantic_index;
 mod semantic_model;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;

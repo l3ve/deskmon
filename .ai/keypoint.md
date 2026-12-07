@@ -31,6 +31,7 @@
 - `src-tauri/src/assistant/tools/bash.rs` 管 Bash 工具参数与授权声明，`platform/bash/` 管 macOS 沙箱和进程生命周期。
 - `src-tauri/src/assistant/document_collection/` 管资料集授权根、文件提取、本地 SQLite/FTS5、后台更新、按轮索引版本和资料引用。
 - `src-tauri/src/assistant/document_collection/semantic_model/` 管本地模型下载、兼容校验和 ONNX 编码。设置状态从资料集命令返回，模型与分词器在应用数据目录按工件版本缓存。
+- `src-tauri/src/assistant/document_collection/semantic_index.rs` 管向量 BLOB、编码复用和精确余弦扫描，`search.rs` 管普通问答的文件名与编号精确匹配、BM25 及 RRF。
 - `src-tauri/src/assistant/attachments.rs` 管结构化草稿、会话附件引用、元数据预检和发送时读取；`attachment_edit.rs` 管写回附件的冲突和同一授权下重试。
 - `src-tauri/src/model/mod.rs`: AI 对话与截图识别的模型路由、适配器接口及统一消息和工具类型。
 - `src-tauri/src/model/deepseek.rs`: DeepSeek 专属模型、端点、请求字段、图片限制及旧钥匙串标识。
@@ -207,6 +208,7 @@
 - Bash 启动共用授权撤销与提交锁。撤销嵌套只读 Bash 授权时，同时撤销覆盖该范围的上层读写授权。
 - 资料集选择单一真实根目录。FSEvents 触发后台同步，SQLite 事务发布一致索引，发送时固定索引版本。资料集开启时默认先本地检索，候选按文件和章节分散，口语问法同样适用。证据沿用工具结果的历史过滤与日志脱敏。
 - PRD 022 约定语义检索模型由用户按需下载，兼容模型可跨应用升级复用。关键词索引可独立发布，向量召回只使用与该轮资料及模型版本匹配的向量索引。
+- 关键词事务推进 SQLite 资料版本，向量发布须核对授权根、资料版本及当前编码模型。增量复用以实际编码文本的 SHA-256 和模型版本为键，按轮固定 SQLite 读视图、编码器及检索开关。
 - BGE 原型采用固定模型权重和分词器 SHA-256，ONNX Runtime 1.19.2 由 Tauri 构建按架构准备并签名，运行时从应用内按需加载。运行库的最低系统为 macOS 11.0。
 - 网页搜索工具在统一授权后发送审批所示查询词，每轮最多 7 次实际请求。模型收到摘要和出处，聊天记录只接收搜索查询、标题和链接。见 PRD 020。
 - AI 对话日志由用户在偏好设置主动开启，默认关闭。每个会话独立写入本地 JSONL，记录实际请求及 SSE，API Key 和认证头排除。见 `docs/assistant-trace.md`。

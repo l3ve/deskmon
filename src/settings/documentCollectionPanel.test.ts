@@ -21,6 +21,8 @@ it("资料集状态加载恢复后能查看文件和目录的处理结果", asyn
     usable: true,
     error: null,
     semanticModel: { kind: "checking" },
+    semanticEnabled: true,
+    semanticIndex: { kind: "waiting" },
     files: {
       readableCount: 2,
       issues: [
@@ -73,6 +75,8 @@ it("只有主动点击才下载模型，后台失败可重试且关键词状态�
       error: null,
       files: { readableCount: 2, issues: [], unreadableDirectories: [] },
       semanticModel: model,
+      semanticEnabled: true,
+      semanticIndex: { kind: "waiting" },
     };
   }, { shouldMockEvents: true });
   const panel = new DocumentCollectionPanel();
@@ -101,5 +105,63 @@ it("只有主动点击才下载模型，后台失败可重试且关键词状态�
 
   model = { kind: "ready" };
   await emit(DOCUMENT_COLLECTION_CHANGED);
-  await vi.waitFor(() => expect(panel.element.textContent).toContain("本地模型已就绪"));
+  await vi.waitFor(() => expect(panel.element.textContent).toContain("正在准备语义索引"));
+});
+
+it("语义检索开关独立于对话默认启用，并随索引状态更新", async () => {
+  mockWindows("settings");
+  let enabled = true;
+  let retries = 0;
+  let index: unknown = { kind: "building", completed: 1, total: 2 };
+  mockIPC((command, args) => {
+    if (command === "document_collection_set_semantic_enabled") {
+      enabled = (args as { enabled: boolean }).enabled;
+    }
+    if (command === "document_collection_retry_semantic_index") {
+      retries++;
+      index = { kind: "building", completed: 0, total: 2 };
+    }
+    if (command === "document_collection_status") return {
+      revision: 1,
+      directory: "/Users/example/materials",
+      enabledByDefault: true,
+      updating: false,
+      usable: true,
+      error: null,
+      files: { readableCount: 2, issues: [], unreadableDirectories: [] },
+      semanticModel: { kind: "ready" },
+      semanticEnabled: enabled,
+      semanticIndex: index,
+    };
+  }, { shouldMockEvents: true });
+  const panel = new DocumentCollectionPanel();
+  document.body.append(panel.element);
+  await panel.start();
+  const checkbox = (text: string) =>
+    Array.from(panel.element.querySelectorAll("label")).find(
+      label => label.textContent === text,
+    )?.querySelector("input");
+
+  await vi.waitFor(() => expect(checkbox("启用语义检索")?.checked).toBe(true));
+  expect(panel.element.textContent).toContain("正在建立语义索引 1/2");
+  checkbox("启用语义检索")!.click();
+  await vi.waitFor(() => expect(checkbox("启用语义检索")?.checked).toBe(false));
+  expect(enabled).toBe(false);
+  expect(checkbox("新对话默认启用")?.checked).toBe(true);
+
+  index = { kind: "failed", error: "无法建立语义索引" };
+  await emit(DOCUMENT_COLLECTION_CHANGED);
+  await vi.waitFor(() => expect(panel.element.textContent).toContain("无法建立语义索引"));
+  const retry = Array.from(panel.element.querySelectorAll("button")).find(
+    button => button.textContent === "重试建立索引",
+  )!;
+  expect(retry.hidden).toBe(false);
+  retry.click();
+  await vi.waitFor(() => expect(panel.element.textContent).toContain("正在建立语义索引 0/2"));
+  expect(retries).toBe(1);
+
+  index = { kind: "ready" };
+  await emit(DOCUMENT_COLLECTION_CHANGED);
+  await vi.waitFor(() => expect(panel.element.textContent).toContain("语义索引已就绪"));
+  expect(checkbox("启用语义检索")?.checked).toBe(false);
 });
