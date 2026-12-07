@@ -1,0 +1,16 @@
+//! The Agent's read-only access to the directory authorized as a document collection.
+
+pub(crate) mod desktop;
+mod index;
+mod passages;
+mod root;
+mod runtime;
+mod turn;
+
+pub(super) use index::Snapshot;
+pub(super) use root::CollectionRoot;
+pub(crate) use root::Preferences;
+pub(crate) use runtime::Runtime;
+pub(super) use turn::{
+    definition, remove_tool_history, resolve_markers, Citation, Turn, GUIDANCE, TOOL_NAME,
+};

@@ -4,6 +4,10 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
 import { DraftComposer } from "./composer";
+import {
+  DOCUMENT_COLLECTION_CHANGED, getDocumentCollectionStatus, renderDocumentCitations,
+  type DocumentCitation, type DocumentCollectionStatus,
+} from "./document-collection";
 import { attachmentIds, prepareDraft, type DraftPart } from "./draft";
 import { AssistantMemory } from "./memory";
 import { MarkdownReplies } from "./markdown";
@@ -20,6 +24,7 @@ interface Message {
   totalTokens?: number | null;
   usedSkills?: string[];
   webSearches?: WebSearch[];
+  documentCitations?: DocumentCitation[];
   completed?: boolean;
   memoryFeedback?: MemoryFeedback | null;
 }
@@ -35,6 +40,7 @@ interface Snapshot {
   approval?: ApprovalCard | null;
   sessionGrants?: SessionPermissionGrant[];
   attachments: Attachment[];
+  documentCollectionEnabled: boolean;
   attachmentConflict: AttachmentConflict | null;
   contextRevision: number;
   canCompact: boolean;
@@ -103,6 +109,7 @@ class AssistantController {
   private skillListRequest = 0;
   private skillListError: string | null = null;
   private readingAttachments = false;
+  private documentCollection: DocumentCollectionStatus | null = null;
 
   private readonly sessionPermissions = element("details", "assistant-session-permissions");
   private readonly sessionSummary = element("summary", "", "本会话授权 (0)");
@@ -136,6 +143,9 @@ class AssistantController {
   private readonly shelf = new AttachmentShelf(
     id => this.editor.insertAttachment(id), id => void this.removeAttachment(id, false),
   );
+  private readonly collectionShelf = element("div", "assistant-document-collection");
+  private readonly collectionToggle = action("资料集", "assistant-shelf-insert");
+  private readonly collectionStatus = element("span", "");
   private readonly inputHint = element("small", "assistant-hint");
   private readonly attachmentStatus = element("small", "assistant-hint assistant-attachment-status");
   private readonly contextStatus = element("small", "assistant-hint assistant-context-status");
@@ -173,7 +183,9 @@ class AssistantController {
     this.stream.append(this.emptyState, this.messages, this.memory.manualFeedback, this.approval, this.conflict, this.replyStatus);
     const workspace = element("section", "assistant-workspace");
     this.sessionPermissions.append(this.sessionSummary, this.sessionList);
-    workspace.append(this.keyPrompt, this.sessionPermissions, this.stream, this.shelf.root);
+    this.collectionStatus.setAttribute("role", "status");
+    this.collectionShelf.append(this.collectionToggle, this.collectionStatus);
+    workspace.append(this.keyPrompt, this.sessionPermissions, this.stream, this.shelf.root, this.collectionShelf);
 
     this.send.type = "submit";
 
@@ -202,6 +214,12 @@ class AssistantController {
       estimatedLimit: Boolean((this.exactUsage ?? this.estimatedUsage)?.blocked),
     }));
     this.restore.addEventListener("click", () => this.restoreRejectedDraft(true));
+    this.collectionToggle.addEventListener("click", () => {
+      const snapshot = this.snapshot;
+      if (snapshot) void this.run("assistant_set_document_collection_enabled", {
+        scopeId: snapshot.scopeId, enabled: !snapshot.documentCollectionEnabled,
+      });
+    });
     this.openSettings.addEventListener("click", () => void this.run("assistant_open_settings"));
     this.render();
   }
@@ -211,6 +229,7 @@ class AssistantController {
       await Promise.all([
         listen<Snapshot>("deskmon-assistant-state", ({ payload }) => this.accept(payload)),
         listen(SKILLS_CHANGED_EVENT, () => void this.refreshSkills()),
+        listen(DOCUMENT_COLLECTION_CHANGED, () => void this.refreshDocumentCollection()),
         getCurrentWebview().onDragDropEvent(({ payload }) => {
           this.composer.classList.toggle("is-dropping", payload.type === "enter" || payload.type === "over");
           if (payload.type === "drop") this.dropAttachments(payload.paths);
@@ -220,13 +239,23 @@ class AssistantController {
       this.feedback = String(error);
       this.renderError();
     }
-    await Promise.all([this.refresh(), this.refreshSkills()]);
+    await Promise.all([this.refresh(), this.refreshSkills(), this.refreshDocumentCollection()]);
     this.scheduleDraftCheck();
     window.addEventListener("focus", () => {
       this.exactUsage = null;
       void this.refresh().then(() => this.scheduleDraftCheck());
       void this.refreshSkills();
+      void this.refreshDocumentCollection();
     });
+  }
+
+  private async refreshDocumentCollection(): Promise<void> {
+    const status = await getDocumentCollectionStatus().catch(() => null);
+    if (!status || (this.documentCollection && status.revision <= this.documentCollection.revision)) return;
+    this.documentCollection = status;
+    this.exactUsage = null;
+    this.scheduleDraftCheck();
+    this.renderControls();
   }
 
   private async refreshSkills(): Promise<void> {
@@ -313,7 +342,8 @@ class AssistantController {
     this.syncAttachments();
     this.restoreRejectedDraft(false);
     if (scopeChanged || snapshot.contextRevision !== previous?.contextRevision
-      || snapshot.providerName !== previous?.providerName || snapshot.keyConfigured !== previous?.keyConfigured) {
+      || snapshot.providerName !== previous?.providerName || snapshot.keyConfigured !== previous?.keyConfigured
+      || snapshot.documentCollectionEnabled !== previous?.documentCollectionEnabled) {
       this.exactUsage = null;
       this.scheduleDraftCheck();
     }
@@ -322,7 +352,8 @@ class AssistantController {
       snapshot.messages.some((message, index) => {
         const old = previous?.messages[index];
         return message.text !== old?.text || message.completed !== old?.completed || message.replyId !== old?.replyId ||
-          message.totalTokens !== old?.totalTokens || message.webSearches?.length !== old?.webSearches?.length;
+          message.totalTokens !== old?.totalTokens || message.webSearches?.length !== old?.webSearches?.length
+          || message.documentCitations?.length !== old?.documentCitations?.length;
       });
     this.render();
     if (scopeChanged) {
@@ -688,6 +719,7 @@ class AssistantController {
           element("p", "assistant-message-author"),
           element("div", "assistant-message-text"),
           element("div", "assistant-web-searches"),
+          element("div", "assistant-document-citations"),
           element("p", "assistant-message-usage"),
           element("div", "assistant-memory-message-feedback"),
         );
@@ -704,16 +736,18 @@ class AssistantController {
       }
       const searches = message.role === "assistant" ? message.webSearches ?? [] : [];
       renderWebSearches(article.children[2] as HTMLElement, searches, this.openLink);
+      const citations = message.documentCitations ?? [];
+      renderDocumentCitations(article.children[3] as HTMLElement, citations, message.replyId);
       const showUsage = message.role === "assistant" && Boolean(message.completed);
-      const usage = article.children[3] as HTMLElement;
+      const usage = article.children[4] as HTMLElement;
       const tokenUsage = message.totalTokens == null
         ? "本次 token 用量未返回"
         : `本次消耗 ${message.totalTokens.toLocaleString("en-US")} tokens`;
       const skills = message.usedSkills?.length ? ` · Skill：${message.usedSkills.join("、")}` : "";
       setText(usage, tokenUsage + skills);
       usage.hidden = !showUsage;
-      this.memory.renderFeedback(article.children[4] as HTMLElement, message.memoryFeedback);
-      (article as HTMLElement).hidden = !message.text && !showUsage && !searches.length;
+      this.memory.renderFeedback(article.children[5] as HTMLElement, message.memoryFeedback);
+      (article as HTMLElement).hidden = !message.text && !showUsage && !searches.length && !citations.length;
     });
   }
 
@@ -765,6 +799,12 @@ class AssistantController {
     this.attachmentStatus.hidden = !this.readingAttachments && !this.pendingDrops;
     setText(this.attachmentStatus, this.readingAttachments ? "正在读取附件…" : "正在添加附件…");
     this.shelf.render(this.attachments, this.removingAttachments, this.readingAttachments || this.operation === "assistant_send");
+    const collection = this.documentCollection;
+    this.collectionShelf.hidden = !collection?.directory;
+    this.collectionToggle.setAttribute("aria-pressed", String(Boolean(snapshot?.documentCollectionEnabled)));
+    this.collectionToggle.disabled = !snapshot || busy;
+    setText(this.collectionStatus, collection?.updating ? "资料集更新中"
+      : collection?.error && !collection.usable ? "资料集暂不可用" : "");
     this.stopReply.hidden = !snapshot?.replyRunning && !snapshot?.compacting;
     setText(this.stopReply, snapshot?.compacting ? "取消压缩" : "停止回复");
     this.stopReply.disabled = busy;

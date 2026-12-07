@@ -2,6 +2,7 @@ use super::{
     attachment_edit::{ConflictDecision, EditModel, TurnEdits},
     attachments::{self, AddedAttachments, Draft, DraftFailure, DraftPart, DropPreflight},
     context::{self, LimitReason, Usage},
+    document_collection,
     memory::desktop as memory,
     permissions::{ApprovalDecision, PermissionRequest},
     session::{KeyStatus, PermissionSnapshot, Session, Snapshot},
@@ -74,6 +75,30 @@ pub(crate) fn handle_window_event(window: &Window, event: &WindowEvent) {
             let _ = window.hide();
         }
     }
+}
+
+pub(crate) fn initialize_document_collection(app: &AppHandle) -> Result<(), String> {
+    let enabled = document_collection::desktop::enabled_by_default(app)?;
+    update(app, |state| {
+        state.set_document_collection_enabled(enabled);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub(crate) fn assistant_set_document_collection_enabled(
+    window: WebviewWindow,
+    scope_id: u64,
+    enabled: bool,
+) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    update(window.app_handle(), |state| {
+        if state.scope_id() != scope_id {
+            return Err("对话已切换，请重试".into());
+        }
+        state.set_document_collection_enabled(enabled);
+        Ok(())
+    })
 }
 
 pub(crate) fn tool_permissions_changed(app: &AppHandle) -> Result<(), String> {
@@ -351,8 +376,10 @@ pub(crate) async fn assistant_reset(
     {
         return Ok(());
     }
+    let collection_default = document_collection::desktop::enabled_by_default(app)?;
     update(app, |state| {
         state.reset_chat();
+        state.set_document_collection_enabled(collection_default);
         memory::clear_pending(app);
         Ok(())
     })
@@ -470,6 +497,7 @@ struct DraftContext {
     authored: String,
     recent: Vec<String>,
     attachment_budget: usize,
+    document_collection: Option<document_collection::Snapshot>,
 }
 
 impl DraftContext {
@@ -496,8 +524,9 @@ impl DraftContext {
             self.has_attachment_history,
             has_attachments,
             client.supports_web_search(),
+            self.document_collection.is_some(),
         );
-        let tools = turn::request_tools(client, skills, memory);
+        let tools = turn::request_tools(client, skills, memory, self.document_collection.is_some());
         let fixed =
             context::message_tokens(&system, 0) + context::tool_tokens(&tools) + user_tokens;
         Usage::estimate(client.context_window(), fixed, self.history_tokens)
@@ -518,7 +547,8 @@ async fn resolve_draft(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let (scope, revision, history_tokens, has_attachment_history, recent) =
+    let published = app.state::<document_collection::Runtime>().snapshot()?;
+    let (scope, revision, history_tokens, has_attachment_history, recent, document_collection) =
         with_state(app, |state| {
             (
                 state.scope_id(),
@@ -526,6 +556,7 @@ async fn resolve_draft(
                 state.history_tokens(),
                 state.has_attachment_history(),
                 state.recent_memory_context(usize::MAX),
+                state.document_collection_for_turn(published),
             )
         })?;
     // This is a local attachment/Skill byte ceiling. History uses the token budget.
@@ -542,6 +573,7 @@ async fn resolve_draft(
         authored,
         recent,
         attachment_budget: budget.saturating_sub(skills.prompt().len()),
+        document_collection,
     };
     let draft = with_state(app, |state| {
         context.require_current(state)?;
@@ -722,6 +754,7 @@ pub(crate) async fn assistant_send(
         state.attachments.mark_sent(&items);
         context.skills = skills;
         context.memory = memory;
+        context.document_collection = draft_context.document_collection;
         if has_attachments {
             state.set_latest_memory_context(loaded.reference.clone());
             context.user_reference = Some(loaded.reference);

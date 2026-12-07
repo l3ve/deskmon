@@ -3,6 +3,7 @@ mod attachment_edit;
 mod attachments;
 mod context;
 pub(crate) mod desktop;
+pub(crate) mod document_collection;
 mod execution;
 pub(crate) mod memory;
 mod permissions;

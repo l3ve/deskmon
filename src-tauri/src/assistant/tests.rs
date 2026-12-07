@@ -26,6 +26,7 @@ fn add_completed_turn(state: &mut Session, user: &str, assistant: &str) {
                 ],
                 total_tokens: None,
                 used_skills: Vec::new(),
+                document_citations: None,
                 has_attachment_reference: false,
                 memory: None,
             }),
@@ -620,6 +621,7 @@ fn memory_commit_trace_distinguishes_no_changes_and_write_failure() {
             messages: Vec::new(),
             total_tokens: None,
             used_skills: Vec::new(),
+            document_citations: None,
             has_attachment_reference: false,
             memory: Some(Staged {
                 revision: 0,
@@ -789,6 +791,7 @@ fn memory_cannot_commit_after_the_original_reply_was_cancelled() {
         messages: Vec::new(),
         total_tokens: None,
         used_skills: Vec::new(),
+        document_citations: None,
         has_attachment_reference: false,
         memory: Some(crate::assistant::memory::turn::Staged {
             revision: 0,
@@ -1250,6 +1253,274 @@ fn a_reset_invalidates_old_reply_events() {
     assert!(state.append_reply(first.id, "过期回复").is_err());
     assert!(state.snapshot().messages.is_empty());
     assert!(!state.snapshot().reply_running);
+}
+
+#[tokio::test]
+async fn document_collection_question_cites_the_original_passage_and_opens_the_current_file() {
+    use crate::assistant::document_collection::{CollectionRoot, Snapshot};
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let materials = directory.path().join("materials");
+    let app_data = directory.path().join("app-data");
+    let hotel_directory = materials.join("travel");
+    fs::create_dir_all(&hotel_directory).unwrap();
+    let hotel = hotel_directory.join("hotel.md");
+    let evidence = "订单 ZK42 的酒店入住时间为 15:00。";
+    fs::write(&hotel, format!("# 入住须知\n\n{evidence}\n")).unwrap();
+    let index = Snapshot::build(
+        CollectionRoot::select(&materials).unwrap(),
+        &app_data,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let question = "ZK42 酒店订单几点入住？";
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        assert_eq!(request["messages"][1]["content"], question);
+        assert!(request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "search_document_collection" }));
+        assert!(!request.to_string().contains(evidence));
+        reply(
+            socket,
+            json!({"tool_calls":[{
+                "index":0,"id":"collection-search","type":"function",
+                "function":{"name":"search_document_collection","arguments":
+                    json!({"queries":["ZK42"]}).to_string()}
+            }]}),
+            "tool_calls",
+        );
+
+        let (socket, request) = recv_request(&listener);
+        let results: Value = serde_json::from_str(
+            request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let result = &results["evidence"][0];
+        assert_eq!(result["excerpt"], evidence);
+        assert_eq!(result["relativePath"], "travel/hotel.md");
+        let source = result["marker"].as_str().unwrap();
+        reply(
+            socket,
+            json!({"content":format!("酒店 15:00 可入住。{source} [资料999]")}),
+            "stop",
+        );
+    });
+
+    let mut state = Session::default();
+    let mut context = state
+        .begin_reply(question.into(), default_system_prompt())
+        .unwrap();
+    context.document_collection = Some(index);
+    let id = context.id;
+    let result = turn::complete_turn(
+        &client,
+        "sk-test",
+        context,
+        |text| state.append_reply(id, text).unwrap(),
+        |_, _| async { panic!("the collection uses only its own authorization") },
+    )
+    .await
+    .unwrap();
+    state.finish_reply(id, Ok(result)).unwrap();
+    server.join().unwrap();
+
+    fs::write(&hotel, "# 入住须知\n\n酒店已改为 16:00 入住。\n").unwrap();
+    let snapshot = serde_json::to_value(state.snapshot()).unwrap();
+    let citations = snapshot["messages"][1]["documentCitations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(citations.len(), 1);
+    assert_eq!(citations[0]["relativePath"], "travel/hotel.md");
+    assert_eq!(citations[0]["location"]["startLine"], 3);
+    assert_eq!(citations[0]["location"]["heading"], "入住须知");
+    assert_eq!(citations[0]["excerpt"], evidence);
+    assert!(!snapshot["messages"][1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("[资料999]"));
+    let source = state.document_citation(id, 1).unwrap();
+    assert_eq!(source.open_path().unwrap(), hotel.canonicalize().unwrap());
+    fs::remove_file(&hotel).unwrap();
+    assert!(source.open_path().is_err());
+    #[cfg(unix)]
+    {
+        let outside = directory.path().join("outside.md");
+        fs::write(&outside, "不属于资料集的文件").unwrap();
+        std::os::unix::fs::symlink(outside, &hotel).unwrap();
+        assert!(source.open_path().is_err());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn document_collection_uses_chinese_keywords_across_files_and_respects_the_chat_toggle() {
+    use crate::assistant::document_collection::{CollectionRoot, Snapshot};
+    use std::{fs, os::unix::fs::symlink};
+
+    let directory = tempfile::tempdir().unwrap();
+    let materials = directory.path().join("materials");
+    fs::create_dir(&materials).unwrap();
+    let flight = "我的航班计划 11:20 落地。";
+    let hotel = "本订单的酒店入住时间为 15:00。";
+    let conflict = "另一份确认单写着 16:00 入住。";
+    fs::write(materials.join("flight.txt"), format!("行程\n\n{flight}\n")).unwrap();
+    fs::write(
+        materials.join("hotel.markdown"),
+        format!("# 订单\n\n{hotel}\n"),
+    )
+    .unwrap();
+    fs::write(materials.join("second-order.txt"), conflict).unwrap();
+    let external = directory.path().join("outside.txt");
+    fs::write(&external, "OUTSIDE_TAG 落地入住").unwrap();
+    symlink(&external, materials.join("outside.txt")).unwrap();
+    let index = Snapshot::build(
+        CollectionRoot::select(&materials).unwrap(),
+        &directory.path().join("app-data"),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap(),
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        assert!(!request.to_string().contains(hotel));
+        reply(socket, json!({"content":"一路平安。"}), "stop");
+
+        let (socket, _) = recv_request(&listener);
+        reply(
+            socket,
+            json!({"tool_calls":[{
+                "index":0,"id":"collection-search","type":"function",
+                "function":{"name":"search_document_collection","arguments":
+                    json!({"queries":["落地","入住","OUTSIDE_TAG"]}).to_string()}
+            }]}),
+            "tool_calls",
+        );
+
+        let (socket, request) = recv_request(&listener);
+        let results: Value = serde_json::from_str(
+            request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let hits = results["evidence"].as_array().unwrap();
+        let cite = |expected: &str| {
+            hits.iter().find(|hit| hit["excerpt"] == expected).unwrap()["marker"]
+                .as_str()
+                .unwrap()
+        };
+        assert!(!results.to_string().contains("OUTSIDE_TAG"));
+        let answer = format!(
+            "11:20 落地。{} 入住时间存在冲突。{} {}",
+            cite(flight),
+            cite(hotel),
+            cite(conflict)
+        );
+        reply(socket, json!({"content":answer}), "stop");
+
+        let (socket, request) = recv_request(&listener);
+        assert!(!request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "search_document_collection" }));
+        let request_text = request.to_string();
+        assert!(!request_text.contains(flight));
+        assert!(!request_text.contains(hotel));
+        assert!(request_text.contains("11:20 落地。"));
+        reply(
+            socket,
+            json!({"content":"上条回答中的 11:20 是落地时间。"}),
+            "stop",
+        );
+
+        let (socket, request) = recv_request(&listener);
+        assert!(request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "search_document_collection" }));
+        reply(
+            socket,
+            json!({"tool_calls":[{
+                "index":0,"id":"collection-search","type":"function",
+                "function":{"name":"search_document_collection","arguments":
+                    json!({"queries":["退房"]}).to_string()}
+            }]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        let results: Value = serde_json::from_str(
+            request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(results["evidence"], json!([]));
+        reply(
+            socket,
+            json!({"content":"资料里没有找到退房时间。"}),
+            "stop",
+        );
+    });
+
+    let mut state = Session::default();
+    for (enabled, question) in [
+        (true, "把这句改短：祝你这一次的旅途一路平安。"),
+        (true, "我几点落地，酒店几点入住？"),
+        (false, "上条回答里的 11:20 是什么？"),
+        (true, "酒店几点退房？"),
+    ] {
+        state.set_document_collection_enabled(enabled);
+        let mut context = state
+            .begin_reply(question.into(), default_system_prompt())
+            .unwrap();
+        context.document_collection = state.document_collection_for_turn(Some(index.clone()));
+        let id = context.id;
+        let result = turn::complete_turn(
+            &client,
+            "sk-test",
+            context,
+            |text| state.append_reply(id, text).unwrap(),
+            |_, _| async { panic!("all requested tools belonged to the collection") },
+        )
+        .await
+        .unwrap();
+        state.finish_reply(id, Ok(result)).unwrap();
+    }
+    server.join().unwrap();
+    let snapshot = serde_json::to_value(state.snapshot()).unwrap();
+    assert!(snapshot["messages"][1]["documentCitations"].is_null());
+    assert_eq!(
+        snapshot["messages"][3]["documentCitations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(snapshot["messages"][5]["documentCitations"].is_null());
+    assert_eq!(snapshot["messages"][7]["text"], "资料里没有找到退房时间。");
 }
 
 #[path = "web_search_tests.rs"]

@@ -146,3 +146,25 @@
     border-bottom-color: #2d3931;
   }
 }
+
+.settings-document-default {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+}
+
+.settings-document-directory,
+.settings-document-issues {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-document-issues summary {
+  cursor: pointer;
+}
+
+.settings-document-issues ul {
+  margin-block: 6px 0;
+  padding-inline-start: 18px;
+}

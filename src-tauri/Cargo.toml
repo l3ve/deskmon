@@ -35,6 +35,8 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "str
 tokio = { version = "1", features = ["macros", "time", "sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tempfile = "3"
+rusqlite = { version = "0.38", features = ["bundled"] }
+rustix = { version = "1", features = ["fs"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-global-shortcut = "2.4.1"

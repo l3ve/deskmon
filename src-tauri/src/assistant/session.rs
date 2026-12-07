@@ -3,6 +3,7 @@ use super::{
     attachment_edit::{ConflictCard, ConflictDecision, Conflicts},
     attachments::{Attachment, DraftPart, Shelf},
     context::{self, Compaction, LimitReason, Summary},
+    document_collection::{self, Citation},
     execution,
     memory::turn::{Feedback as MemoryFeedback, Staged as StagedMemory},
     permissions::{
@@ -27,6 +28,7 @@ pub(super) struct Session {
     trace: TraceLog,
     revision: u64,
     scope_id: u64,
+    document_collection_enabled: Option<bool>,
     next_id: u64,
     key_status: Option<KeyStatus>,
     messages: Vec<Message>,
@@ -56,6 +58,8 @@ struct Message {
     used_skills: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     web_searches: Vec<web_search::Display>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    document_citations: Vec<Citation>,
     completed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_feedback: Option<MemoryFeedback>,
@@ -133,6 +137,7 @@ pub(crate) struct Snapshot {
     approval: Option<ApprovalCard>,
     session_grants: Vec<SessionGrant>,
     attachments: Vec<Attachment>,
+    document_collection_enabled: bool,
     attachment_conflict: Option<ConflictCard>,
     context_revision: u64,
     can_compact: bool,
@@ -179,6 +184,7 @@ impl Session {
                 .map(|pending| self.approval_previews.card(&pending)),
             session_grants: self.permissions.grants(),
             attachments: self.attachments.all(),
+            document_collection_enabled: self.document_collection_enabled(),
             attachment_conflict: self.attachment_conflicts.card(),
             context_revision: self.context_revision,
             can_compact: self.summary.is_some() || !self.history.is_empty(),
@@ -217,6 +223,7 @@ impl Session {
             self.trace_scope().record("session_ended", || json!({}));
         }
         self.scope_id += 1;
+        self.document_collection_enabled = None;
         self.messages.clear();
         self.history.clear();
         self.summary = None;
@@ -273,6 +280,7 @@ impl Session {
             total_tokens: None,
             used_skills: Vec::new(),
             web_searches: Vec::new(),
+            document_citations: Vec::new(),
             completed: false,
             memory_feedback: None,
             memory_context: None,
@@ -290,6 +298,7 @@ impl Session {
             id,
             requests: Arc::new(ModelRequests::new(trace.clone())),
             web_search: None,
+            document_collection: None,
             trace,
             text,
             system_prompt,
@@ -301,6 +310,39 @@ impl Session {
             skills: Default::default(),
             has_attachment_history: self.has_attachment_history(),
         })
+    }
+
+    pub(super) fn document_collection_enabled(&self) -> bool {
+        self.document_collection_enabled.unwrap_or(true)
+    }
+
+    pub(super) fn set_document_collection_enabled(&mut self, enabled: bool) {
+        self.document_collection_enabled = Some(enabled);
+    }
+
+    pub(super) fn document_collection_for_turn(
+        &self,
+        published: Option<document_collection::Snapshot>,
+    ) -> Option<document_collection::Snapshot> {
+        published.filter(|_| self.document_collection_enabled())
+    }
+
+    pub(super) fn document_citation(
+        &self,
+        reply_id: u64,
+        citation_id: usize,
+    ) -> Result<Citation, String> {
+        self.messages
+            .iter()
+            .find(|message| message.reply_id == Some(reply_id))
+            .and_then(|message| {
+                message
+                    .document_citations
+                    .iter()
+                    .find(|citation| citation.id == citation_id)
+            })
+            .cloned()
+            .ok_or_else(|| "此资料引用已失效".into())
     }
 
     pub(super) fn scope_id(&self) -> u64 {
@@ -525,6 +567,7 @@ impl Session {
                 total_tokens: None,
                 used_skills: Vec::new(),
                 web_searches: Vec::new(),
+                document_citations: Vec::new(),
                 completed: false,
                 memory_feedback: None,
                 memory_context: None,
@@ -651,7 +694,7 @@ impl Session {
             self.messages[index].completed = true;
         }
         match result {
-            Ok(turn) => {
+            Ok(mut turn) => {
                 let trace = self.trace_scope().turn(id);
                 let feedback = turn.memory.map(|staged| {
                     let staged_count = staged.drafts.len();
@@ -678,6 +721,20 @@ impl Session {
                     self.messages[index].total_tokens = turn.total_tokens;
                     self.messages[index].used_skills = turn.used_skills;
                     self.messages[index].memory_feedback = feedback;
+                }
+                if let Some(citations) = turn.document_citations {
+                    if let Some(index) = display_index {
+                        let message = &mut self.messages[index];
+                        message.document_citations =
+                            document_collection::resolve_markers(&mut message.text, &citations);
+                    }
+                    for message in &mut turn.messages {
+                        if let ChatMessage::Assistant(text)
+                        | ChatMessage::AssistantToolCalls { content: text, .. } = message
+                        {
+                            document_collection::resolve_markers(text, &citations);
+                        }
+                    }
                 }
                 self.history.push(HistoryTurn::new(
                     turn.messages,
@@ -716,6 +773,7 @@ impl Session {
             total_tokens: None,
             used_skills: Vec::new(),
             web_searches: Vec::new(),
+            document_citations: Vec::new(),
             completed: true,
             memory_feedback: None,
             memory_context: None,

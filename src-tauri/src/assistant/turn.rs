@@ -1,5 +1,6 @@
 use super::{
     context::{self, LimitReason},
+    document_collection,
     memory::{policy as memory_policy, turn as memory},
     session::message_bytes,
     skills::{TurnSkills, LOAD_SKILL},
@@ -59,6 +60,7 @@ pub(super) struct TurnResult {
     pub(super) messages: Vec<ChatMessage>,
     pub(super) total_tokens: Option<u64>,
     pub(super) used_skills: Vec<String>,
+    pub(super) document_citations: Option<Vec<document_collection::Citation>>,
     pub(super) has_attachment_reference: bool,
     pub(super) memory: Option<memory::Staged>,
 }
@@ -77,6 +79,7 @@ pub(super) struct TurnContext {
     pub(super) has_attachment_history: bool,
     pub(super) requests: Arc<ModelRequests>,
     pub(super) web_search: Option<web_search::Turn>,
+    pub(super) document_collection: Option<document_collection::Snapshot>,
 }
 
 pub(super) struct ModelRequests {
@@ -256,7 +259,10 @@ fn redact_private_content(
 }
 
 fn private_tool(name: &str) -> bool {
-    matches!(name, memory_policy::TOOL_NAME | web_search::NAME)
+    matches!(
+        name,
+        memory_policy::TOOL_NAME | web_search::NAME | document_collection::TOOL_NAME
+    )
 }
 
 fn redact_private_tool_calls(message: &mut Value, ids: &mut HashSet<String>) -> usize {
@@ -361,6 +367,7 @@ pub(super) fn system_message(
     has_attachment_history: bool,
     uses_attachments: bool,
     supports_web_search: bool,
+    document_collection_ready: bool,
 ) -> ChatMessage {
     system_prompt.push_str(REPLY_CHART_PROMPT);
     system_prompt.push_str(skills.prompt());
@@ -375,6 +382,9 @@ pub(super) fn system_message(
     if supports_web_search {
         system_prompt.push_str(web_search::PROMPT);
     }
+    if document_collection_ready {
+        system_prompt.push_str(document_collection::GUIDANCE);
+    }
     if let Some(memory) = memory {
         system_prompt.push_str(memory.prompt());
     }
@@ -385,11 +395,15 @@ pub(super) fn request_tools(
     client: &ChatClient,
     skills: &TurnSkills,
     memory: Option<&memory::Capture>,
+    document_collection_ready: bool,
 ) -> Vec<ToolDefinition> {
     let mut tools = tools::definitions();
     tools.extend(skills.definition());
     if client.supports_web_search() {
         tools.push(web_search::definition());
+    }
+    if document_collection_ready {
+        tools.push(document_collection::definition());
     }
     if memory.is_some_and(memory::Capture::proposing) {
         tools.push(memory_policy::definition());
@@ -410,6 +424,9 @@ where
 {
     let mut skills = context.skills;
     let mut memory = context.memory;
+    let mut documents = context
+        .document_collection
+        .map(document_collection::Turn::new);
     let trace = context.trace.with_secret(key);
     let has_attachment_reference = context.user_reference.is_some();
     let uses_attachments = context.user_content.is_some();
@@ -420,6 +437,7 @@ where
         context.has_attachment_history,
         uses_attachments,
         client.supports_web_search(),
+        documents.is_some(),
     )];
     messages.extend(context.history);
     let turn_start = messages.len();
@@ -428,7 +446,7 @@ where
 
     let mut call_ids = std::collections::HashSet::new();
     let mut tool_outcomes = Vec::new();
-    let tools = request_tools(client, &skills, memory.as_ref());
+    let tools = request_tools(client, &skills, memory.as_ref(), documents.is_some());
     let window = client.context_window();
     let image_tokens = window.map_or(0, |window| window.image_tokens);
     let mut tool_rounds = 0;
@@ -460,16 +478,12 @@ where
                 )
             }),
         };
-        if window.is_some()
-            && context::input_exceeds_window(
-                window,
-                schema_tokens
-                    + messages
-                        .iter()
-                        .map(|message| context::message_tokens(message, image_tokens))
-                        .sum::<usize>(),
-            )
-        {
+        let request_tokens = schema_tokens
+            + messages
+                .iter()
+                .map(|message| context::message_tokens(message, image_tokens))
+                .sum::<usize>();
+        if context::input_exceeds_window(window, request_tokens) {
             return Err(over_limit(LimitReason::FollowUp));
         }
         let completion = context
@@ -522,10 +536,13 @@ where
                     messages.split_off(turn_start)
                 };
                 memory::remove_tool_history(&mut history);
+                document_collection::remove_tool_history(&mut history);
                 return Ok(TurnResult {
                     messages: history,
                     total_tokens: context.requests.total_tokens(),
                     used_skills: skills.into_used_names(),
+                    document_citations: documents
+                        .and_then(document_collection::Turn::into_citations),
                     has_attachment_reference,
                     memory: memory.and_then(memory::Capture::finish),
                 });
@@ -575,11 +592,24 @@ where
                 };
                 skills.account_for(message_bytes([&message]));
                 messages.push(message);
+                let evidence_room = window.map_or(usize::MAX, |window| {
+                    let tool_call_tokens = context::message_tokens(
+                        messages
+                            .last()
+                            .expect("the assistant tool calls were appended"),
+                        image_tokens,
+                    );
+                    context::send_threshold(window.tokens)
+                        .min(window.tokens.saturating_sub(window.reply_tokens))
+                        .saturating_sub(request_tokens + tool_call_tokens + 120)
+                });
                 let batch = execute_tools(
                     calls,
                     context.cancel.clone(),
                     &mut skills,
                     memory.as_mut(),
+                    documents.as_mut(),
+                    evidence_room,
                     &trace,
                     blocked,
                     &mut execute_tool,
@@ -648,6 +678,7 @@ fn interrupted_history(
     if !private_material {
         retained.extend_from_slice(tool_messages);
         memory::remove_tool_history(&mut retained);
+        document_collection::remove_tool_history(&mut retained);
     }
     retained.push(ChatMessage::Assistant(status.clone()));
     InterruptedTurn {
@@ -668,6 +699,8 @@ async fn execute_tools<F, Fut>(
     cancel: CancellationToken,
     skills: &mut TurnSkills,
     mut memory: Option<&mut memory::Capture>,
+    mut documents: Option<&mut document_collection::Turn>,
+    mut evidence_room: usize,
     trace: &TraceContext,
     blocked: impl Fn(&str) -> Option<&'static str>,
     mut execute: F,
@@ -706,6 +739,11 @@ where
                     Err(error.tool_message().into())
                 }
             }
+        } else if call.name == document_collection::TOOL_NAME {
+            match documents.as_deref_mut() {
+                Some(documents) => documents.search(&call.arguments, evidence_room).await,
+                None => Err("当前对话未启用可用的资料集".into()),
+            }
         } else if call.name == LOAD_SKILL {
             skills.load(&call.arguments, &cancel).await
         } else {
@@ -716,26 +754,30 @@ where
         }
         let failed = result.is_err();
         let content = result.unwrap_or_else(|error| json!({"error":error}).to_string());
-        let outcome =
-            (!matches!(name.as_str(), LOAD_SKILL | memory_policy::TOOL_NAME)).then(|| {
-                let detail = if name == web_search::NAME {
-                    String::new()
+        let outcome = (!matches!(
+            name.as_str(),
+            LOAD_SKILL | memory_policy::TOOL_NAME | document_collection::TOOL_NAME
+        ))
+        .then(|| {
+            let detail = if name == web_search::NAME {
+                String::new()
+            } else {
+                let preview: String = content.chars().take(240).collect();
+                let suffix = if preview.len() < content.len() {
+                    "…"
                 } else {
-                    let preview: String = content.chars().take(240).collect();
-                    let suffix = if preview.len() < content.len() {
-                        "…"
-                    } else {
-                        ""
-                    };
-                    format!(" · {preview}{suffix}")
+                    ""
                 };
-                ToolOutcome {
-                    name,
-                    failed,
-                    detail,
-                }
-            });
+                format!(" · {preview}{suffix}")
+            };
+            ToolOutcome {
+                name,
+                failed,
+                detail,
+            }
+        });
         let message = ChatMessage::ToolResult { call_id, content };
+        evidence_room = evidence_room.saturating_sub(context::message_tokens(&message, 0));
         skills.account_for(message_bytes([&message]));
         messages.push((message, outcome));
     }
