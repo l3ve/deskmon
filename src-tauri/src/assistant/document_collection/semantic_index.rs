@@ -31,6 +31,22 @@ pub(super) const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS semantic_passages_by_digest ON semantic_passages(digest);";
 
+pub(super) const SELECTION_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS active_semantic_model (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version TEXT NOT NULL
+    );";
+
+pub(super) fn select_model(connection: &Connection, version: &str) -> Result<(), String> {
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO active_semantic_model (id, version) VALUES (1, ?1)",
+            [version],
+        )
+        .map_err(index_error)?;
+    Ok(())
+}
+
 pub(super) const CLEAR: &str = "
     DELETE FROM semantic_publication;
     DELETE FROM semantic_passages;

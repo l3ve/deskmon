@@ -29,8 +29,15 @@ export type DocumentCollectionSemanticModel =
   | { kind: "checking" }
   | { kind: "missing"; totalBytes: number }
   | { kind: "downloading"; downloadedBytes: number; totalBytes: number }
-  | { kind: "ready" }
+  | { kind: "ready"; version: string; label: string; update: DocumentCollectionModelUpdate | null }
   | { kind: "incompatible" | "failed"; error: string };
+
+type DocumentCollectionModelUpdate = { version: string; label: string } & (
+  | { kind: "available" | "waiting" }
+  | { kind: "downloading"; downloadedBytes: number; totalBytes: number }
+  | { kind: "building"; completed: number; total: number }
+  | { kind: "failed"; error: string }
+);
 
 type DocumentCollectionSemanticIndex =
   | { kind: "waiting" | "ready" }
@@ -83,6 +90,10 @@ export function removeDocumentCollectionDirectory(): Promise<void> {
 
 export function downloadDocumentCollectionModel(): Promise<void> {
   return invoke("document_collection_download_model");
+}
+
+export function updateDocumentCollectionModel(): Promise<void> {
+  return invoke("document_collection_update_model");
 }
 
 export function retryDocumentCollectionSemanticIndex(): Promise<void> {

@@ -107,13 +107,29 @@ pub(crate) fn document_collection_status(window: WebviewWindow) -> Result<Status
 
 #[tauri::command]
 pub(crate) fn document_collection_download_model(window: WebviewWindow) -> Result<(), String> {
+    start_model_download(window, false)
+}
+
+#[tauri::command]
+pub(crate) fn document_collection_update_model(window: WebviewWindow) -> Result<(), String> {
+    start_model_download(window, true)
+}
+
+fn start_model_download(window: WebviewWindow, upgrade: bool) -> Result<(), String> {
     require_window(&window, SETTINGS_WINDOW)?;
     let app = window.app_handle().clone();
     let data = app
         .path()
         .app_data_dir()
         .map_err(|_| "无法打开 Deskmon 的模型数据目录")?;
-    if let Some(download) = app.state::<Runtime>().semantic_model().begin_download()? {
+    let runtime = app.state::<Runtime>();
+    let model = runtime.semantic_model();
+    let download = if upgrade {
+        model.begin_update()?
+    } else {
+        model.begin_download()?
+    };
+    if let Some(download) = download {
         semantic_model_changed(&app);
         tauri::async_runtime::spawn(async move {
             download

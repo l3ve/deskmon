@@ -1,31 +1,23 @@
-use super::{
-    cache::{Verified, ARTIFACT_REVISION, MODEL_NAME},
-    Embedding, EmbeddingModel, EMBEDDING_DIM,
-};
+use super::{cache::Verified, Embedding, EmbeddingModel, EMBEDDING_DIM};
 use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
 use ort::{session::Session, value::Tensor};
-use std::{
-    env,
-    sync::{LazyLock, Mutex},
-};
+use std::{env, sync::Mutex};
 use tokenizers::{Tokenizer, TruncationParams};
 
 const MAX_BATCH_SIZE: usize = 16;
 
 const MAX_TOKENS: usize = 512;
 const QUERY_PREFIX: &str = "为这个句子生成表示以用于检索相关文章：";
-// The index identity includes both the pinned artifacts and the encoding rules.
-static VERSION: LazyLock<String> =
-    LazyLock::new(|| format!("{MODEL_NAME}/{ARTIFACT_REVISION}/cls-l2-v1"));
 const RUNTIME_LIBRARY: &str = "libonnxruntime.1.19.2.dylib";
 
 pub(in super::super) struct Encoder {
+    version: &'static str,
     tokenizer: Tokenizer,
     session: Mutex<Session>,
 }
 
 impl Encoder {
-    pub(super) fn load(artifacts: Verified) -> Result<Self, String> {
+    pub(super) fn load(version: &'static str, artifacts: Verified) -> Result<Self, String> {
         Self::initialize_runtime()?;
         let mut tokenizer = Tokenizer::from_bytes(artifacts.tokenizer).map_err(encode_error)?;
         tokenizer
@@ -43,6 +35,7 @@ impl Encoder {
             .commit_from_memory(&artifacts.weights)
             .map_err(encode_error)?;
         let encoder = Self {
+            version,
             tokenizer,
             session: Mutex::new(session),
         };
@@ -88,7 +81,7 @@ impl Encoder {
 
 impl EmbeddingModel for Encoder {
     fn version(&self) -> &str {
-        &VERSION
+        self.version
     }
 
     fn encode_query(&self, query: &str) -> Result<Embedding, String> {

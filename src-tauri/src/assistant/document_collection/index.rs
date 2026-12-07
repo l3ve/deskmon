@@ -141,6 +141,11 @@ pub(super) struct Staged<'a> {
 }
 
 impl Staged<'_> {
+    pub(super) fn commit_model(self, version: &str) -> Result<Snapshot, String> {
+        semantic_index::select_model(&self.transaction, version)?;
+        self.commit()
+    }
+
     pub(super) fn commit(self) -> Result<Snapshot, String> {
         self.transaction.commit().map_err(index_error)?;
         self.index
@@ -169,21 +174,10 @@ impl Index {
     }
 
     pub(super) fn open(root: CollectionRoot, app_data: &Path) -> Result<Self, String> {
-        let directory = app_data.join(STORAGE_DIRECTORY);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)
-            .map_err(index_error)?;
-        let database = directory.join(DATABASE_NAME);
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&database)
-            .map_err(index_error)?;
-        let index = Self { root, database };
+        let index = Self {
+            root,
+            database: Self::prepare_database(app_data)?,
+        };
         let mut connection = index.writer()?;
         connection
             .execute_batch("PRAGMA journal_mode=WAL;")
@@ -221,6 +215,9 @@ impl Index {
         schema
             .execute_batch(semantic_index::SCHEMA)
             .map_err(index_error)?;
+        schema
+            .execute_batch(semantic_index::SELECTION_SCHEMA)
+            .map_err(index_error)?;
         let has_revision: bool = schema
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('publication') WHERE name = 'revision')",
@@ -249,6 +246,65 @@ impl Index {
         }
         schema.commit().map_err(index_error)?;
         Ok(index)
+    }
+
+    fn prepare_database(app_data: &Path) -> Result<PathBuf, String> {
+        let directory = app_data.join(STORAGE_DIRECTORY);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .map_err(index_error)?;
+        let database = directory.join(DATABASE_NAME);
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&database)
+            .map_err(index_error)?;
+        Ok(database)
+    }
+
+    pub(super) fn selected_semantic_model(app_data: &Path) -> Result<Option<String>, String> {
+        let database = app_data.join(STORAGE_DIRECTORY).join(DATABASE_NAME);
+        if !database.try_exists().map_err(index_error)? {
+            return Ok(None);
+        }
+        let connection = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(index_error)?;
+        let has_selection: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'active_semantic_model')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(index_error)?;
+        if !has_selection {
+            return Ok(None);
+        }
+        connection
+            .query_row(
+                "SELECT version FROM active_semantic_model WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(index_error)
+    }
+
+    pub(super) fn remember_first_semantic_model(
+        app_data: &Path,
+        version: &str,
+    ) -> Result<(), String> {
+        let database = Self::prepare_database(app_data)?;
+        let mut connection = Connection::open(database).map_err(index_error)?;
+        let transaction = connection.transaction().map_err(index_error)?;
+        transaction
+            .execute_batch(semantic_index::SELECTION_SCHEMA)
+            .map_err(index_error)?;
+        semantic_index::select_model(&transaction, version)?;
+        transaction.commit().map_err(index_error)
     }
 
     fn writer(&self) -> Result<Connection, String> {
