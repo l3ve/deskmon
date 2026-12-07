@@ -2,6 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   DOCUMENT_COLLECTION_CHANGED,
   chooseDocumentCollectionDirectory,
+  downloadDocumentCollectionModel,
   getDocumentCollectionStatus,
   removeDocumentCollectionDirectory,
   setDocumentCollectionDefault,
@@ -24,6 +25,9 @@ export class DocumentCollectionPanel {
   private readonly issues = element("details", "settings-document-issues");
   private readonly issueSummary = element("summary", "");
   private readonly issueList = element("ul", "");
+  private readonly model = element("div", "settings-document-model");
+  private readonly modelStatus = element("p", "cli-tool-feedback");
+  private readonly downloadModel = element("button", "ghost-button", "下载模型");
   readonly element = element("section", "settings-assistant-form");
 
   constructor() {
@@ -39,9 +43,15 @@ export class DocumentCollectionPanel {
       "Deskmon 在本机读取所选目录及其子目录。对话启用资料集时，回答所需的原文片段会交给当前配置的模型服务。");
     this.progress.setAttribute("role", "status");
     this.issues.append(this.issueSummary, this.issueList);
-    this.element.append(title, description, this.directory, actions, defaultLabel, this.progress, this.issues);
+    this.downloadModel.type = "button";
+    this.modelStatus.setAttribute("role", "status");
+    const modelActions = element("div", "screenshot-directory-actions");
+    modelActions.append(this.downloadModel);
+    this.model.append(element("h4", "field-label", "语义检索"), this.modelStatus, modelActions);
+    this.element.append(title, description, this.directory, actions, defaultLabel, this.progress, this.issues, this.model);
     this.choose.addEventListener("click", () => void this.change(chooseDocumentCollectionDirectory));
     this.remove.addEventListener("click", () => void this.change(removeDocumentCollectionDirectory));
+    this.downloadModel.addEventListener("click", () => void this.change(downloadDocumentCollectionModel));
     this.defaultEnabled.addEventListener("change", () => {
       const enabled = this.defaultEnabled.checked;
       void this.change(() => setDocumentCollectionDefault(enabled));
@@ -120,5 +130,42 @@ export class DocumentCollectionPanel {
     this.progress.textContent = message;
     this.progress.classList.toggle("error", Boolean(error));
     if (!status) this.issues.hidden = true;
+    this.renderModel();
+  }
+
+  private renderModel(): void {
+    const model = this.status?.semanticModel;
+    this.model.hidden = !model;
+    if (!model) return;
+    let message: string;
+    let action = "";
+    switch (model.kind) {
+      case "checking":
+        message = "正在检查本地模型";
+        break;
+      case "missing":
+        message = `未安装本地模型（约 ${(model.totalBytes / 1_000_000).toFixed(1)} MB）`;
+        action = "下载模型";
+        break;
+      case "downloading":
+        message = `正在下载本地模型 ${Math.floor((100 * model.downloadedBytes) / model.totalBytes)}%`;
+        break;
+      case "ready":
+        message = "本地模型已就绪";
+        break;
+      case "incompatible":
+        message = model.error;
+        action = "重新下载";
+        break;
+      case "failed":
+        message = model.error;
+        action = "重试下载";
+        break;
+    }
+    this.modelStatus.textContent = message;
+    this.modelStatus.classList.toggle("error", model.kind === "failed" || model.kind === "incompatible");
+    this.downloadModel.textContent = action;
+    this.downloadModel.hidden = !action;
+    this.downloadModel.disabled = this.busy;
   }
 }

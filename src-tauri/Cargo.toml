@@ -53,9 +53,12 @@ core-graphics = { version = "0.25", features = ["elcapitan"] }
 libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSPasteboard", "NSRunningApplication", "NSWorkspace", "libc"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSProcessInfo", "NSString"] }
 objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["PDFDocument", "PDFPage"] }
 security-framework = "3"
+# Load the signed application runtime only when semantic encoding is requested.
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "api-19"] }
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 
 [patch.crates-io]
 # Backport upstream's macOS exclusive registration fix; see vendor README.deskmon.md.

@@ -15,12 +15,20 @@ export interface DocumentCollectionStatus {
   updating: boolean;
   usable: boolean;
   error: string | null;
+  semanticModel: DocumentCollectionSemanticModel;
   files: {
     readableCount: number;
     issues: { relativePath: string; kind: "partial" | "failed"; reason: string }[];
     unreadableDirectories: { relativePath: string; reason: string }[];
   };
 }
+
+export type DocumentCollectionSemanticModel =
+  | { kind: "checking" }
+  | { kind: "missing"; totalBytes: number }
+  | { kind: "downloading"; downloadedBytes: number; totalBytes: number }
+  | { kind: "ready" }
+  | { kind: "incompatible" | "failed"; error: string };
 
 interface TableCell {
   table: number;
@@ -64,6 +72,10 @@ export function chooseDocumentCollectionDirectory(): Promise<void> {
 
 export function removeDocumentCollectionDirectory(): Promise<void> {
   return invoke("document_collection_remove_directory");
+}
+
+export function downloadDocumentCollectionModel(): Promise<void> {
+  return invoke("document_collection_download_model");
 }
 
 export function setDocumentCollectionDefault(enabled: boolean): Promise<void> {

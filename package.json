@@ -9,7 +9,8 @@
     "build": "tsc && vite build",
     "test": "vitest run",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "node scripts/tauri.mjs",
+    "prepare:semantic-runtime": "node scripts/tauri.mjs prepare-semantic-runtime"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.5",

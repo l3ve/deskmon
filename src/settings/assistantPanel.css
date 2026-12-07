@@ -168,3 +168,12 @@
   margin-block: 6px 0;
   padding-inline-start: 18px;
 }
+
+.settings-document-model:not([hidden]) {
+  display: grid;
+  gap: 6px;
+}
+
+.settings-document-model h4 {
+  margin: 0;
+}

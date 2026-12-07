@@ -1,5 +1,6 @@
 use super::{
     index::{index_error, FileSummary, Index, Staged},
+    semantic_model,
     watch::{Batch, Watch},
     CollectionRoot, Preferences, Snapshot,
 };
@@ -14,7 +15,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
-pub(crate) struct Runtime(Mutex<State>);
+pub(crate) struct Runtime(Mutex<State>, semantic_model::Model);
 
 #[derive(Default)]
 struct State {
@@ -53,6 +54,7 @@ pub(crate) struct Status {
     usable: bool,
     error: Option<String>,
     files: FileSummary,
+    semantic_model: semantic_model::Status,
 }
 
 #[derive(Serialize)]
@@ -92,8 +94,9 @@ impl Runtime {
 
     pub(super) fn status(&self) -> Result<Status, String> {
         let state = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        let (model_revision, semantic_model) = self.semantic_model().status()?;
         Ok(Status {
-            revision: state.revision,
+            revision: state.revision + model_revision,
             directory: state
                 .preferences
                 .root
@@ -108,7 +111,12 @@ impl Runtime {
                 .as_ref()
                 .map(|index| index.files().clone())
                 .unwrap_or_default(),
+            semantic_model,
         })
+    }
+
+    pub(super) fn semantic_model(&self) -> &semantic_model::Model {
+        &self.1
     }
 
     pub(in crate::assistant) fn snapshot(&self) -> Result<Option<Snapshot>, String> {

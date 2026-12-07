@@ -3,6 +3,7 @@
 - **状态** 已实现并覆盖安装，真实 DeepSeek 问答已验证资料引用。需求来自 2026-12-05 至 2026-12-07 的资料集讨论。 [实现 Issue #44](https://github.com/l3ve/deskmon/issues/44)
 - **创建日期** 2026-12-07。
 - **关联需求** 文件工具授权见 [PRD 013](013-ai-file-tool-permissions.md)，附件见 [PRD 015](015-ai-conversation-attachments.md)，对话上下文见 [PRD 018](018-ai-context-compaction.md)，网页搜索见 [PRD 020](020-ai-web-search.md)。
+- **后续扩展** 普通问答的本地向量召回、模型管理与扩展验收见 [PRD 022](022-ai-document-collection-semantic-search.md)。
 
 ## 问题与目标
 
