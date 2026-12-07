@@ -1288,34 +1288,25 @@ async fn document_collection_question_cites_the_original_passage_and_opens_the_c
     let question = "ZK42 酒店订单几点入住？";
     let server = thread::spawn(move || {
         let (socket, request) = recv_request(&listener);
-        assert_eq!(request["messages"][1]["content"], question);
-        assert!(request["tools"]
-            .as_array()
-            .unwrap()
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["content"], question);
+        let evidence = messages
             .iter()
-            .any(|tool| { tool["function"]["name"] == "search_document_collection" }));
-        assert!(!request.to_string().contains(evidence));
-        reply(
-            socket,
-            json!({"tool_calls":[{
-                "index":0,"id":"collection-search","type":"function",
-                "function":{"name":"search_document_collection","arguments":
-                    json!({"queries":["ZK42"]}).to_string()}
-            }]}),
-            "tool_calls",
-        );
-
-        let (socket, request) = recv_request(&listener);
-        let results: Value = serde_json::from_str(
-            request["messages"].as_array().unwrap().last().unwrap()["content"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
-        let result = &results["evidence"][0];
-        assert_eq!(result["excerpt"], evidence);
-        assert_eq!(result["relativePath"], "travel/hotel.md");
-        let source = result["marker"].as_str().unwrap();
+            .filter(|message| message["role"] == "tool")
+            .filter_map(|message| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
+            .find_map(|payload| {
+                payload["evidence"]
+                    .as_array()?
+                    .iter()
+                    .find(|hit| hit["excerpt"] == evidence)
+                    .cloned()
+            });
+        let Some(evidence) = evidence else {
+            reply(socket, json!({"content":"我没有看到资料。"}), "stop");
+            panic!("the first model request did not include the locally indexed evidence");
+        };
+        assert_eq!(evidence["relativePath"], "travel/hotel.md");
+        let source = evidence["marker"].as_str().unwrap();
         reply(
             socket,
             json!({"content":format!("酒店 15:00 可入住。{source} [资料999]")}),
@@ -1355,7 +1346,9 @@ async fn document_collection_question_cites_the_original_passage_and_opens_the_c
         .as_str()
         .unwrap()
         .contains("[资料999]"));
-    let source = state.document_citation(id, 1).unwrap();
+    let source = state
+        .document_citation(id, citations[0]["id"].as_u64().unwrap() as usize)
+        .unwrap();
     assert_eq!(source.open_path().unwrap(), hotel.canonicalize().unwrap());
     fs::remove_file(&hotel).unwrap();
     assert!(source.open_path().is_err());
@@ -1422,6 +1415,11 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
     let server = thread::spawn(move || {
         let (socket, request) = recv_request(&listener);
         assert!(!request.to_string().contains(hotel));
+        assert!(!request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool"));
         reply(socket, json!({"content":"一路平安。"}), "stop");
 
         let (socket, _) = recv_request(&listener);
@@ -1436,19 +1434,25 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
         );
 
         let (socket, request) = recv_request(&listener);
-        let results: Value = serde_json::from_str(
-            request["messages"].as_array().unwrap().last().unwrap()["content"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
-        let hits = results["evidence"].as_array().unwrap();
+        let hits = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .flat_map(|message| {
+                let result: Value =
+                    serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+                result["evidence"].as_array().cloned().unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
         let cite = |expected: &str| {
             hits.iter().find(|hit| hit["excerpt"] == expected).unwrap()["marker"]
                 .as_str()
                 .unwrap()
         };
-        assert!(!results.to_string().contains("OUTSIDE_TAG"));
+        assert!(hits
+            .iter()
+            .all(|hit| !hit["excerpt"].as_str().unwrap().contains("OUTSIDE_TAG")));
         let pdf_hit = hits.iter().find(|hit| hit["relativePath"] == "ticket.pdf");
         let Some(pdf_hit) = pdf_hit else {
             // Send a valid terminal response so a failing assertion cannot leave the model client waiting.
@@ -1534,7 +1538,7 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
 
     let mut state = Session::default();
     for (enabled, question) in [
-        (true, "把这句改短：祝你这一次的旅途一路平安。"),
+        (true, "能不能把这句改短：祝你入住酒店期间一路平安？"),
         (true, "我几点落地，酒店几点入住？"),
         (false, "上条回答里的 11:20 是什么？"),
         (true, "酒店几点退房？"),
