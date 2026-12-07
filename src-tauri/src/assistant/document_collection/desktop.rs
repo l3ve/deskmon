@@ -26,7 +26,23 @@ pub(in crate::assistant) fn enabled_by_default(app: &AppHandle) -> Result<bool, 
 }
 
 pub(crate) fn initialize(app: &AppHandle) -> Result<(), String> {
+    let model_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = model_app
+            .path()
+            .app_data_dir()
+            .map_err(|_| "无法打开 Deskmon 的模型数据目录".to_owned());
+        model_app
+            .state::<Runtime>()
+            .semantic_model()
+            .restore(data.as_deref().map_err(Clone::clone));
+        semantic_model_changed(&model_app);
+    });
     reconfigure(app, preferences(app)?, true)
+}
+
+fn semantic_model_changed(app: &AppHandle) {
+    let _ = app.emit(STATE_EVENT, ());
 }
 
 fn reconfigure(
@@ -76,6 +92,25 @@ fn reconfigure(
 pub(crate) fn document_collection_status(window: WebviewWindow) -> Result<Status, String> {
     require_window(&window, SETTINGS_WINDOW)?;
     window.state::<Runtime>().status()
+}
+
+#[tauri::command]
+pub(crate) fn document_collection_download_model(window: WebviewWindow) -> Result<(), String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    let app = window.app_handle().clone();
+    let data = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "无法打开 Deskmon 的模型数据目录")?;
+    if let Some(download) = app.state::<Runtime>().semantic_model().begin_download()? {
+        semantic_model_changed(&app);
+        tauri::async_runtime::spawn(async move {
+            download
+                .install(&data, || semantic_model_changed(&app))
+                .await;
+        });
+    }
+    Ok(())
 }
 
 #[tauri::command]

@@ -6,10 +6,13 @@ mod index;
 mod passages;
 mod root;
 mod runtime;
+mod semantic_model;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
 mod turn;
 mod watch;
+
+const STORAGE_DIRECTORY: &str = "document-collection";
 
 pub(super) use coverage::Report;
 pub(super) use index::Snapshot;

@@ -146,6 +146,7 @@ npm run tauri -- build
 ```
 
 项目配置使用 `Apple Development` 签名。执行打包后，应按项目规则覆盖安装并重新打开应用，再完成真实桌面验收。
+在 macOS 上，`npm run tauri dev` 和 `npm run tauri build` 会按构建架构准备并校验本地语义模型所需的 ONNX Runtime。打包时由 Tauri 签名并将运行库放入应用。模型权重由用户从资料集设置按需下载。直接运行 `cargo check` 或 `cargo test` 无需准备运行库。验证真实模型时，可先运行 `npm run prepare:semantic-runtime`。
 
 ## 文档
 

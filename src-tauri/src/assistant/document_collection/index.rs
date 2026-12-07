@@ -1,4 +1,4 @@
-use super::{passages, CollectionRoot};
+use super::{passages, semantic_model, CollectionRoot, STORAGE_DIRECTORY};
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
@@ -12,7 +12,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const INDEX_DIRECTORY: &str = "document-collection";
 const DATABASE_NAME: &str = "collection.sqlite3";
 
 #[derive(Clone)]
@@ -147,21 +146,20 @@ struct Change {
 
 impl Index {
     pub(super) fn watch_exclusions(root: &CollectionRoot, app_data: &Path) -> Vec<PathBuf> {
-        let directory = app_data.join(INDEX_DIRECTORY);
+        let directory = app_data.join(STORAGE_DIRECTORY);
         if directory != root.path() {
             return vec![directory];
         }
-        [
-            DATABASE_NAME.to_owned(),
-            format!("{DATABASE_NAME}-wal"),
-            format!("{DATABASE_NAME}-shm"),
+        vec![
+            directory.join(DATABASE_NAME),
+            directory.join(format!("{DATABASE_NAME}-wal")),
+            directory.join(format!("{DATABASE_NAME}-shm")),
+            semantic_model::cache_directory(app_data),
         ]
-        .map(|name| directory.join(name))
-        .into()
     }
 
     pub(super) fn open(root: CollectionRoot, app_data: &Path) -> Result<Self, String> {
-        let directory = app_data.join(INDEX_DIRECTORY);
+        let directory = app_data.join(STORAGE_DIRECTORY);
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
