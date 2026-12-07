@@ -534,6 +534,31 @@ impl Snapshot {
         Ok(hits)
     }
 
+    pub(super) fn search_for_prefetch(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<Match>, String> {
+        // A repeated keyword in one section should leave room for evidence from other sections.
+        let mut sections = HashSet::new();
+        let mut distinct = Vec::new();
+        let mut remaining = Vec::new();
+        for hit in self.search(&[query], limit * 3)? {
+            let section = (
+                hit.relative_path.clone(),
+                hit.location.heading().map(str::to_owned),
+            );
+            if sections.insert(section) {
+                distinct.push(hit);
+            } else {
+                remaining.push(hit);
+            }
+        }
+        distinct.extend(remaining);
+        distinct.truncate(limit);
+        Ok(distinct)
+    }
+
     pub(super) fn search(&self, queries: &[String], limit: usize) -> Result<Vec<Match>, String> {
         let connection = self.0.reader.lock().map_err(search_error)?;
         let mut statement = connection

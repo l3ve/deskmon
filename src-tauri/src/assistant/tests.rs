@@ -1259,6 +1259,92 @@ fn a_reset_invalidates_old_reply_events() {
 }
 
 #[tokio::test]
+async fn a_colloquial_question_receives_work_history_despite_repeated_keyword_matches() {
+    use crate::assistant::document_collection::{CollectionRoot, Snapshot};
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let evidence = "此前任职于云杉软件公司，负责前端开发和设计系统，也参与技术方案评审和团队交付。";
+    fs::write(
+        directory.path().join("notes.md"),
+        format!(
+            "# 项目记录\n\n公司日报。\n\n公司月报。\n\n公司周报。\n\n# 工作经历\n\n{evidence}\n"
+        ),
+    )
+    .unwrap();
+    let index = Snapshot::build(
+        CollectionRoot::select(directory.path()).unwrap(),
+        &directory.path().join("app-data"),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let question = "我上一家公司叫啥";
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["content"], question);
+        let work_history = messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .filter_map(|message| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
+            .find_map(|payload| {
+                payload["evidence"]
+                    .as_array()?
+                    .iter()
+                    .find(|hit| hit["excerpt"] == evidence)
+                    .cloned()
+            });
+        let Some(work_history) = work_history else {
+            reply(socket, json!({"content":"资料里没有找到。"}), "stop");
+            panic!("the first model request omitted the work history");
+        };
+        assert_eq!(work_history["location"]["heading"], "工作经历");
+        let marker = work_history["marker"].as_str().unwrap();
+        reply(
+            socket,
+            json!({"content":format!("你上一家公司是云杉软件公司。{marker}")}),
+            "stop",
+        );
+    });
+
+    let mut state = Session::default();
+    let mut context = state
+        .begin_reply(question.into(), default_system_prompt())
+        .unwrap();
+    context.document_collection = Some(index);
+    let id = context.id;
+    let result = turn::complete_turn(
+        &client,
+        "sk-test",
+        context,
+        |text| state.append_reply(id, text).unwrap(),
+        |_, _| async { panic!("the first model request already has the local evidence") },
+    )
+    .await
+    .unwrap();
+    state.finish_reply(id, Ok(result)).unwrap();
+    server.join().unwrap();
+
+    let snapshot = serde_json::to_value(state.snapshot()).unwrap();
+    assert!(snapshot["messages"][1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("云杉软件公司"));
+    assert_eq!(
+        snapshot["messages"][1]["documentCitations"][0]["excerpt"],
+        evidence
+    );
+}
+
+#[tokio::test]
 async fn document_collection_question_cites_the_original_passage_and_opens_the_current_file() {
     use crate::assistant::document_collection::{CollectionRoot, Snapshot};
     use std::fs;
