@@ -69,6 +69,7 @@
 - `docs/prds/018-ai-context-compaction.md`：对话上下文预算、手动压缩、超限恢复和诊断日志的规格。
 - `docs/prds/019-ai-conversation-streaming-markdown.md`：AI 对话回答正文的流式 Markdown 格式、工具调用边界、验收场景和内嵌图表需求。
 - `docs/prds/020-ai-web-search.md`：AI 对话网页搜索的工具执行、逐次联网审批、结果展示和验收规格。
+- `docs/prds/021-ai-document-collection.md`：资料集产品规格，涵盖递归目录、本地 SQLite/FTS5、按轮固定索引版本、证据引用和已确认的功能边界。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
 - `.ai/logs/`: 按日期保存工程日志；历史日志保持原貌。
