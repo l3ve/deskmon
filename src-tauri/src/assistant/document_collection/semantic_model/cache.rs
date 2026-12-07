@@ -161,7 +161,14 @@ impl Artifact {
             return Err(format!("下载的模型文件 {name} 大小不符"));
         }
         let mut bytes = Vec::with_capacity(self.bytes as usize);
-        while let Some(chunk) = response.chunk().await.map_err(download_error)? {
+        let read_error = |error: reqwest::Error| {
+            if error.is_timeout() {
+                format!("下载模型文件 {name} 超时")
+            } else {
+                format!("模型文件 {name} 下载中断。{}", error.without_url())
+            }
+        };
+        while let Some(chunk) = response.chunk().await.map_err(read_error)? {
             if bytes.len() as u64 + chunk.len() as u64 > self.bytes {
                 return Err(format!("下载的模型文件 {name} 超出预期大小"));
             }
