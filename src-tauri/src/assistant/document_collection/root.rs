@@ -1,6 +1,7 @@
 use rustix::fs::{self as fd, Dir, FileType, Mode, OFlags, CWD};
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsStr,
     fs::File,
     io,
     path::{Component, Path, PathBuf},
@@ -71,28 +72,85 @@ impl CollectionRoot {
     }
 
     pub(super) fn open_path(&self, relative: &Path) -> io::Result<PathBuf> {
+        let (dir, name) = self.open_parent(relative)?;
+        open_regular_file(&dir, Path::new(name))?;
+        Ok(self.path.join(relative))
+    }
+
+    fn open_parent<'a>(&self, relative: &'a Path) -> io::Result<(File, &'a OsStr)> {
         let mut dir = self.open()?;
         let mut components = relative.components().peekable();
         while let Some(Component::Normal(name)) = components.next() {
             if components.peek().is_none() {
-                open_regular_file(&dir, Path::new(name))?;
-                return Ok(self.path.join(relative));
+                return Ok((dir, name));
             }
             dir = File::from(fd::openat(&dir, name, DIRECTORY, Mode::empty())?);
         }
         Err(io::Error::other("无效的资料相对路径"))
     }
 
+    pub(super) fn verify_stamp(&self, relative: &Path, stamp: &str) -> Result<(), String> {
+        let (dir, name) = self.open_parent(relative).map_err(scan_error)?;
+        let stat = fd::statat(&dir, name, fd::AtFlags::SYMLINK_NOFOLLOW).map_err(scan_error)?;
+        if fingerprint(&stat) != stamp {
+            return Err("文件在读取期间已更改".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self) -> Result<(), String> {
+        self.open()
+            .map(|_| ())
+            .map_err(|error| format!("资料集目录暂不可用：{error}"))
+    }
+
     pub(super) fn visit(
         &self,
+        scope: &Path,
         cancel: &CancellationToken,
         supports: impl Fn(&Path) -> bool,
-        mut visit: impl FnMut(&Path, io::Result<File>) -> Result<(), String>,
+        mut visit: impl FnMut(&Path, Candidate<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let dir = self.open().map_err(|error| error.to_string())?;
-        visit_tree(&dir, Path::new(""), cancel, &supports, &mut visit)?;
-        self.open().map_err(|error| error.to_string())?;
-        Ok(())
+        let mut dir = self.open().map_err(scan_error)?;
+        if scope.as_os_str().is_empty() {
+            return visit_tree(&dir, scope, cancel, &supports, &mut visit);
+        }
+
+        let mut components = scope.components().peekable();
+        while let Some(Component::Normal(name)) = components.next() {
+            if components.peek().is_none() {
+                return visit_entry(&dir, Path::new(name), scope, cancel, &supports, &mut visit);
+            }
+            match fd::openat(&dir, name, DIRECTORY, Mode::empty()) {
+                Ok(child) => dir = File::from(child),
+                Err(error) if absent(error) => return Ok(()),
+                Err(error) => return Err(scan_error(error)),
+            }
+        }
+        Err("无效的资料相对路径".into())
+    }
+}
+
+pub(super) struct Candidate<'a> {
+    directory: &'a File,
+    name: &'a Path,
+    pub(super) stamp: String,
+}
+
+impl Candidate<'_> {
+    pub(super) fn read<T>(
+        self,
+        parse: impl FnOnce(File) -> Result<T, String>,
+    ) -> Result<Result<T, String>, String> {
+        let file = match open_regular_file(self.directory, self.name) {
+            Ok(file) => file,
+            Err(error) => return Ok(Err(format!("无法打开：{error}"))),
+        };
+        let stat = fd::fstat(&file).map_err(scan_error)?;
+        if fingerprint(&stat) != self.stamp {
+            return Err("文件在读取期间已更改".into());
+        }
+        Ok(parse(file))
     }
 }
 
@@ -101,39 +159,84 @@ fn visit_tree(
     relative: &Path,
     cancel: &CancellationToken,
     supports: &impl Fn(&Path) -> bool,
-    visit: &mut impl FnMut(&Path, io::Result<File>) -> Result<(), String>,
+    visit: &mut impl FnMut(&Path, Candidate<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let entries = Dir::read_from(dir).map_err(|error| error.to_string())?;
-    for entry in entries {
-        if cancel.is_cancelled() {
-            return Err("资料集索引更新已取消".into());
-        }
-        let entry = entry.map_err(|error| error.to_string())?;
+    for entry in Dir::read_from(dir).map_err(scan_error)? {
+        let entry = entry.map_err(scan_error)?;
         let Ok(name) = entry.file_name().to_str() else {
             continue;
         };
         if matches!(name, "." | "..") {
             continue;
         }
-        let path = relative.join(name);
-        // Inspect relative to the held directory and hold each child open during traversal.
-        // NOFOLLOW also rejects links swapped in after this metadata read.
-        match fd::statat(dir, name, fd::AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
-                FileType::Directory => match fd::openat(dir, name, DIRECTORY, Mode::empty()) {
-                    Ok(child) => visit_tree(&File::from(child), &path, cancel, supports, visit)?,
-                    Err(error) => visit(&path, Err(error.into()))?,
-                },
-                FileType::RegularFile if supports(&path) => {
-                    visit(&path, open_regular_file(dir, Path::new(name)))?;
-                }
-                _ => {}
-            },
-            Err(error) if supports(&path) => visit(&path, Err(error.into()))?,
-            Err(_) => {}
-        }
+        visit_entry(
+            dir,
+            Path::new(name),
+            &relative.join(name),
+            cancel,
+            supports,
+            visit,
+        )?;
     }
     Ok(())
+}
+
+fn visit_entry(
+    dir: &File,
+    name: &Path,
+    relative: &Path,
+    cancel: &CancellationToken,
+    supports: &impl Fn(&Path) -> bool,
+    visit: &mut impl FnMut(&Path, Candidate<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("资料集索引更新已取消".into());
+    }
+    let stat = match fd::statat(dir, name, fd::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(error) if absent(error) => return Ok(()),
+        Err(error) => return Err(scan_error(error)),
+    };
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Directory => match fd::openat(dir, name, DIRECTORY, Mode::empty()) {
+            Ok(child) => visit_tree(&File::from(child), relative, cancel, supports, visit),
+            Err(error) if absent(error) => Ok(()),
+            Err(error) => Err(scan_error(error)),
+        },
+        FileType::RegularFile if supports(relative) => visit(
+            relative,
+            Candidate {
+                directory: dir,
+                name,
+                stamp: fingerprint(&stat),
+            },
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn absent(error: rustix::io::Errno) -> bool {
+    matches!(
+        error,
+        rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP
+    )
+}
+
+fn fingerprint(stat: &fd::Stat) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime,
+        stat.st_mtime_nsec,
+        stat.st_ctime,
+        stat.st_ctime_nsec,
+    )
+}
+
+fn scan_error(error: impl std::fmt::Display) -> String {
+    format!("无法核对资料集路径：{error}")
 }
 
 fn open_regular_file(dir: &File, name: &Path) -> io::Result<File> {

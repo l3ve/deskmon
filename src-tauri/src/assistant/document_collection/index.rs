@@ -1,23 +1,25 @@
 use super::{passages, CollectionRoot};
-use rusqlite::{params, Connection, OpenFlags, Transaction};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::Serialize;
 use std::{
-    collections::HashSet,
-    fs,
+    collections::{HashMap, HashSet},
+    fs::{self, OpenOptions},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
-use tempfile::TempPath;
 use tokio_util::sync::CancellationToken;
 
-const INDEX_DIRECTORY: &str = "document-collection";
+pub(super) const INDEX_DIRECTORY: &str = "document-collection";
 
 #[derive(Clone)]
 pub(in crate::assistant) struct Snapshot(Arc<PublishedIndex>);
 
 struct PublishedIndex {
     root: CollectionRoot,
-    database: TempPath,
+    reader: Mutex<Connection>,
     files: FileSummary,
 }
 
@@ -43,72 +45,211 @@ pub(super) struct Match {
     pub(super) excerpt: String,
 }
 
-impl Snapshot {
-    pub(in crate::assistant) fn build(
-        root: CollectionRoot,
-        app_data: &Path,
-        cancel: &CancellationToken,
-    ) -> Result<Self, String> {
+pub(super) struct Index {
+    root: CollectionRoot,
+    database: PathBuf,
+}
+
+struct Change {
+    path: String,
+    document: Option<(String, Result<Vec<passages::Passage>, String>)>,
+}
+
+impl Index {
+    pub(super) fn open(root: CollectionRoot, app_data: &Path) -> Result<Self, String> {
         let directory = app_data.join(INDEX_DIRECTORY);
-        fs::create_dir_all(&directory).map_err(index_error)?;
-        let database = tempfile::Builder::new()
-            .prefix("index-")
-            .suffix(".sqlite3")
-            .tempfile_in(directory)
-            .map_err(index_error)?
-            .into_temp_path();
-        let mut connection = Connection::open(&database).map_err(index_error)?;
-        let transaction = connection.transaction().map_err(index_error)?;
-        transaction
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .map_err(index_error)?;
+        let database = directory.join("collection.sqlite3");
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&database)
+            .map_err(index_error)?;
+        let index = Self { root, database };
+        let connection = index.writer()?;
+        connection
             .execute_batch(
-                "CREATE TABLE files (
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE IF NOT EXISTS publication (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    root TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS files (
                     relative_path TEXT PRIMARY KEY NOT NULL,
+                    stamp TEXT NOT NULL,
                     failure TEXT
                  );
-                 CREATE TABLE passages (
+                 CREATE TABLE IF NOT EXISTS passages (
                     id INTEGER PRIMARY KEY,
                     relative_path TEXT NOT NULL REFERENCES files(relative_path),
                     location TEXT NOT NULL,
                     excerpt TEXT NOT NULL
                  );
-                 CREATE VIRTUAL TABLE passage_terms USING fts5(terms, tokenize='unicode61');",
+                 CREATE INDEX IF NOT EXISTS passages_by_file ON passages(relative_path);
+                 CREATE VIRTUAL TABLE IF NOT EXISTS passage_terms USING fts5(terms, tokenize='unicode61');",
             )
             .map_err(index_error)?;
+        Ok(index)
+    }
 
-        let mut files = FileSummary::default();
-        root.visit(cancel, passages::supports, |path, file| {
-            let relative = path.to_string_lossy();
-            let parsed = file
-                .map_err(|error| format!("无法打开：{error}"))
-                .and_then(|file| passages::parse(path, file));
-            match parsed {
-                Ok(passages) => {
-                    insert_file(&transaction, &relative, None)?;
-                    for passage in passages {
-                        insert_passage(&transaction, &relative, passage)?;
-                    }
-                    files.readable_count += 1;
-                }
-                Err(reason) => {
-                    insert_file(&transaction, &relative, Some(&reason))?;
-                    files.issues.push(FileIssue {
-                        relative_path: relative.into_owned(),
-                        reason,
-                    });
-                }
-            }
-            Ok(())
-        })
-        .map_err(|error| format!("无法建立资料集索引：{error}"))?;
-        transaction.commit().map_err(index_error)?;
-        files
-            .issues
-            .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-        Ok(Self(Arc::new(PublishedIndex {
-            root,
-            database,
+    fn writer(&self) -> Result<Connection, String> {
+        Connection::open_with_flags(
+            &self.database,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(index_error)
+    }
+
+    pub(super) fn snapshot(&self) -> Result<Option<Snapshot>, String> {
+        let reader = Connection::open_with_flags(
+            &self.database,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(index_error)?;
+        reader.execute_batch("BEGIN").map_err(index_error)?;
+        // The first read pins the same WAL view for the manifest and every query in a turn.
+        let root: Option<String> = reader
+            .query_row("SELECT root FROM publication WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(index_error)?;
+        if root.as_deref() != Some(&serde_json::to_string(&self.root).map_err(index_error)?) {
+            return Ok(None);
+        }
+        let files = summarize(&reader)?;
+        Ok(Some(Snapshot(Arc::new(PublishedIndex {
+            root: self.root.clone(),
+            reader: Mutex::new(reader),
             files,
-        })))
+        }))))
+    }
+
+    pub(super) fn refresh(
+        &self,
+        previous: Option<&Snapshot>,
+        scopes: &[PathBuf],
+        cancel: &CancellationToken,
+        publish: impl FnOnce(Option<Transaction<'_>>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut changes = Vec::new();
+        let dirty: HashSet<_> = scopes.iter().map(PathBuf::as_path).collect();
+        // Reconcile each subtree once while rereading files explicitly named by an event.
+        for scope in dirty.iter().filter(|scope| {
+            !scope
+                .ancestors()
+                .skip(1)
+                .any(|parent| dirty.contains(parent))
+        }) {
+            let mut prior =
+                previous.map_or_else(|| Ok(HashMap::new()), |snapshot| snapshot.stamps(scope))?;
+            self.root
+                .visit(scope, cancel, passages::supports, |path, file| {
+                    let path_key = path.to_string_lossy();
+                    let prior = prior.remove(path_key.as_ref());
+                    let stamp = file.stamp.clone();
+                    if dirty.contains(path) || prior.as_ref() != Some(&stamp) {
+                        let document = file.read(|file| passages::parse(path, file))?;
+                        // Re-enter through the selected root in case a held directory moved during parsing.
+                        self.root.verify_stamp(path, &stamp)?;
+                        changes.push(Change {
+                            path: path_key.into_owned(),
+                            document: Some((stamp, document)),
+                        });
+                    }
+                    Ok(())
+                })?;
+            changes.extend(prior.into_keys().map(|path| Change {
+                path,
+                document: None,
+            }));
+        }
+        self.root.validate()?;
+        check_cancel(cancel)?;
+        if changes.is_empty() && previous.is_some() {
+            return publish(None);
+        }
+
+        let mut connection = self.writer()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(index_error)?;
+        if previous.is_none() {
+            transaction
+                .execute_batch(
+                    "DELETE FROM passage_terms; DELETE FROM passages; DELETE FROM files;",
+                )
+                .map_err(index_error)?;
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO publication (id, root) VALUES (1, ?1)",
+                    [serde_json::to_string(&self.root).map_err(index_error)?],
+                )
+                .map_err(index_error)?;
+        }
+        for change in changes {
+            check_cancel(cancel)?;
+            apply_change(&transaction, change)?;
+        }
+        self.root.validate()?;
+        check_cancel(cancel)?;
+        publish(Some(transaction))
+    }
+}
+
+impl Snapshot {
+    #[cfg(test)]
+    pub(in crate::assistant) fn build(
+        root: CollectionRoot,
+        app_data: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Self, String> {
+        let index = Index::open(root, app_data)?;
+        let previous = index.snapshot()?;
+        index.refresh(
+            previous.as_ref(),
+            &[PathBuf::new()],
+            cancel,
+            |transaction| {
+                transaction.map_or(Ok(()), |transaction| {
+                    transaction.commit().map_err(index_error)
+                })
+            },
+        )?;
+        index.snapshot()?.ok_or_else(|| index_error("未发布索引"))
+    }
+
+    fn stamps(&self, scope: &Path) -> Result<HashMap<String, String>, String> {
+        let reader = self.0.reader.lock().map_err(index_error)?;
+        let all =
+            "SELECT relative_path, CASE WHEN failure IS NULL THEN stamp ELSE '' END FROM files";
+        let statement = if scope.as_os_str().is_empty() {
+            all
+        } else {
+            "SELECT relative_path, CASE WHEN failure IS NULL THEN stamp ELSE '' END FROM files WHERE relative_path = ?1
+             UNION ALL SELECT relative_path, CASE WHEN failure IS NULL THEN stamp ELSE '' END FROM files
+              WHERE relative_path >= ?2 AND relative_path < ?3"
+        };
+        let mut statement = reader.prepare(statement).map_err(index_error)?;
+        let scope = scope.to_string_lossy();
+        let bounds = [scope.to_string(), format!("{scope}/"), format!("{scope}0")];
+        let args = if scope.is_empty() {
+            &bounds[..0]
+        } else {
+            &bounds
+        };
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(args), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(index_error)?;
+        rows.collect::<Result<_, _>>().map_err(index_error)
     }
 
     pub(super) fn files(&self) -> &FileSummary {
@@ -120,11 +261,7 @@ impl Snapshot {
     }
 
     pub(super) fn search(&self, queries: &[String], limit: usize) -> Result<Vec<Match>, String> {
-        let connection = Connection::open_with_flags(
-            &self.0.database,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(search_error)?;
+        let connection = self.0.reader.lock().map_err(search_error)?;
         let mut statement = connection
             .prepare(
                 "SELECT passages.id, relative_path, location, excerpt
@@ -190,17 +327,65 @@ impl Snapshot {
     }
 }
 
-fn insert_file(
-    transaction: &Transaction<'_>,
-    relative: &str,
-    failure: Option<&str>,
-) -> Result<(), String> {
-    transaction
-        .execute(
-            "INSERT INTO files VALUES (?1, ?2)",
-            params![relative, failure],
+fn summarize(reader: &Connection) -> Result<FileSummary, String> {
+    let readable_count = reader
+        .query_row(
+            "SELECT COUNT(*) FROM files WHERE failure IS NULL",
+            [],
+            |row| row.get::<_, i64>(0),
         )
+        .map_err(index_error)? as usize;
+    let mut statement = reader.prepare(
+        "SELECT relative_path, failure FROM files WHERE failure IS NOT NULL ORDER BY relative_path",
+    ).map_err(index_error)?;
+    let issues = statement
+        .query_map([], |row| {
+            Ok(FileIssue {
+                relative_path: row.get(0)?,
+                reason: row.get(1)?,
+            })
+        })
+        .map_err(index_error)?
+        .collect::<Result<_, _>>()
         .map_err(index_error)?;
+    Ok(FileSummary {
+        readable_count,
+        issues,
+    })
+}
+
+fn apply_change(transaction: &Transaction<'_>, change: Change) -> Result<(), String> {
+    let path = change.path;
+    transaction.execute(
+        "DELETE FROM passage_terms WHERE rowid IN (SELECT id FROM passages WHERE relative_path = ?1)",
+        [&path],
+    ).map_err(index_error)?;
+    transaction
+        .execute("DELETE FROM passages WHERE relative_path = ?1", [&path])
+        .map_err(index_error)?;
+    transaction
+        .execute("DELETE FROM files WHERE relative_path = ?1", [&path])
+        .map_err(index_error)?;
+    if let Some((stamp, parsed)) = change.document {
+        transaction
+            .execute(
+                "INSERT INTO files (relative_path, stamp, failure) VALUES (?1, ?2, ?3)",
+                params![path, stamp, parsed.as_ref().err()],
+            )
+            .map_err(index_error)?;
+        if let Ok(passages) = parsed {
+            for passage in passages {
+                insert_passage(transaction, &path, passage)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_cancel(cancel: &CancellationToken) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("资料集索引更新已取消".into());
+    }
     Ok(())
 }
 
@@ -234,7 +419,7 @@ fn insert_passage(
     Ok(())
 }
 
-fn index_error(error: impl std::fmt::Display) -> String {
+pub(super) fn index_error(error: impl std::fmt::Display) -> String {
     format!("无法建立资料集索引：{error}")
 }
 
