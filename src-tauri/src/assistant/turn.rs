@@ -61,6 +61,7 @@ pub(super) struct TurnResult {
     pub(super) total_tokens: Option<u64>,
     pub(super) used_skills: Vec<String>,
     pub(super) document_citations: Option<Vec<document_collection::Citation>>,
+    pub(super) document_coverage: Option<String>,
     pub(super) has_attachment_reference: bool,
     pub(super) memory: Option<memory::Staged>,
 }
@@ -259,10 +260,8 @@ fn redact_private_content(
 }
 
 fn private_tool(name: &str) -> bool {
-    matches!(
-        name,
-        memory_policy::TOOL_NAME | web_search::NAME | document_collection::TOOL_NAME
-    )
+    matches!(name, memory_policy::TOOL_NAME | web_search::NAME)
+        || document_collection::is_collection_tool(name)
 }
 
 fn redact_private_tool_calls(message: &mut Value, ids: &mut HashSet<String>) -> usize {
@@ -404,6 +403,7 @@ pub(super) fn request_tools(
     }
     if document_collection_ready {
         tools.push(document_collection::definition());
+        tools.push(document_collection::coverage_definition());
     }
     if memory.is_some_and(memory::Capture::proposing) {
         tools.push(memory_policy::definition());
@@ -458,10 +458,16 @@ where
     loop {
         let ordinary_open = tool_rounds < MAX_TOOL_ROUNDS;
         let web_search_open = client.supports_web_search() && search_stop.is_none();
+        let coverage_open = documents
+            .as_ref()
+            .is_some_and(document_collection::Turn::coverage_open);
+        let coverage_tool = document_collection::CHECK_TOOL_NAME;
         let offered_tools: Vec<_> = tools
             .iter()
             .filter(|tool| {
-                !answer_without_tools && (tool.name != web_search::NAME || web_search_open)
+                !answer_without_tools
+                    && (tool.name != web_search::NAME || web_search_open)
+                    && (tool.name != coverage_tool || coverage_open)
             })
             .cloned()
             .collect();
@@ -475,6 +481,9 @@ where
                     display.clone(),
                     has_attachment_reference,
                     uses_attachments || skills.has_loaded(),
+                    documents
+                        .as_ref()
+                        .and_then(document_collection::Turn::coverage_report),
                 )
             }),
         };
@@ -503,6 +512,9 @@ where
                 ChatError::Request(message) => TurnFailure::Request(message),
             })?;
         first_request = false;
+        if let Some(documents) = &mut documents {
+            documents.confirm_coverage();
+        }
         let completion = match completion {
             Completion::ToolCalls { total_tokens, .. } if answer_without_tools => {
                 // A model can emit a call even when it was asked for text without tools.
@@ -512,6 +524,23 @@ where
                 let content =
                     format!("{reason}。如有命中，可在本轮结果中查看。暂无法给出进一步核实的结论。");
                 on_text("\n\n");
+                on_text(&content);
+                Completion::Text {
+                    content,
+                    total_tokens,
+                }
+            }
+            Completion::ToolCalls {
+                ref calls,
+                total_tokens,
+                ..
+            } if !coverage_open
+                && documents
+                    .as_ref()
+                    .is_some_and(|documents| documents.coverage_report().is_some())
+                && calls.iter().all(|call| call.name == coverage_tool) =>
+            {
+                let content = "本轮资料核对已停止，当前进度见下方记录。".to_owned();
                 on_text(&content);
                 Completion::Text {
                     content,
@@ -541,6 +570,9 @@ where
                     messages: history,
                     total_tokens: context.requests.total_tokens(),
                     used_skills: skills.into_used_names(),
+                    document_coverage: documents
+                        .as_ref()
+                        .and_then(document_collection::Turn::coverage_report),
                     document_citations: documents
                         .and_then(document_collection::Turn::into_citations),
                     has_attachment_reference,
@@ -552,12 +584,16 @@ where
             } => {
                 let has_web_calls = calls.iter().any(|call| call.name == web_search::NAME);
                 let runs_web = web_search_open && has_web_calls;
-                let runs_ordinary =
-                    ordinary_open && calls.iter().any(|call| call.name != web_search::NAME);
+                let runs_coverage =
+                    coverage_open && calls.iter().any(|call| call.name == coverage_tool);
+                let runs_ordinary = ordinary_open
+                    && calls
+                        .iter()
+                        .any(|call| call.name != web_search::NAME && call.name != coverage_tool);
                 let unsupported_web_call =
                     ordinary_open && has_web_calls && !client.supports_web_search();
                 if search_stop.is_some() && has_web_calls {
-                    if !runs_ordinary {
+                    if !runs_ordinary && !runs_coverage {
                         answer_without_tools = true;
                         add_system_guidance(
                             &mut messages[0],
@@ -568,7 +604,7 @@ where
                     }
                     calls.retain(|call| call.name != web_search::NAME);
                 }
-                if !(runs_web || runs_ordinary || unsupported_web_call) {
+                if !(runs_web || runs_ordinary || runs_coverage || unsupported_web_call) {
                     break;
                 }
                 if runs_ordinary || unsupported_web_call {
@@ -579,6 +615,8 @@ where
                 let blocked = |name: &str| {
                     if name == web_search::NAME {
                         (!web_search_open).then_some("当前模型服务不支持网页搜索")
+                    } else if name == coverage_tool {
+                        (!coverage_open).then_some("本轮资料核对不可继续，请依据已有结果回答")
                     } else {
                         (!ordinary_open).then_some(TOOL_ROUNDS_LIMIT)
                     }
@@ -658,6 +696,7 @@ fn interrupted_history(
     display: ChatMessage,
     has_attachment_reference: bool,
     private_material: bool,
+    document_coverage: Option<String>,
 ) -> InterruptedTurn {
     let mut operations = vec!["本轮已停止，下一次模型请求超过上下文容量。".to_owned()];
     for outcome in tool_outcomes {
@@ -673,7 +712,11 @@ fn interrupted_history(
         };
         operations.push(format!("{} {status}{detail}", outcome.name));
     }
-    let status = operations.join("\n");
+    let mut status = operations.join("\n");
+    if let Some(report) = document_coverage {
+        status.push_str("\n\n");
+        status.push_str(&report);
+    }
     let mut retained = vec![display];
     if !private_material {
         retained.extend_from_slice(tool_messages);
@@ -744,6 +787,11 @@ where
                 Some(documents) => documents.search(&call.arguments, evidence_room).await,
                 None => Err("当前对话未启用可用的资料集".into()),
             }
+        } else if call.name == document_collection::CHECK_TOOL_NAME {
+            match documents.as_deref_mut() {
+                Some(documents) => documents.check(&call.arguments, evidence_room).await,
+                None => Err("当前对话未启用可用的资料集".into()),
+            }
         } else if call.name == LOAD_SKILL {
             skills.load(&call.arguments, &cancel).await
         } else {
@@ -754,10 +802,8 @@ where
         }
         let failed = result.is_err();
         let content = result.unwrap_or_else(|error| json!({"error":error}).to_string());
-        let outcome = (!matches!(
-            name.as_str(),
-            LOAD_SKILL | memory_policy::TOOL_NAME | document_collection::TOOL_NAME
-        ))
+        let outcome = (!matches!(name.as_str(), LOAD_SKILL | memory_policy::TOOL_NAME)
+            && !document_collection::is_collection_tool(&name))
         .then(|| {
             let detail = if name == web_search::NAME {
                 String::new()

@@ -1,5 +1,6 @@
 //! The Agent's read-only access to the directory authorized as a document collection.
 
+mod coverage;
 pub(crate) mod desktop;
 mod index;
 mod passages;
@@ -15,7 +16,8 @@ pub(super) use root::CollectionRoot;
 pub(crate) use root::Preferences;
 pub(crate) use runtime::Runtime;
 pub(super) use turn::{
-    definition, remove_tool_history, resolve_markers, Citation, Turn, GUIDANCE, TOOL_NAME,
+    coverage_definition, definition, is_collection_tool, remove_tool_history, resolve_markers,
+    Citation, Turn, CHECK_TOOL_NAME, GUIDANCE, TOOL_NAME,
 };
 
 #[cfg(test)]

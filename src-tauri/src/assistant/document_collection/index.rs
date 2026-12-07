@@ -53,6 +53,64 @@ pub(super) struct Match {
     pub(super) excerpt: String,
 }
 
+pub(super) struct File {
+    pub(super) relative_path: String,
+    pub(super) failure: Option<String>,
+    pub(super) missing: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Keywords {
+    groups: Vec<Vec<String>>,
+    expression: String,
+}
+
+impl Keywords {
+    pub(super) fn new(queries: &[String]) -> Option<Self> {
+        let mut groups: Vec<_> = queries
+            .iter()
+            .map(|query| {
+                let mut tokens = terms(query, false);
+                for token in &mut tokens {
+                    *token = token.to_lowercase();
+                }
+                tokens.sort_unstable();
+                tokens.dedup();
+                tokens
+            })
+            .filter(|tokens| !tokens.is_empty())
+            .collect();
+        if groups.is_empty() {
+            return None;
+        }
+        groups.sort_unstable();
+        groups.dedup();
+        let expression = groups
+            .iter()
+            .map(|tokens| {
+                let phrase = tokens
+                    .iter()
+                    .map(|term| format!("\"{term}\""))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                format!("({phrase})")
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        Some(Self { groups, expression })
+    }
+
+    fn matches_excerpt(&self, excerpt: &str) -> bool {
+        let available: HashSet<_> = terms(excerpt, true)
+            .into_iter()
+            .map(|term| term.to_lowercase())
+            .collect();
+        self.groups
+            .iter()
+            .any(|group| group.iter().all(|term| available.contains(term)))
+    }
+}
+
 pub(super) struct Index {
     root: CollectionRoot,
     database: PathBuf,
@@ -285,6 +343,92 @@ impl Snapshot {
 
     pub(super) fn root(&self) -> &CollectionRoot {
         &self.0.root
+    }
+
+    pub(super) fn manifest(&self, directory: &str, filename: &str) -> Result<Vec<File>, String> {
+        let connection = self.0.reader.lock().map_err(search_error)?;
+        let prefix = format!("{directory}/");
+        let mut statement = connection
+            .prepare(
+                "SELECT relative_path, failure, missing FROM files
+                  WHERE (?1 = '' OR (relative_path >= ?2 AND relative_path < ?3))
+                  ORDER BY relative_path",
+            )
+            .map_err(search_error)?;
+        let rows = statement
+            .query_map(params![directory, prefix, format!("{directory}0")], |row| {
+                Ok(File {
+                    relative_path: row.get(0)?,
+                    failure: row.get(1)?,
+                    missing: row.get(2)?,
+                })
+            })
+            .map_err(search_error)?;
+        rows.filter_map(|file| match file {
+            Ok(file)
+                if !file
+                    .relative_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(filename) =>
+            {
+                None
+            }
+            file => Some(file.map_err(search_error)),
+        })
+        .collect()
+    }
+
+    pub(super) fn file_passages(
+        &self,
+        relative_path: &str,
+        after: i64,
+        limit: usize,
+        keywords: Option<&Keywords>,
+    ) -> Result<Vec<Match>, String> {
+        let connection = self.0.reader.lock().map_err(search_error)?;
+        let sql = if keywords.is_some() {
+            "SELECT id, location, excerpt FROM passage_terms JOIN passages ON id = passage_terms.rowid
+               WHERE relative_path = ?1 AND id > ?2 AND passage_terms MATCH ?3 ORDER BY id"
+        } else {
+            "SELECT id, location, excerpt FROM passages
+               WHERE relative_path = ?1 AND id > ?2 ORDER BY id"
+        };
+        let mut statement = connection.prepare_cached(sql).map_err(search_error)?;
+        statement
+            .raw_bind_parameter(1, relative_path)
+            .map_err(search_error)?;
+        statement
+            .raw_bind_parameter(2, after)
+            .map_err(search_error)?;
+        if let Some(keywords) = keywords {
+            statement
+                .raw_bind_parameter(3, &keywords.expression)
+                .map_err(search_error)?;
+        }
+        let mut rows = statement.raw_query();
+        let mut hits = Vec::new();
+        while hits.len() < limit {
+            let Some(row) = rows.next().map_err(search_error)? else {
+                break;
+            };
+            let excerpt: String = row.get(2).map_err(search_error)?;
+            // The ordinary index includes the filename and heading. Focused coverage
+            // only sends a passage if its text matches independently.
+            if keywords.is_some_and(|keywords| !keywords.matches_excerpt(&excerpt)) {
+                continue;
+            }
+            let location: String = row.get(1).map_err(search_error)?;
+            hits.push(Match {
+                id: row.get(0).map_err(search_error)?,
+                relative_path: relative_path.into(),
+                location: serde_json::from_str(&location).map_err(search_error)?,
+                excerpt,
+            });
+        }
+        Ok(hits)
     }
 
     pub(super) fn search(&self, queries: &[String], limit: usize) -> Result<Vec<Match>, String> {

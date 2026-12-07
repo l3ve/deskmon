@@ -736,6 +736,21 @@ impl Session {
                         }
                     }
                 }
+                if let Some(report) = turn.document_coverage {
+                    if let Some(index) = display_index {
+                        let message = &mut self.messages[index].text;
+                        if !message.is_empty() {
+                            message.push_str("\n\n");
+                        }
+                        message.push_str(&report);
+                    }
+                    if let Some(ChatMessage::Assistant(text)) = turn.messages.last_mut() {
+                        if !text.is_empty() {
+                            text.push_str("\n\n");
+                        }
+                        text.push_str(&report);
+                    }
+                }
                 self.history.push(HistoryTurn::new(
                     turn.messages,
                     turn.has_attachment_reference,

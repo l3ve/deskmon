@@ -27,6 +27,7 @@ fn add_completed_turn(state: &mut Session, user: &str, assistant: &str) {
                 total_tokens: None,
                 used_skills: Vec::new(),
                 document_citations: None,
+                document_coverage: None,
                 has_attachment_reference: false,
                 memory: None,
             }),
@@ -622,6 +623,7 @@ fn memory_commit_trace_distinguishes_no_changes_and_write_failure() {
             total_tokens: None,
             used_skills: Vec::new(),
             document_citations: None,
+            document_coverage: None,
             has_attachment_reference: false,
             memory: Some(Staged {
                 revision: 0,
@@ -792,6 +794,7 @@ fn memory_cannot_commit_after_the_original_reply_was_cancelled() {
         total_tokens: None,
         used_skills: Vec::new(),
         document_citations: None,
+        document_coverage: None,
         has_attachment_reference: false,
         memory: Some(crate::assistant::memory::turn::Staged {
             revision: 0,
@@ -1565,6 +1568,263 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
     );
     assert!(snapshot["messages"][5]["documentCitations"].is_null());
     assert_eq!(snapshot["messages"][7]["text"], "资料里没有找到退房时间。");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn all_orders_are_checked_across_batches_with_real_citations_and_an_unreadable_file() {
+    use crate::assistant::document_collection::{CollectionRoot, Snapshot};
+    use std::{collections::BTreeMap, fs};
+
+    let directory = tempfile::tempdir().unwrap();
+    let materials = directory.path().join("materials");
+    fs::create_dir(&materials).unwrap();
+    for day in 1..=19 {
+        let mut order = format!("酒店订单 BK{day:02}，入住日期 12 月 {day} 日。");
+        if day == 1 {
+            order.push_str("\n\n无关段落 PRIVATE_NOTE_DO_NOT_USE：遗失物品存放在接待处。");
+        }
+        fs::write(materials.join(format!("订单{day:02}.txt")), order).unwrap();
+    }
+    fs::write(materials.join("订单20.pdf"), "无法解析的 PDF").unwrap();
+    let index = Snapshot::build(
+        CollectionRoot::select(&materials).unwrap(),
+        &directory.path().join("app-data"),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, request) = recv_request(&listener);
+        assert!(request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "check_document_collection"));
+        let mut orders = BTreeMap::new();
+        let mut batches = 0;
+        loop {
+            batches += 1;
+            assert!(
+                batches <= 8,
+                "the collection did not finish checking 20 short orders"
+            );
+            let arguments = if batches == 1 {
+                json!({"queries":["入住","订单"]})
+            } else {
+                json!({})
+            };
+            reply(
+                socket,
+                json!({"tool_calls":[{
+                    "index":0,"id":format!("check-{batches}"),"type":"function",
+                    "function":{"name":"check_document_collection","arguments":arguments.to_string()}
+                }]}),
+                "tool_calls",
+            );
+            let (next, request) = recv_request(&listener);
+            assert!(!request.to_string().contains("PRIVATE_NOTE_DO_NOT_USE"));
+            socket = next;
+            let batch: Value = serde_json::from_str(
+                request["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            for file in batch["files"].as_array().unwrap() {
+                let path = file["relativePath"].as_str().unwrap().to_owned();
+                for evidence in file["evidence"].as_array().unwrap() {
+                    assert!(orders.insert(path.clone(), evidence.clone()).is_none());
+                }
+            }
+            if batch["canContinue"] == false {
+                assert_eq!(batch["coverage"]["checked"], 19);
+                assert_eq!(batch["coverage"]["unreadable"], 1);
+                assert!(batch["files"].to_string().contains("订单20.pdf"));
+                break;
+            }
+        }
+        assert!(batches > 1);
+        assert_eq!(orders.len(), 19);
+        for day in 1..=19 {
+            assert_eq!(
+                orders[&format!("订单{day:02}.txt")]["excerpt"],
+                format!("酒店订单 BK{day:02}，入住日期 12 月 {day} 日。"),
+            );
+        }
+        let marker = orders["订单19.txt"]["marker"].as_str().unwrap();
+        reply(
+            socket,
+            json!({"content":format!("BK19 的入住日期为 12 月 19 日。{marker} [资料999]")}),
+            "stop",
+        );
+    });
+
+    let mut state = Session::default();
+    let mut context = state
+        .begin_reply(
+            "把全部 20 份酒店订单的入住日期逐份列出来。".into(),
+            default_system_prompt(),
+        )
+        .unwrap();
+    context.document_collection = state.document_collection_for_turn(Some(index));
+    let id = context.id;
+    let result = turn::complete_turn(
+        &client,
+        "sk-test",
+        context,
+        |text| state.append_reply(id, text).unwrap(),
+        |_, _| async { panic!("the check must use the enabled collection") },
+    )
+    .await
+    .unwrap();
+    state.finish_reply(id, Ok(result)).unwrap();
+    server.join().unwrap();
+
+    let snapshot = serde_json::to_value(state.snapshot()).unwrap();
+    let answer = &snapshot["messages"][1];
+    let text = answer["text"].as_str().unwrap();
+    assert!(text.contains("已核对 19 / 20 份"));
+    assert!(text.contains("无法读取 1 份"));
+    assert!(text.contains("订单20.pdf"));
+    assert!(!text.contains("[资料999]"));
+    assert_eq!(answer["documentCitations"].as_array().unwrap().len(), 1);
+    assert_eq!(answer["documentCitations"][0]["relativePath"], "订单19.txt");
+    assert_eq!(answer["documentCitations"][0]["location"]["startLine"], 1);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_early_answer_reports_partial_files_inside_the_requested_file_group() {
+    use crate::assistant::document_collection::{CollectionRoot, Snapshot};
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let materials = directory.path().join("materials");
+    fs::create_dir_all(materials.join("orders")).unwrap();
+    fs::create_dir_all(materials.join("orders-other")).unwrap();
+    fs::write(
+        materials.join("orders/0-bill.pdf"),
+        include_bytes!("fixtures/collection-text-and-image.pdf"),
+    )
+    .unwrap();
+    let long_order = (1..=14)
+        .map(|part| format!("ORDER_EVIDENCE_{part:02}。\n\n"))
+        .collect::<String>();
+    fs::write(materials.join("orders/1-BILL.txt"), &long_order).unwrap();
+    fs::write(materials.join("orders/2-bill.txt"), "最后一份订单").unwrap();
+    fs::write(materials.join("orders/notes.txt"), "范围外的笔记").unwrap();
+    fs::write(materials.join("orders-other/3-bill.txt"), "另一个目录").unwrap();
+    let index = Snapshot::build(
+        CollectionRoot::select(&materials).unwrap(),
+        &directory.path().join("app-data"),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, _) = recv_request(&listener);
+        reply(
+            socket,
+            json!({"tool_calls":[{
+                "index":0,"id":"check-group","type":"function",
+                "function":{"name":"check_document_collection","arguments":
+                    json!({"directory":"orders","filenameContains":"bill","fullDocument":true}).to_string()}
+            }]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        let batch: Value = serde_json::from_str(
+            request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            batch["coverage"],
+            json!({
+                "total":3,"checked":0,"partial":2,"unchecked":1,"unreadable":0
+            })
+        );
+        assert_eq!(batch["canContinue"], true);
+        assert_eq!(
+            batch["files"][0]["missing"],
+            "第 1 页无可提取文字层（扫描页或空白页）"
+        );
+        assert_eq!(batch["files"][0]["evidence"][0]["location"]["page"], 2);
+        assert_eq!(batch["files"][1]["complete"], false);
+        assert_eq!(
+            batch["files"][1]["evidence"][0]["excerpt"],
+            "ORDER_EVIDENCE_01。"
+        );
+        reply(
+            socket,
+            json!({"content":"第一份文件的第 2 页有可读内容。[资料1]"}),
+            "stop",
+        );
+
+        let (socket, request) = recv_request(&listener);
+        assert!(!request.to_string().contains("ORDER_EVIDENCE"));
+        assert!(!request.to_string().contains("check_document_collection"));
+        assert!(request
+            .to_string()
+            .contains("第一份文件的第 2 页有可读内容"));
+        reply(
+            socket,
+            json!({"content":"第一份文件有部分内容可读。"}),
+            "stop",
+        );
+    });
+
+    let mut state = Session::default();
+    for (enabled, question) in [
+        (true, "逐份核对 orders 目录里名称含 bill 的文件全文。"),
+        (false, "解释上一条回答。"),
+    ] {
+        state.set_document_collection_enabled(enabled);
+        let mut context = state
+            .begin_reply(question.into(), default_system_prompt())
+            .unwrap();
+        context.document_collection = state.document_collection_for_turn(Some(index.clone()));
+        let id = context.id;
+        let result = turn::complete_turn(
+            &client,
+            "sk-test",
+            context,
+            |text| state.append_reply(id, text).unwrap(),
+            |_, _| async { panic!("the check must use the enabled collection") },
+        )
+        .await
+        .unwrap();
+        state.finish_reply(id, Ok(result)).unwrap();
+    }
+    server.join().unwrap();
+
+    let snapshot = serde_json::to_value(state.snapshot()).unwrap();
+    let first = &snapshot["messages"][1];
+    let text = first["text"].as_str().unwrap();
+    assert!(text.contains("已核对 0 / 3 份；部分核对 2 份；无法读取 0 份；尚未核对 1 份"));
+    assert!(text.contains("orders/0-bill.pdf"));
+    assert!(text.contains("orders/1-BILL.txt"));
+    assert!(text.contains("orders/2-bill.txt"));
+    assert!(!text.contains("orders/notes.txt"));
+    assert!(!text.contains("orders-other"));
+    assert_eq!(first["documentCitations"][0]["location"]["page"], 2);
+    assert!(snapshot["messages"][3]["documentCitations"].is_null());
 }
 
 #[path = "web_search_tests.rs"]
