@@ -85,7 +85,7 @@ class AssistantController {
   private readonly editor = new DraftComposer(
     previous => this.draftChanged(previous),
     () => void this.submit(),
-    () => this.sharedDraft.changed(),
+    () => this.sharedDraft.selectionChanged(),
   );
   private readonly sharedDraft = new ConversationDraft("full", this.editor, error => {
     this.feedback = error;
@@ -783,6 +783,7 @@ class AssistantController {
   }
 
   private isFollowingReply(): boolean {
+    if (this.messages.contains(document.activeElement)) return false;
     if (this.stream.scrollHeight - this.stream.scrollTop - this.stream.clientHeight < 48) return true;
     const bounds = this.stream.getBoundingClientRect();
     const bottom = this.replyStatus.getBoundingClientRect().bottom;

@@ -100,12 +100,13 @@ export interface BashApproval {
 }
 
 type DraftContents = Omit<SharedDraft, "revision">;
+type PendingDraft = DraftContents & { edited: boolean };
 
 interface EditSession {
   scopeId: number;
   presentationRevision: number;
   shared: SharedDraft;
-  pending: DraftContents | null;
+  pending: PendingDraft | null;
   saving: Promise<void> | null;
   released: boolean;
 }
@@ -147,13 +148,22 @@ export class ConversationDraft {
     this.project(this.session);
   }
 
-  changed(): void {
+  changed(): void { this.recordChange(true); }
+
+  selectionChanged(): void { this.recordChange(false); }
+
+  private recordChange(edited: boolean): void {
     const session = this.session;
     if (!session || session.released || this.projecting || this.editor.isComposing) return;
-    session.pending = { parts: [...this.editor.draft], selection: this.editor.currentSelection };
+    session.pending = {
+      parts: [...this.editor.draft], selection: this.editor.currentSelection,
+      edited: edited || Boolean(session.pending?.edited),
+    };
     queueMicrotask(() => {
       if (this.session === session && session.pending) {
-        void this.persist(session).catch(error => this.onError(String(error)));
+        void this.persist(session).catch(error => {
+          if (this.session === session) this.onError(String(error));
+        });
       }
     });
   }
@@ -199,10 +209,11 @@ export class ConversationDraft {
       const desired = session.pending;
       session.pending = null;
       const { scopeId, presentationRevision, shared } = session;
-      if (sameContents(desired, shared)) continue;
+      const { edited, ...contents } = desired;
+      if (sameContents(contents, shared) || (!edited && !sameDraft(contents.parts, shared.parts))) continue;
       try {
         const saved = await invoke<SharedDraft>("assistant_save_draft", {
-          scopeId, presentationRevision, revision: shared.revision, ...desired,
+          scopeId, presentationRevision, revision: shared.revision, ...contents,
         });
         if (saved.revision >= session.shared.revision) session.shared = saved;
       } catch (reason) {
@@ -217,7 +228,7 @@ export class ConversationDraft {
           session.pending ??= desired;
           throw reason;
         }
-        if (!sameDraft(desired.parts, shared.parts)) session.pending ??= desired;
+        if (edited || sameDraft(contents.parts, session.shared.parts)) session.pending ??= desired;
       }
     }
   }
