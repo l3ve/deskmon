@@ -24,7 +24,7 @@ import {
   type ReminderState,
 } from "./state";
 
-export type ReminderPauseReason = "hover" | "drag" | "screenshot";
+export type ReminderPauseReason = "hover" | "drag" | "screenshot" | "conversation";
 
 export interface ReminderPresentationEnvironment {
   petPosition: Point;
@@ -47,6 +47,7 @@ export interface ReminderPresentationSession {
   pause(reason: ReminderPauseReason): void;
   receive(payload: ReminderPayload): void;
   resume(reason: ReminderPauseReason): void;
+  suspendForConversation(): Promise<void>;
 }
 
 interface WindowProjection {
@@ -98,7 +99,8 @@ export function createReminderPresentationSession(
   let frameId: number | null = null;
   let layout: ReminderLayout | null = null;
   let pendingProjection: WindowProjection | null = null;
-  let projectionInFlight = false;
+  let projectionInFlight: Promise<void> | null = null;
+  let suspendedForConversation = false;
   let state: ReminderState = createReminderState();
   let status: ReminderPresentationStatus = { active: false, tone: null };
   const pauseReasons = new Set<ReminderPauseReason>();
@@ -130,25 +132,24 @@ export function createReminderPresentationSession(
   }
 
   function queueProjection(projection: WindowProjection): void {
+    if (pauseReasons.has("conversation")) return;
     pendingProjection = projection;
-    void flushProjection();
+    if (!projectionInFlight) {
+      projectionInFlight = flushProjection().finally(() => {
+        projectionInFlight = null;
+        if (pendingProjection) queueProjection(pendingProjection);
+      });
+    }
   }
 
   async function flushProjection(): Promise<void> {
-    if (projectionInFlight || !pendingProjection) {
-      return;
-    }
-    const projection = pendingProjection;
-    pendingProjection = null;
-    projectionInFlight = true;
-    try {
-      await projectWindow(projection);
-    } catch {
-      // A transient native resize must not stall the reminder queue.
-    } finally {
-      projectionInFlight = false;
-      if (pendingProjection) {
-        void flushProjection();
+    while (pendingProjection) {
+      const projection = pendingProjection;
+      pendingProjection = null;
+      try {
+        await projectWindow(projection);
+      } catch {
+        // A transient native resize must not stall the reminder queue.
       }
     }
   }
@@ -225,7 +226,7 @@ export function createReminderPresentationSession(
   }
 
   function hasHardPauseReason(): boolean {
-    return pauseReasons.has("drag") || pauseReasons.has("screenshot");
+    return pauseReasons.has("drag") || pauseReasons.has("screenshot") || pauseReasons.has("conversation");
   }
 
   function reconcileHover(): void {
@@ -238,6 +239,7 @@ export function createReminderPresentationSession(
   }
 
   function render(time: number): void {
+    if (pauseReasons.has("conversation")) return;
     dialog.render(
       state.items[0] ?? null,
       reminderLayerCount(state),
@@ -246,7 +248,7 @@ export function createReminderPresentationSession(
   }
 
   function syncPresentation(): void {
-    if (!environment || !state.presenting) {
+    if (!environment || !state.presenting || pauseReasons.has("conversation")) {
       return;
     }
     const current = state.items[0];
@@ -255,6 +257,7 @@ export function createReminderPresentationSession(
     }
     const layerCount = reminderLayerCount(state);
     const notificationHeight = dialog.measureHeight(current, layerCount);
+    suspendedForConversation = false;
     layout = createReminderLayout({
       petPosition: environment.petPosition,
       petDimensions: environment.petDimensions,
@@ -298,8 +301,9 @@ export function createReminderPresentationSession(
   function finishPresentation(): void {
     cancelFrame();
     pauseReasons.delete("hover");
-    dialog.clear();
+    if (!pauseReasons.has("conversation")) dialog.clear();
     layout = null;
+    suspendedForConversation = false;
     emitStatus();
     restorePetWindow();
   }
@@ -350,7 +354,7 @@ export function createReminderPresentationSession(
       if (state.pausedAt !== null && !keepPausedForHover) {
         state = resumeReminders(state, now);
       }
-      if (reason === "drag") {
+      if (reason === "drag" || suspendedForConversation) {
         syncPresentation();
       } else {
         render(now);
@@ -412,6 +416,14 @@ export function createReminderPresentationSession(
       dialog.destroy();
     },
     pause,
+    async suspendForConversation(): Promise<void> {
+      pause("conversation");
+      suspendedForConversation = true;
+      pauseReasons.delete("hover");
+      dialog.clear();
+      pendingProjection = null;
+      await projectionInFlight;
+    },
     receive(payload): void {
       if (disposed || environment?.visible !== true) {
         return;

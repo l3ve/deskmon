@@ -1,0 +1,187 @@
+.pet-conversation {
+  --assistant-text: #30264c;
+  --assistant-muted: #807397;
+  --assistant-border: #d3c7eb;
+  --assistant-panel: #fbf9ff;
+  --assistant-tint: #ebe3fb;
+  --assistant-accent: #60499e;
+  --assistant-error: #8b3947;
+  --assistant-error-surface: #fff0f1;
+  position: absolute;
+  z-index: 4;
+  display: grid;
+  gap: 7px;
+  color: var(--assistant-text);
+  font-size: 14px;
+  pointer-events: none;
+}
+
+.pet-conversation[hidden],
+.pet-conversation [hidden] {
+  display: none;
+}
+
+.pet-conversation-reply,
+.pet-conversation-bar,
+.pet-conversation-feedback {
+  pointer-events: auto;
+}
+
+.pet-conversation-reply {
+  position: relative;
+  justify-self: start;
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 12px;
+  border: 2px solid #58467e;
+  border-radius: 4px;
+  background: var(--assistant-panel);
+  box-shadow: 2px 3px 0 #4e3c7625;
+}
+
+.pet-conversation-reply::after {
+  position: absolute;
+  bottom: -2px;
+  left: -6px;
+  width: 6px;
+  height: 5px;
+  border-bottom: 2px solid #58467e;
+  border-left: 2px solid #58467e;
+  background: var(--assistant-panel);
+  content: "";
+}
+
+.pet-conversation[data-placement="left"] .pet-conversation-reply {
+  justify-self: end;
+}
+
+.pet-conversation[data-placement="left"] .pet-conversation-reply::after {
+  right: -6px;
+  left: auto;
+  transform: scaleX(-1);
+}
+
+.pet-conversation[data-placement="below"] .pet-conversation-reply::after {
+  top: -6px;
+  bottom: auto;
+  left: 14px;
+  transform: scaleY(-1);
+}
+
+.pet-conversation-reply-text {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 0;
+  line-height: 19px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+}
+
+.pet-conversation-reply[aria-busy="true"] .pet-conversation-reply-text:empty {
+  min-height: 19px;
+}
+
+.pet-conversation-bar {
+  display: flex;
+  align-items: end;
+  gap: 4px;
+  min-height: 42px;
+  padding: 4px 5px 4px 12px;
+  border: 1px solid var(--assistant-border);
+  border-radius: 21px;
+  background: var(--assistant-panel);
+  box-shadow: 0 2px 5px #4e3c7625;
+}
+
+.pet-conversation-bar:focus-within {
+  border-color: #a28acb;
+}
+
+.pet-conversation .assistant-editor {
+  flex: 1;
+}
+
+.pet-conversation .assistant-input {
+  min-height: 32px;
+  max-height: 90px;
+  padding: 5px 2px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  line-height: 20px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.pet-conversation-icon {
+  position: relative;
+  display: grid;
+  flex: 0 0 32px;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 100%;
+  color: var(--assistant-accent);
+  background: transparent;
+  cursor: pointer;
+}
+
+.pet-conversation-icon:disabled {
+  opacity: .42;
+  cursor: default;
+}
+
+.pet-conversation-icon:is(:hover, :focus-visible):not(:disabled) {
+  background: var(--assistant-tint);
+}
+
+.pet-conversation-icon[data-tooltip]:is(:hover, :focus-visible)::after {
+  position: absolute;
+  z-index: 2;
+  right: 0;
+  bottom: calc(100% + 3px);
+  padding: 3px 6px;
+  border: 1px solid var(--assistant-border);
+  border-radius: 4px;
+  color: var(--assistant-text);
+  background: var(--assistant-panel);
+  content: attr(data-tooltip);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.pet-conversation-feedback {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 9px;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--assistant-border);
+  border-radius: 8px;
+  color: var(--assistant-text);
+  background: var(--assistant-panel);
+  font-size: 12px;
+}
+
+.pet-conversation-feedback button {
+  flex: 0 0 auto;
+  padding: 2px 4px;
+  border: 0;
+  color: var(--assistant-accent);
+  background: transparent;
+  cursor: pointer;
+}
+
+.pet-conversation-countdown-hint {
+  justify-self: end;
+  padding: 3px 9px;
+  border: 1px solid var(--assistant-border);
+  border-radius: 9px;
+  color: var(--assistant-accent);
+  background: var(--assistant-panel);
+  font-size: 12px;
+}

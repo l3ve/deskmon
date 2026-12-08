@@ -86,6 +86,7 @@ impl Default for PetPreferences {
 #[derive(Default)]
 pub(crate) struct PetDesktop {
     last_position_saved_at_ms: Mutex<u64>,
+    conversation_hit_testing: Mutex<Option<bool>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,16 +200,49 @@ pub(crate) struct WindowFramePayload {
     position: Point,
     size: Dimensions,
     cursor: Point,
+    window_focused: bool,
+    other_application_active: bool,
 }
 
 #[tauri::command]
-pub(crate) fn get_pet_window_frame(app: AppHandle) -> Result<WindowFramePayload, String> {
+pub(crate) fn get_pet_window_frame(
+    app: AppHandle,
+    hit_regions: Option<Vec<Rect>>,
+) -> Result<WindowFramePayload, String> {
     let window = app
         .get_webview_window(WINDOW)
         .ok_or("pet window is not available")?;
     let position = window.outer_position().map_err(|err| err.to_string())?;
     let size = window.inner_size().map_err(|err| err.to_string())?;
     let cursor = app.cursor_position().map_err(|err| err.to_string())?;
+    let mut window_focused = false;
+    let mut other_application_active = false;
+    if let Some(regions) = hit_regions {
+        let desktop = app.state::<PetDesktop>();
+        let mut hit_testing = desktop
+            .conversation_hit_testing
+            .lock()
+            .map_err(|_| "pet hit testing lock poisoned")?;
+        if let Some(ignored) = hit_testing.as_mut() {
+            let scale = window.scale_factor().map_err(|err| err.to_string())?;
+            let x = (cursor.x - f64::from(position.x)) / scale;
+            let y = (cursor.y - f64::from(position.y)) / scale;
+            let ignore = !regions.iter().any(|region| {
+                x >= region.x
+                    && x < region.x + region.width
+                    && y >= region.y
+                    && y < region.y + region.height
+            });
+            if ignore != *ignored {
+                window
+                    .set_ignore_cursor_events(ignore)
+                    .map_err(|err| err.to_string())?;
+                *ignored = ignore;
+            }
+        }
+        window_focused = window.is_focused().map_err(|err| err.to_string())?;
+        other_application_active = !window_focused && other_app_frontmost();
+    }
     Ok(WindowFramePayload {
         position: Point {
             x: position.x as f64,
@@ -222,7 +256,22 @@ pub(crate) fn get_pet_window_frame(app: AppHandle) -> Result<WindowFramePayload,
             x: cursor.x,
             y: cursor.y,
         },
+        window_focused,
+        other_application_active,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn other_app_frontmost() -> bool {
+    use objc2_app_kit::NSWorkspace;
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .is_some_and(|app| i64::from(app.processIdentifier()) != i64::from(std::process::id()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn other_app_frontmost() -> bool {
+    true
 }
 
 #[tauri::command]
@@ -264,8 +313,13 @@ pub(crate) fn set_pet_temporary_presentation(
     always_on_top: bool,
     visible: bool,
     ignore_cursor_events: Option<bool>,
+    focusable: Option<bool>,
+    focus: Option<bool>,
+    anchor: Option<Point>,
 ) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(WINDOW) {
+        let relinquish_focus =
+            focusable == Some(false) && window.is_focused().map_err(|err| err.to_string())?;
         window
             .set_size(Size::Logical(LogicalSize::new(width, height)))
             .map_err(|err| err.to_string())?;
@@ -283,11 +337,35 @@ pub(crate) fn set_pet_temporary_presentation(
                 .set_ignore_cursor_events(ignore_cursor_events)
                 .map_err(|err| err.to_string())?;
         }
+        if let Some(focusable) = focusable {
+            let desktop = app.state::<PetDesktop>();
+            let mut hit_testing = desktop
+                .conversation_hit_testing
+                .lock()
+                .map_err(|_| "pet hit testing lock poisoned")?;
+            if focusable != hit_testing.is_some() {
+                window
+                    .set_focusable(focusable)
+                    .map_err(|err| err.to_string())?;
+                *hit_testing = focusable.then_some(false);
+            }
+        }
+        if relinquish_focus {
+            window.hide().map_err(|err| err.to_string())?;
+        }
         if visible {
-            window.show().map_err(|err| err.to_string())?;
+            if !window.is_visible().map_err(|err| err.to_string())? {
+                window.show().map_err(|err| err.to_string())?;
+            }
+            if focus == Some(true) {
+                window.set_focus().map_err(|err| err.to_string())?;
+            }
         } else {
             window.hide().map_err(|err| err.to_string())?;
         }
+    }
+    if let Some(anchor) = anchor {
+        app.state::<PreferencesState>().track_pet_position(anchor)?;
     }
     Ok(())
 }
@@ -408,6 +486,7 @@ pub(crate) fn create_window(app: &tauri::App) -> Result<(), String> {
         .visible_on_all_workspaces(true)
         .shadow(false)
         .focused(false)
+        .focusable(false)
         .accept_first_mouse(true)
         .build()
         .map_err(|err| err.to_string())?;
