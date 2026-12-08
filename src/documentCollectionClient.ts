@@ -15,12 +15,36 @@ export interface DocumentCollectionStatus {
   updating: boolean;
   usable: boolean;
   error: string | null;
+  semanticModel: DocumentCollectionSemanticModel;
+  retrievalMode: DocumentCollectionRetrievalMode;
+  semanticIndex: DocumentCollectionSemanticIndex;
   files: {
     readableCount: number;
     issues: { relativePath: string; kind: "partial" | "failed"; reason: string }[];
     unreadableDirectories: { relativePath: string; reason: string }[];
   };
 }
+
+export type DocumentCollectionRetrievalMode = "bm25" | "vector" | "hybrid";
+
+export type DocumentCollectionSemanticModel =
+  | { kind: "checking" }
+  | { kind: "missing"; totalBytes: number }
+  | { kind: "downloading"; downloadedBytes: number; totalBytes: number }
+  | { kind: "ready"; version: string; label: string; update: DocumentCollectionModelUpdate | null }
+  | { kind: "incompatible" | "failed"; error: string };
+
+type DocumentCollectionModelUpdate = { version: string; label: string } & (
+  | { kind: "available" | "waiting" }
+  | { kind: "downloading"; downloadedBytes: number; totalBytes: number }
+  | { kind: "building"; completed: number; total: number }
+  | { kind: "failed"; error: string }
+);
+
+type DocumentCollectionSemanticIndex =
+  | { kind: "waiting" | "ready" }
+  | { kind: "building"; completed: number; total: number }
+  | { kind: "failed"; error: string };
 
 interface TableCell {
   table: number;
@@ -64,6 +88,22 @@ export function chooseDocumentCollectionDirectory(): Promise<void> {
 
 export function removeDocumentCollectionDirectory(): Promise<void> {
   return invoke("document_collection_remove_directory");
+}
+
+export function downloadDocumentCollectionModel(): Promise<void> {
+  return invoke("document_collection_download_model");
+}
+
+export function updateDocumentCollectionModel(): Promise<void> {
+  return invoke("document_collection_update_model");
+}
+
+export function retryDocumentCollectionSemanticIndex(): Promise<void> {
+  return invoke("document_collection_retry_semantic_index");
+}
+
+export function setDocumentCollectionRetrievalMode(mode: DocumentCollectionRetrievalMode): Promise<void> {
+  return invoke("document_collection_set_retrieval_mode", { mode });
 }
 
 export function setDocumentCollectionDefault(enabled: boolean): Promise<void> {

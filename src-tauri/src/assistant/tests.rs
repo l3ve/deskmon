@@ -1956,12 +1956,20 @@ async fn an_early_answer_reports_partial_files_inside_the_requested_file_group()
 #[path = "web_search_tests.rs"]
 mod web_search_tests;
 
+#[cfg(target_os = "macos")]
+#[path = "document_collection_acceptance.rs"]
+mod document_collection_acceptance;
+
 fn recv_request(listener: &TcpListener) -> (BufReader<TcpStream>, Value) {
     let (reader, body, _) = recv_request_with_headers(listener);
     (reader, body)
 }
 
 fn recv_request_with_headers(listener: &TcpListener) -> (BufReader<TcpStream>, Value, String) {
+    poll_request(listener).expect("fixture request not received")
+}
+
+fn poll_request(listener: &TcpListener) -> std::io::Result<(BufReader<TcpStream>, Value, String)> {
     let start = std::time::Instant::now();
     let socket = loop {
         match listener.accept() {
@@ -1972,7 +1980,7 @@ fn recv_request_with_headers(listener: &TcpListener) -> (BufReader<TcpStream>, V
             {
                 thread::sleep(Duration::from_millis(5));
             }
-            Err(error) => panic!("fixture request not received: {error}"),
+            Err(error) => return Err(error),
         }
     };
     socket.set_nonblocking(false).unwrap();
@@ -1997,7 +2005,7 @@ fn recv_request_with_headers(listener: &TcpListener) -> (BufReader<TcpStream>, V
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
-    (reader, serde_json::from_slice(&body).unwrap(), headers)
+    Ok((reader, serde_json::from_slice(&body).unwrap(), headers))
 }
 
 fn reply(socket: BufReader<TcpStream>, delta: Value, finish: &str) {

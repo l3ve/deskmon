@@ -1,0 +1,92 @@
+[
+  {
+    "id": "HZ01",
+    "group": "zh_holdout",
+    "question": "刚收到没拆封的普通组合，预算算错了想撤销这笔买卖。这个规则给多久考虑，钱最后回到哪里？",
+    "expected": "适用前提是未拆封标准套装，签收后七个自然日内可撤销，款项原支付渠道返还。",
+    "required_evidence": [
+      {
+        "path": "retail/sparrow.txt",
+        "start_line": 1,
+        "end_line": 1,
+        "required_verbatim_substring": "签收后七个自然日内可撤销交易。审核通过后，价款经下单时使用的支付渠道返还。",
+        "supported_fact": "期限及返款去向"
+      }
+    ]
+  },
+  {
+    "id": "HZ02",
+    "group": "zh_holdout",
+    "question": "东西定好后要自己到店拿，还没去就发现店里把同一件卖便宜了。能追回我多付的钱吗，要带什么？",
+    "expected": "可以。自提前同款降价可凭订单在服务台申领差额，提货后不受理。",
+    "required_evidence": [
+      {
+        "path": "retail/indigo.txt",
+        "start_line": 1,
+        "end_line": 1,
+        "required_verbatim_substring": "在提货前出现同款降价时，可凭订单向服务台申领两次标价之间的差额。",
+        "supported_fact": "自提价保的条件和办理途径"
+      }
+    ]
+  },
+  {
+    "id": "HZ03",
+    "group": "zh_holdout",
+    "question": "拆开快递，里面的陶瓷碎在路上了。想让他们寄一件好的，拆下的东西可以扔吗？最迟什么时候把图发过去？",
+    "expected": "保留外部包装及填充物，签收后 48 小时内提交照片申请补寄。",
+    "required_evidence": [
+      {
+        "path": "retail/parcel.txt",
+        "start_line": 1,
+        "end_line": 1,
+        "required_verbatim_substring": "签收后须保留外部包装及填充物，并在四十八小时内提交照片申请补寄。",
+        "supported_fact": "留存物品、期限和提交材料"
+      }
+    ]
+  },
+  {
+    "id": "HZ04",
+    "group": "zh_holdout",
+    "question": "我是一人买票，想把这次演出移到别的场次。在允许换场的场馆，最迟要提前多久，能办几回？",
+    "expected": "开演前 24 小时可改期一次，票务服务台办理。",
+    "required_evidence": [
+      {
+        "path": "events/oriole.txt",
+        "start_line": 1,
+        "end_line": 1,
+        "required_verbatim_substring": "座席可在开演前二十四小时办理一次改期。",
+        "supported_fact": "改期时限和次数"
+      }
+    ]
+  },
+  {
+    "id": "HZ05",
+    "group": "zh_holdout",
+    "question": "我报了现场动手体验，现在想让另一个人去上我的那节课。最迟什么时候要把登记人改成对方？",
+    "expected": "更换到场者应最迟于上课前一日 18:00 更正实名信息。",
+    "required_evidence": [
+      {
+        "path": "events/mist.txt",
+        "start_line": 1,
+        "end_line": 1,
+        "required_verbatim_substring": "换由他人到场，应至迟于上课前一日十八时办理实名信息更正。",
+        "supported_fact": "改登记人截止时刻"
+      }
+    ]
+  },
+  {
+    "id": "HZ06",
+    "group": "zh_holdout",
+    "question": "有个包太宽，进展览馆发现随身物品的柜门关不上。应该到哪边交给人，回去拿时要出示什么？",
+    "expected": "大件交西门衣帽间，凭号码牌取件。",
+    "required_evidence": [
+      {
+        "path": "events/loom.txt",
+        "start_line": 1,
+        "end_line": 1,
+        "required_verbatim_substring": "无法放入柜体的物件应交给西门衣帽间，取件时出示号码牌。",
+        "supported_fact": "寄物地点及取件凭证"
+      }
+    ]
+  }
+]

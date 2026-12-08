@@ -1,6 +1,10 @@
-use super::{passages, CollectionRoot};
+use super::{
+    passages, search, semantic_index,
+    semantic_model::{self, EmbeddingModel},
+    CollectionRoot, RetrievalMode, STORAGE_DIRECTORY,
+};
 use rusqlite::{
-    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
 };
 use serde::Serialize;
 use std::{
@@ -12,14 +16,19 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const INDEX_DIRECTORY: &str = "document-collection";
 const DATABASE_NAME: &str = "collection.sqlite3";
 
 #[derive(Clone)]
-pub(in crate::assistant) struct Snapshot(Arc<PublishedIndex>);
+pub(in crate::assistant) struct Snapshot {
+    published: Arc<PublishedIndex>,
+    encoder: Option<Arc<dyn EmbeddingModel>>,
+    mode: RetrievalMode,
+}
 
 struct PublishedIndex {
-    root: CollectionRoot,
+    index: Index,
+    revision: i64,
+    semantic_version: Option<String>,
     reader: Mutex<Connection>,
     files: FileSummary,
 }
@@ -60,6 +69,124 @@ pub(super) struct Match {
     pub(super) relative_path: String,
     pub(super) location: passages::Location,
     pub(super) excerpt: String,
+}
+
+pub(super) struct SearchIndex<'a>(&'a Connection);
+
+impl SearchIndex<'_> {
+    pub(super) fn keyword_ids(&self, query: &str, limit: usize) -> Result<Vec<i64>, String> {
+        let expression = keyword_expression(query);
+        if expression.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.0
+            .prepare_cached(
+                "SELECT rowid FROM passage_terms WHERE passage_terms MATCH ?1 ORDER BY rank, rowid LIMIT ?2",
+            )
+            .map_err(search_error)?
+            .query_map(params![expression, limit as i64], |row| row.get(0))
+            .map_err(search_error)?
+            .collect::<Result<_, _>>()
+            .map_err(search_error)
+    }
+
+    pub(super) fn neighbor_ids(
+        &self,
+        model: &str,
+        query: &semantic_model::Embedding,
+        limit: usize,
+    ) -> Result<Vec<i64>, String> {
+        semantic_index::nearest(self.0, model, query, limit)
+    }
+
+    pub(super) fn file_paths(&self) -> Result<Vec<String>, String> {
+        self.0
+            .prepare_cached("SELECT relative_path FROM files ORDER BY relative_path")
+            .map_err(search_error)?
+            .query_map([], |row| row.get(0))
+            .map_err(search_error)?
+            .collect::<Result<_, _>>()
+            .map_err(search_error)
+    }
+
+    pub(super) fn best_file_passage(&self, path: &str, query: &str) -> Result<Option<i64>, String> {
+        self.0
+            .prepare_cached(
+                "SELECT COALESCE(
+                    (SELECT id FROM passage_terms JOIN passages ON id = passage_terms.rowid
+                      WHERE passage_terms MATCH ?2 AND relative_path = ?1 ORDER BY rank, id LIMIT 1),
+                    (SELECT id FROM passages WHERE relative_path = ?1 ORDER BY id LIMIT 1)
+                )",
+            )
+            .map_err(search_error)?
+            .query_row(params![path, keyword_expression(query)], |row| row.get(0))
+            .map_err(search_error)
+    }
+
+    pub(super) fn identifier_ids(
+        &self,
+        token: &str,
+        limit: usize,
+        mut is_exact: impl FnMut(&Match) -> bool,
+    ) -> Result<Vec<i64>, String> {
+        // FTS narrows the scan. Ranking verifies the punctuation and boundaries
+        // against the original excerpt or heading.
+        let phrase = format!("\"{}\"", terms(token, false).join(" "));
+        let mut statement = self
+            .0
+            .prepare_cached(
+                "SELECT id, relative_path, location, excerpt
+                   FROM passage_terms JOIN passages ON id = passage_terms.rowid
+                  WHERE passage_terms MATCH ?1 ORDER BY rank, id",
+            )
+            .map_err(search_error)?;
+        let mut rows = statement.query([phrase]).map_err(search_error)?;
+        let mut ids = Vec::new();
+        while ids.len() < limit {
+            let Some(row) = rows.next().map_err(search_error)? else {
+                break;
+            };
+            let hit = read_match(row)?;
+            if is_exact(&hit) {
+                ids.push(hit.id);
+            }
+        }
+        Ok(ids)
+    }
+
+    pub(super) fn passage(&self, id: i64) -> Result<Option<Match>, String> {
+        let mut statement = self
+            .0
+            .prepare_cached(
+                "SELECT id, relative_path, location, excerpt FROM passages WHERE id = ?1",
+            )
+            .map_err(search_error)?;
+        let mut rows = statement.query([id]).map_err(search_error)?;
+        rows.next()
+            .map_err(search_error)?
+            .map(read_match)
+            .transpose()
+    }
+}
+
+fn read_match(row: &Row<'_>) -> Result<Match, String> {
+    let location: String = row.get(2).map_err(search_error)?;
+    Ok(Match {
+        id: row.get(0).map_err(search_error)?,
+        relative_path: row.get(1).map_err(search_error)?,
+        location: serde_json::from_str(&location).map_err(search_error)?,
+        excerpt: row.get(3).map_err(search_error)?,
+    })
+}
+
+fn keyword_expression(query: &str) -> String {
+    let mut seen = HashSet::new();
+    terms(query, false)
+        .into_iter()
+        .filter(|term| seen.insert(term.clone()))
+        .map(|term| format!("\"{term}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ")
 }
 
 pub(super) struct File {
@@ -121,6 +248,7 @@ impl Keywords {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Index {
     root: CollectionRoot,
     database: PathBuf,
@@ -131,12 +259,23 @@ pub(super) struct Staged<'a> {
     transaction: Transaction<'a>,
 }
 
-impl Staged<'_> {
-    pub(super) fn commit(self) -> Result<Snapshot, String> {
+pub(super) struct Committed<'a>(&'a Index);
+
+impl<'a> Staged<'a> {
+    pub(super) fn commit_model(self, version: &str) -> Result<Committed<'a>, String> {
+        semantic_index::select_model(&self.transaction, version)?;
+        self.commit()
+    }
+
+    pub(super) fn commit(self) -> Result<Committed<'a>, String> {
         self.transaction.commit().map_err(index_error)?;
-        self.index
-            .snapshot()?
-            .ok_or_else(|| index_error("未发布索引"))
+        Ok(Committed(self.index))
+    }
+}
+
+impl Committed<'_> {
+    pub(super) fn open(self) -> Result<Snapshot, String> {
+        self.0.snapshot()?.ok_or_else(|| index_error("未发布索引"))
     }
 }
 
@@ -147,35 +286,23 @@ struct Change {
 
 impl Index {
     pub(super) fn watch_exclusions(root: &CollectionRoot, app_data: &Path) -> Vec<PathBuf> {
-        let directory = app_data.join(INDEX_DIRECTORY);
+        let directory = app_data.join(STORAGE_DIRECTORY);
         if directory != root.path() {
             return vec![directory];
         }
-        [
-            DATABASE_NAME.to_owned(),
-            format!("{DATABASE_NAME}-wal"),
-            format!("{DATABASE_NAME}-shm"),
+        vec![
+            directory.join(DATABASE_NAME),
+            directory.join(format!("{DATABASE_NAME}-wal")),
+            directory.join(format!("{DATABASE_NAME}-shm")),
+            semantic_model::cache_directory(app_data),
         ]
-        .map(|name| directory.join(name))
-        .into()
     }
 
     pub(super) fn open(root: CollectionRoot, app_data: &Path) -> Result<Self, String> {
-        let directory = app_data.join(INDEX_DIRECTORY);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)
-            .map_err(index_error)?;
-        let database = directory.join(DATABASE_NAME);
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&database)
-            .map_err(index_error)?;
-        let index = Self { root, database };
+        let index = Self {
+            root,
+            database: Self::prepare_database(app_data)?,
+        };
         let mut connection = index.writer()?;
         connection
             .execute_batch("PRAGMA journal_mode=WAL;")
@@ -187,7 +314,8 @@ impl Index {
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS publication (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
-                    root TEXT NOT NULL
+                    root TEXT NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 0
                  );
                  CREATE TABLE IF NOT EXISTS files (
                     relative_path TEXT PRIMARY KEY NOT NULL,
@@ -209,6 +337,26 @@ impl Index {
                  CREATE VIRTUAL TABLE IF NOT EXISTS passage_terms USING fts5(terms, tokenize='unicode61');",
             )
             .map_err(index_error)?;
+        schema
+            .execute_batch(semantic_index::SCHEMA)
+            .map_err(index_error)?;
+        schema
+            .execute_batch(semantic_index::SELECTION_SCHEMA)
+            .map_err(index_error)?;
+        let has_revision: bool = schema
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('publication') WHERE name = 'revision')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(index_error)?;
+        if !has_revision {
+            schema
+                .execute_batch(
+                    "ALTER TABLE publication ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(index_error)?;
+        }
         let has_missing: bool = schema
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name = 'missing')",
@@ -223,6 +371,65 @@ impl Index {
         }
         schema.commit().map_err(index_error)?;
         Ok(index)
+    }
+
+    fn prepare_database(app_data: &Path) -> Result<PathBuf, String> {
+        let directory = app_data.join(STORAGE_DIRECTORY);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .map_err(index_error)?;
+        let database = directory.join(DATABASE_NAME);
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&database)
+            .map_err(index_error)?;
+        Ok(database)
+    }
+
+    pub(super) fn selected_semantic_model(app_data: &Path) -> Result<Option<String>, String> {
+        let database = app_data.join(STORAGE_DIRECTORY).join(DATABASE_NAME);
+        if !database.try_exists().map_err(index_error)? {
+            return Ok(None);
+        }
+        let connection = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(index_error)?;
+        let has_selection: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'active_semantic_model')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(index_error)?;
+        if !has_selection {
+            return Ok(None);
+        }
+        connection
+            .query_row(
+                "SELECT version FROM active_semantic_model WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(index_error)
+    }
+
+    pub(super) fn remember_first_semantic_model(
+        app_data: &Path,
+        version: &str,
+    ) -> Result<(), String> {
+        let database = Self::prepare_database(app_data)?;
+        let mut connection = Connection::open(database).map_err(index_error)?;
+        let transaction = connection.transaction().map_err(index_error)?;
+        transaction
+            .execute_batch(semantic_index::SELECTION_SCHEMA)
+            .map_err(index_error)?;
+        semantic_index::select_model(&transaction, version)?;
+        transaction.commit().map_err(index_error)
     }
 
     fn writer(&self) -> Result<Connection, String> {
@@ -241,21 +448,34 @@ impl Index {
         .map_err(index_error)?;
         reader.execute_batch("BEGIN").map_err(index_error)?;
         // The first read pins the same WAL view for the manifest and every query in a turn.
-        let root: Option<String> = reader
-            .query_row("SELECT root FROM publication WHERE id = 1", [], |row| {
-                row.get(0)
-            })
+        let publication = reader
+            .query_row(
+                "SELECT root, revision, (SELECT model FROM semantic_publication
+                  WHERE id = 1 AND revision = publication.revision)
+                 FROM publication WHERE id = 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
+            )
             .optional()
             .map_err(index_error)?;
-        if root.as_deref() != Some(&serde_json::to_string(&self.root).map_err(index_error)?) {
+        let Some((root, revision, semantic_version)) = publication else {
+            return Ok(None);
+        };
+        if root != serde_json::to_string(&self.root).map_err(index_error)? {
             return Ok(None);
         }
         let files = summarize(&reader)?;
-        Ok(Some(Snapshot(Arc::new(PublishedIndex {
-            root: self.root.clone(),
-            reader: Mutex::new(reader),
-            files,
-        }))))
+        Ok(Some(Snapshot {
+            published: Arc::new(PublishedIndex {
+                index: self.clone(),
+                revision,
+                semantic_version,
+                reader: Mutex::new(reader),
+                files,
+            }),
+            encoder: None,
+            mode: RetrievalMode::Bm25,
+        }))
     }
 
     pub(super) fn refresh(
@@ -349,12 +569,16 @@ impl Index {
                 )
                 .map_err(index_error)?;
             transaction
-                .execute(
-                    "INSERT OR REPLACE INTO publication (id, root) VALUES (1, ?1)",
-                    [serde_json::to_string(&self.root).map_err(index_error)?],
-                )
+                .execute_batch(semantic_index::CLEAR)
                 .map_err(index_error)?;
         }
+        transaction
+            .execute(
+                "INSERT INTO publication (id, root, revision) VALUES (1, ?1, 1)
+                 ON CONFLICT (id) DO UPDATE SET root = excluded.root, revision = publication.revision + 1",
+                [serde_json::to_string(&self.root).map_err(index_error)?],
+            )
+            .map_err(index_error)?;
         for change in changes {
             check_cancel(cancel)?;
             apply_change(&transaction, change)?;
@@ -397,8 +621,70 @@ impl Snapshot {
         index.snapshot()?.ok_or_else(|| index_error("未发布索引"))
     }
 
+    pub(super) fn revision(&self) -> i64 {
+        self.published.revision
+    }
+
+    pub(super) fn has_semantic(&self, model: &str) -> bool {
+        self.published.semantic_version.as_deref() == Some(model)
+    }
+
+    pub(super) fn with_retrieval(
+        mut self,
+        mode: RetrievalMode,
+        encoder: Option<Arc<dyn EmbeddingModel>>,
+    ) -> Self {
+        self.encoder = encoder.filter(|encoder| self.has_semantic(encoder.version()));
+        self.mode = mode;
+        self
+    }
+
+    pub(super) fn build_semantic(
+        &self,
+        encoder: &dyn EmbeddingModel,
+        cancel: &CancellationToken,
+        progress: impl Fn(usize, usize),
+        publish: impl FnOnce(Staged<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let index = &self.published.index;
+        check_cancel(cancel)?;
+        let inputs = {
+            // Give background work its own read transaction so hashing a large
+            // collection does not hold the reader shared by ongoing turns.
+            let snapshot = index
+                .snapshot()?
+                .filter(|snapshot| snapshot.revision() == self.revision())
+                .ok_or("资料集已更新，需要为新版建立语义索引")?;
+            let reader = snapshot.published.reader.lock().map_err(index_error)?;
+            semantic_index::Inputs::read(&reader, encoder.version(), cancel)?
+        };
+        let built = inputs.encode(encoder, cancel, progress)?;
+        check_cancel(cancel)?;
+        index.root.validate()?;
+        let mut writer = index.writer()?;
+        let transaction = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(index_error)?;
+        let current = transaction
+            .query_row(
+                "SELECT root, revision FROM publication WHERE id = 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map_err(index_error)?;
+        if current.1 != self.revision()
+            || current.0 != serde_json::to_string(self.root()).map_err(index_error)?
+        {
+            return Err("资料集已更新，需要为新版建立语义索引".into());
+        }
+        built.write(&transaction, self.revision(), encoder.version(), cancel)?;
+        index.root.validate()?;
+        check_cancel(cancel)?;
+        publish(Staged { index, transaction })
+    }
+
     fn stamps(&self, scope: &Path) -> Result<HashMap<String, String>, String> {
-        let reader = self.0.reader.lock().map_err(index_error)?;
+        let reader = self.published.reader.lock().map_err(index_error)?;
         let all =
             "SELECT relative_path, CASE WHEN failure IS NULL THEN stamp ELSE '' END FROM files";
         let statement = if scope.as_os_str().is_empty() {
@@ -425,7 +711,7 @@ impl Snapshot {
     }
 
     pub(super) fn files(&self) -> &FileSummary {
-        &self.0.files
+        &self.published.files
     }
 
     pub(super) fn inaccessible_directories(&self, scope: &Path) -> Vec<DirectoryIssue> {
@@ -440,11 +726,11 @@ impl Snapshot {
     }
 
     pub(super) fn root(&self) -> &CollectionRoot {
-        &self.0.root
+        &self.published.index.root
     }
 
     pub(super) fn manifest(&self, directory: &str, filename: &str) -> Result<Vec<File>, String> {
-        let connection = self.0.reader.lock().map_err(search_error)?;
+        let connection = self.published.reader.lock().map_err(search_error)?;
         let prefix = format!("{directory}/");
         let mut statement = connection
             .prepare(
@@ -486,12 +772,13 @@ impl Snapshot {
         limit: usize,
         keywords: Option<&Keywords>,
     ) -> Result<Vec<Match>, String> {
-        let connection = self.0.reader.lock().map_err(search_error)?;
+        let connection = self.published.reader.lock().map_err(search_error)?;
         let sql = if keywords.is_some() {
-            "SELECT id, location, excerpt FROM passage_terms JOIN passages ON id = passage_terms.rowid
+            "SELECT id, relative_path, location, excerpt
+               FROM passage_terms JOIN passages ON id = passage_terms.rowid
                WHERE relative_path = ?1 AND id > ?2 AND passage_terms MATCH ?3 ORDER BY id"
         } else {
-            "SELECT id, location, excerpt FROM passages
+            "SELECT id, relative_path, location, excerpt FROM passages
                WHERE relative_path = ?1 AND id > ?2 ORDER BY id"
         };
         let mut statement = connection.prepare_cached(sql).map_err(search_error)?;
@@ -512,24 +799,16 @@ impl Snapshot {
             let Some(row) = rows.next().map_err(search_error)? else {
                 break;
             };
-            let excerpt: String = row.get(2).map_err(search_error)?;
-            let location: String = row.get(1).map_err(search_error)?;
-            let location: passages::Location =
-                serde_json::from_str(&location).map_err(search_error)?;
+            let hit = read_match(row)?;
             // The section heading can label a bare value. A filename match or a
             // heading with no accompanying content is not focused evidence.
             if keywords.is_some_and(|keywords| {
-                location.is_heading_only(&excerpt)
-                    || !keywords.matches_passage(&excerpt, location.heading())
+                hit.location.is_heading_only(&hit.excerpt)
+                    || !keywords.matches_passage(&hit.excerpt, hit.location.heading())
             }) {
                 continue;
             }
-            hits.push(Match {
-                id: row.get(0).map_err(search_error)?,
-                relative_path: relative_path.into(),
-                location,
-                excerpt,
-            });
+            hits.push(hit);
         }
         Ok(hits)
     }
@@ -539,90 +818,39 @@ impl Snapshot {
         query: String,
         limit: usize,
     ) -> Result<Vec<Match>, String> {
-        // A repeated keyword in one section should leave room for evidence from other sections.
-        let mut sections = HashSet::new();
-        let mut distinct = Vec::new();
-        let mut remaining = Vec::new();
-        for hit in self.search(&[query], limit * 3)? {
-            let section = (
-                hit.relative_path.clone(),
-                hit.location.heading().map(str::to_owned),
-            );
-            if sections.insert(section) {
-                distinct.push(hit);
-            } else {
-                remaining.push(hit);
-            }
-        }
-        distinct.extend(remaining);
-        distinct.truncate(limit);
-        Ok(distinct)
+        self.retrieve(&[query], limit, true)
     }
 
     pub(super) fn search(&self, queries: &[String], limit: usize) -> Result<Vec<Match>, String> {
-        let connection = self.0.reader.lock().map_err(search_error)?;
-        let mut statement = connection
-            .prepare(
-                "SELECT passages.id, relative_path, location, excerpt
-                   FROM passage_terms JOIN passages ON passages.id = passage_terms.rowid
-                  WHERE passage_terms MATCH ?1 ORDER BY rank, passages.id LIMIT ?2",
-            )
-            .map_err(search_error)?;
+        self.retrieve(queries, limit, false)
+    }
 
-        // Interleave independent fact queries so one common term cannot fill the entire result.
-        let mut per_query = Vec::new();
-        for query in queries {
-            let mut seen = HashSet::new();
-            let expression = terms(query, false)
-                .into_iter()
-                .filter(|term| seen.insert(term.clone()))
-                .map(|term| format!("\"{term}\""))
-                .collect::<Vec<_>>()
-                .join(" OR ");
-            if expression.is_empty() {
-                continue;
-            }
-            let matches = statement
-                .query_map(params![expression, limit as i64], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(search_error)?
-                .map(|row| {
-                    let (id, relative_path, location, excerpt) = row.map_err(search_error)?;
-                    let location = serde_json::from_str(&location).map_err(search_error)?;
-                    Ok(Match {
-                        id,
-                        relative_path,
-                        location,
-                        excerpt,
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            per_query.push(matches.into_iter());
-        }
-        let mut seen = HashSet::new();
-        let mut hits = Vec::new();
-        while hits.len() < limit {
-            let mut has_more = false;
-            for hit in per_query.iter_mut().filter_map(Iterator::next) {
-                has_more = true;
-                if seen.insert(hit.id) {
-                    hits.push(hit);
-                    if hits.len() == limit {
-                        break;
-                    }
-                }
-            }
-            if !has_more {
-                break;
-            }
-        }
-        Ok(hits)
+    fn retrieve(
+        &self,
+        queries: &[String],
+        limit: usize,
+        diversify_sections: bool,
+    ) -> Result<Vec<Match>, String> {
+        // Query encoding can take the ONNX lock. Keep it outside SQLite and
+        // hold only the turn's frozen model and database view.
+        let encoded = self.encoder.as_ref().map(|model| {
+            let vectors: Vec<_> = queries
+                .iter()
+                .map(|query| model.encode_query(query).ok())
+                .collect();
+            (model.version(), vectors)
+        });
+        let reader = self.published.reader.lock().map_err(search_error)?;
+        search::retrieve(
+            SearchIndex(&reader),
+            queries,
+            self.mode,
+            encoded
+                .as_ref()
+                .map(|(model, vectors)| (*model, vectors.as_slice())),
+            limit,
+            diversify_sections,
+        )
     }
 }
 
@@ -706,7 +934,7 @@ fn apply_change(transaction: &Transaction<'_>, change: Change) -> Result<(), Str
     Ok(())
 }
 
-fn check_cancel(cancel: &CancellationToken) -> Result<(), String> {
+pub(super) fn check_cancel(cancel: &CancellationToken) -> Result<(), String> {
     if cancel.is_cancelled() {
         return Err("资料集索引更新已取消".into());
     }
@@ -746,7 +974,7 @@ pub(super) fn index_error(error: impl std::fmt::Display) -> String {
     format!("无法建立资料集索引：{error}")
 }
 
-fn search_error(_: impl std::fmt::Display) -> String {
+pub(super) fn search_error(_: impl std::fmt::Display) -> String {
     "资料集暂时无法检索，请稍后重试".into()
 }
 
@@ -754,7 +982,7 @@ fn is_han(ch: char) -> bool {
     matches!(ch as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x323af)
 }
 
-fn terms(text: &str, indexing: bool) -> Vec<String> {
+pub(super) fn terms(text: &str, indexing: bool) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut word = String::new();
     let mut previous_han = None;

@@ -6,15 +6,20 @@ mod index;
 mod passages;
 mod root;
 mod runtime;
+mod search;
+mod semantic_index;
+mod semantic_model;
 #[cfg(all(test, target_os = "macos"))]
-mod tests;
+pub(in crate::assistant) mod tests;
 mod turn;
 mod watch;
+
+const STORAGE_DIRECTORY: &str = "document-collection";
 
 pub(super) use coverage::Report;
 pub(super) use index::Snapshot;
 pub(super) use root::CollectionRoot;
-pub(crate) use root::Preferences;
+pub(crate) use root::{Preferences, RetrievalMode};
 pub(crate) use runtime::Runtime;
 pub(super) use turn::{
     coverage_definition, definition, is_collection_tool, remove_tool_history, resolve_markers,

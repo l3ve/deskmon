@@ -30,6 +30,8 @@
 - `src-tauri/src/assistant/memory/` 管个性记忆。采集、作用域与检索规则从 `policy.rs` 接入，`store/mod.rs` 拥有计分、删除、撤销与本机原子写入，`store/organization.rs` 管整理提案、作用域快照和恢复，`desktop.rs` 编排模型与管理命令。
 - `src-tauri/src/assistant/tools/bash.rs` 管 Bash 工具参数与授权声明，`platform/bash/` 管 macOS 沙箱和进程生命周期。
 - `src-tauri/src/assistant/document_collection/` 管资料集授权根、文件提取、本地 SQLite/FTS5、后台更新、按轮索引版本和资料引用。
+- `src-tauri/src/assistant/document_collection/semantic_model/` 管本地模型下载、兼容校验和 ONNX 编码。设置状态从资料集命令返回，模型与分词器在应用数据目录按工件版本缓存。
+- `src-tauri/src/assistant/document_collection/semantic_index.rs` 管向量 BLOB、编码复用和精确余弦扫描，`search.rs` 管普通问答的文件名与编号精确匹配、BM25 及 RRF。
 - `src-tauri/src/assistant/attachments.rs` 管结构化草稿、会话附件引用、元数据预检和发送时读取；`attachment_edit.rs` 管写回附件的冲突和同一授权下重试。
 - `src-tauri/src/model/mod.rs`: AI 对话与截图识别的模型路由、适配器接口及统一消息和工具类型。
 - `src-tauri/src/model/deepseek.rs`: DeepSeek 专属模型、端点、请求字段、图片限制及旧钥匙串标识。
@@ -71,6 +73,7 @@
 - `docs/prds/019-ai-conversation-streaming-markdown.md`：AI 对话回答正文的流式 Markdown 格式、工具调用边界、验收场景和内嵌图表需求。
 - `docs/prds/020-ai-web-search.md`：AI 对话网页搜索的工具执行、逐次联网审批、结果展示和验收规格。
 - `docs/prds/021-ai-document-collection.md`：资料集产品规格，涵盖递归目录、本地 SQLite/FTS5、按轮固定索引版本、证据引用和已确认的功能边界。
+- `docs/prds/022-ai-document-collection-semantic-search.md`：资料集语义检索规格，涵盖本地模型按需下载、混合检索、按版本发布和验收。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
 - `.ai/logs/`: 按日期保存工程日志；历史日志保持原貌。
@@ -204,6 +207,13 @@
 - Skill 登记源目录路径，正文按轮加载。回复完成后在 token 用量后显示本轮成功加载的 Skill 名称。Bash 受限模式按命令批准多目录及联网范围。全局 3 级才使用「完全访问」，持久化确认标记避免旧无效值在升级后生效。
 - Bash 启动共用授权撤销与提交锁。撤销嵌套只读 Bash 授权时，同时撤销覆盖该范围的上层读写授权。
 - 资料集选择单一真实根目录。FSEvents 触发后台同步，SQLite 事务发布一致索引，发送时固定索引版本。资料集开启时默认先本地检索，候选按文件和章节分散，口语问法同样适用。证据沿用工具结果的历史过滤与日志脱敏。
+- PRD 022 约定语义检索模型由用户按需下载，兼容模型可跨应用升级复用。关键词索引可独立发布，向量召回只使用与该轮资料及模型版本匹配的向量索引。
+- 普通资料问答按轮固定检索方式。混合检索可回退 BM25，仅向量始终只用向量。旧语义开关关闭迁移为仅 BM25，开启迁移为混合检索。
+- 关键词事务推进 SQLite 资料版本，向量发布须核对授权根、资料版本及当前编码模型。FSEvents 开始核对时保留在途编码，发布新资料版本或授权根失效时取消旧任务。增量复用以实际编码文本的 SHA-256 和模型版本为键，按轮固定 SQLite 读视图、编码器及检索开关。
+- 语义模型描述符声明本地兼容版本、工件校验和编码规则对应的索引标识。应用启动仅查本地，旧安装没有选择记录时复用首个兼容版本。
+- 资料集升级使用独立候选缓存，授权根和资料版本仍匹配时，在同一 SQLite 事务提交模型选择和对应向量。提交后运行时也选择新模型。若打开读快照失败，保留关键词问答与重试入口。根目录切换保留已选模型，旧轮次继续持有原编码器和索引快照。
+- BGE 原型采用固定模型权重和分词器 SHA-256。`src-tauri/semantic-runtime.json` 定义打包脚本和 Rust 加载器共用的 ONNX Runtime 文件名及开发缓存目录。运行库随 Tauri 按架构准备并签名，最低系统为 macOS 11.0。
+- 资料集语义检索通过 Agent 首请求的有序原文评估候选，按路径、位置与锚点计算全证据命中。唯一专有名称可能让关键词基线饱和，中文口语留出题应覆盖没有专有名称的问法。模型发布同时依赖实际生成与已安装应用验收。见 `docs/qa/document-collection-semantic-search-acceptance.md`。
 - 网页搜索工具在统一授权后发送审批所示查询词，每轮最多 7 次实际请求。模型收到摘要和出处，聊天记录只接收搜索查询、标题和链接。见 PRD 020。
 - AI 对话日志由用户在偏好设置主动开启，默认关闭。每个会话独立写入本地 JSONL，记录实际请求及 SSE，API Key 和认证头排除。见 `docs/assistant-trace.md`。
 - AI 对话日志文件名使用 `ai-log-年月日时分-会话标识.jsonl`，取会话首次写日志时的本地时间并固定到会话结束。

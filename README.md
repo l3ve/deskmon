@@ -78,6 +78,7 @@ deskmon notify --title "Codex" --text "任务执行完成"
 - 从 Finder 拖入 UTF-8 文本、PNG 或 JPEG，在光标处添加文件标签，并在对话上方显示附件。输入 `@` 或点击附件栏里的文件名可以再次引用，也可以只发附件。
 - 每次点击发送时，Deskmon 读取本轮引用文件的最新内容，并将内容发给当前模型。附件栏只保留本地引用。对话历史保留附件名称和来源路径，后续要求修改时会定位原文件并检查权限。读取失败或超限时，Deskmon 会提示并停止整条消息发送。
 - 在「偏好设置 → Agent → 资料集」选择一个本地目录，在 AI 对话中开关资料集。开启后可直接提问，Deskmon 在本机检索子目录中的 PDF 文字层、DOCX、Markdown 和纯文本，将相关原文交给当前模型服务，并在回答下保留可打开的资料引用。 [资料集 PRD](docs/prds/021-ai-document-collection.md)
+- 资料集的「检索方式」可选仅 BM25、仅向量或混合检索。默认混合。点击「下载模型」并等待语义索引就绪后，可以用仅向量和仅 BM25 对照同一个问题。 [语义检索 PRD](docs/prds/022-ai-document-collection-semantic-search.md)
 - 在「偏好设置 → Agent → Skill」中导入含有 `SKILL.md` 的本地文件夹，管理启停及源路径。对话可自动匹配 Skill，也可在 `@` 菜单里显式多选。
 - 桌面助手可调用 Bash，命令工作目录和申请权限显示在审批卡。一次审批可包含多个目录和本次网络访问。
 - 使用官方 DeepSeek 模型配置时，可以说「上网查一下最新版本」。网页搜索每轮最多 7 次，实际命中可在回复中展开查看。权限 0–2 级的搜索审批卡显示查询词和接收方。 [网页搜索 PRD](docs/prds/020-ai-web-search.md)
@@ -146,12 +147,14 @@ npm run tauri -- build
 ```
 
 项目配置使用 `Apple Development` 签名。执行打包后，应按项目规则覆盖安装并重新打开应用，再完成真实桌面验收。
+在 macOS 上，`npm run tauri dev` 和 `npm run tauri build` 会按构建架构准备并校验本地语义模型所需的 ONNX Runtime。打包时由 Tauri 签名并将运行库放入应用。模型权重由用户从资料集设置按需下载。直接运行 `cargo check` 或 `cargo test` 无需准备运行库。验证真实模型时，可先运行 `npm run prepare:semantic-runtime`。
 
 ## 文档
 
 - [文档导航](docs/README.md)
 - [需求文档索引](docs/prds/README.md)
 - [V1 手工验收清单](docs/qa/v1-smoke-checklist.md)
+- [资料集语义检索验收与复现](docs/qa/document-collection-semantic-search-acceptance.md)
 - [工程日志](.ai/logs/)
 - [长期关键决策](.ai/keypoint.md)
 

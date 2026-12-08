@@ -1,6 +1,6 @@
 use super::{
-    runtime::{ChatState, Status},
-    CollectionRoot, Preferences, Runtime,
+    runtime::{ChatState, ModelInstall, Status},
+    CollectionRoot, Preferences, RetrievalMode, Runtime,
 };
 use crate::{
     assistant::desktop::{require_window, with_state, WINDOW},
@@ -26,6 +26,20 @@ pub(in crate::assistant) fn enabled_by_default(app: &AppHandle) -> Result<bool, 
 }
 
 pub(crate) fn initialize(app: &AppHandle) -> Result<(), String> {
+    let model_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = model_app
+            .path()
+            .app_data_dir()
+            .map_err(|_| "无法打开 Deskmon 的模型数据目录".to_owned());
+        let notifier = model_app.clone();
+        model_app.state::<Runtime>().restore_model(
+            data.as_deref().map_err(Clone::clone),
+            move || {
+                let _ = notifier.emit(STATE_EVENT, ());
+            },
+        );
+    });
     reconfigure(app, preferences(app)?, true)
 }
 
@@ -46,9 +60,12 @@ fn reconfigure(
             .spawn(move || {
                 let runtime = worker_app.state::<Runtime>();
                 match worker_app.path().app_data_dir() {
-                    Ok(data) => runtime.watch(worker_refresh, &data, || {
-                        let _ = worker_app.emit(STATE_EVENT, ());
-                    }),
+                    Ok(data) => {
+                        let notifier = worker_app.clone();
+                        runtime.watch(worker_refresh, &data, move || {
+                            let _ = notifier.emit(STATE_EVENT, ());
+                        });
+                    }
                     Err(_) => {
                         if runtime.fail(
                             &worker_refresh,
@@ -76,6 +93,30 @@ fn reconfigure(
 pub(crate) fn document_collection_status(window: WebviewWindow) -> Result<Status, String> {
     require_window(&window, SETTINGS_WINDOW)?;
     window.state::<Runtime>().status()
+}
+
+#[tauri::command]
+pub(crate) fn document_collection_download_model(window: WebviewWindow) -> Result<(), String> {
+    start_model_install(window, ModelInstall::Download)
+}
+
+#[tauri::command]
+pub(crate) fn document_collection_update_model(window: WebviewWindow) -> Result<(), String> {
+    start_model_install(window, ModelInstall::Update)
+}
+
+fn start_model_install(window: WebviewWindow, action: ModelInstall) -> Result<(), String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    let app = window.app_handle().clone();
+    let data = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "无法打开 Deskmon 的模型数据目录")?;
+    let notifier = app.clone();
+    app.state::<Runtime>()
+        .start_model_install(action, data, move || {
+            let _ = notifier.emit(STATE_EVENT, ());
+        })
 }
 
 #[tauri::command]
@@ -151,6 +192,36 @@ pub(crate) async fn document_collection_set_default(
                 Ok(())
             })?;
         app.state::<Runtime>().set_default(enabled)?;
+        let _ = app.emit(STATE_EVENT, ());
+        Ok(())
+    })
+    .await?
+}
+
+#[tauri::command]
+pub(crate) fn document_collection_retry_semantic_index(
+    window: WebviewWindow,
+) -> Result<(), String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    let notifier = window.app_handle().clone();
+    window.state::<Runtime>().schedule_semantic(true, move || {
+        let _ = notifier.emit(STATE_EVENT, ());
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn document_collection_set_retrieval_mode(
+    window: WebviewWindow,
+    mode: RetrievalMode,
+) -> Result<(), String> {
+    require_window(&window, SETTINGS_WINDOW)?;
+    on_main_thread(window.app_handle().clone(), move |app| {
+        app.state::<PreferencesState>()
+            .update_assistant(&app, |settings| {
+                settings.document_collection.set_retrieval_mode(mode);
+                Ok(())
+            })?;
+        app.state::<Runtime>().set_retrieval_mode(mode)?;
         let _ = app.emit(STATE_EVENT, ());
         Ok(())
     })

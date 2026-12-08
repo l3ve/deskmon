@@ -1,0 +1,706 @@
+{
+  "fixture_version": 1,
+  "fictional": true,
+  "prefetch": {
+    "max_hits": 4,
+    "max_bytes": 4000
+  },
+  "corpora": {
+    "base": {
+      "root": "base",
+      "tracked_file_count": 24,
+      "expected_passages": 24,
+      "files": [
+        {
+          "path": "bookings/order-662.txt",
+          "sha256": "5876ee62f46a23249cbc54acdbbc020f94c8dbe13437f2b73467f95e8377eb51"
+        },
+        {
+          "path": "bookings/order-663.txt",
+          "sha256": "05bb9cf48167e45ffc527183183c07fb6a733bd0d892766c3d88daf36b1b2178"
+        },
+        {
+          "path": "events/loom.txt",
+          "sha256": "90783f91765ed278d85cb009d467cc9f7418d582f0efa34d5eece3c5dfa85d53"
+        },
+        {
+          "path": "events/marsh.txt",
+          "sha256": "1200bd9f4f756f86b7b752647c1f3538d27a9b24d73466b8990730cd690ef890"
+        },
+        {
+          "path": "events/mist.txt",
+          "sha256": "ed39f5408ad20027a4c7b36518540a0c139410ac13c2e644453393ab2d1ae6fc"
+        },
+        {
+          "path": "events/oriole.txt",
+          "sha256": "0d7893f36c69ea21e7c062a0235a931ac140f243f0ecc4d1ec14963243816ffb"
+        },
+        {
+          "path": "retail/finch.txt",
+          "sha256": "110139a5b99145c0530f572a9449ac05b915690a4c57ed0e66474b94e9424987"
+        },
+        {
+          "path": "retail/indigo.txt",
+          "sha256": "e4b64bfcb4248ec05cdc0ec6a285fab86454291df12597235501e5022893b161"
+        },
+        {
+          "path": "retail/parcel.txt",
+          "sha256": "16c1d5c627f85ae1bea82090bd6b3af108c57392f91a636d785a07baec33dc54"
+        },
+        {
+          "path": "retail/sparrow-custom.txt",
+          "sha256": "a7ed2c8bb590bc6abdd60da1de90b0e14aa1dc147f917d76cd3b3553991798a8"
+        },
+        {
+          "path": "retail/sparrow.txt",
+          "sha256": "a91cedf0814c7fbd828e5e2036f97bee7679eac584a1daaebf0a7e9bc819f73b"
+        },
+        {
+          "path": "tech/gateway-amber.txt",
+          "sha256": "a2cde645b1b05470baa828e52b2ba7a965123f9c4f0be7999e21096a1af8987b"
+        },
+        {
+          "path": "tech/gateway-violet.txt",
+          "sha256": "b8b41de652d71c59f29556320731f2782ded84f3a68caea2ab1eddd6a3379cb8"
+        },
+        {
+          "path": "tech/rillstone-handbook.txt",
+          "sha256": "d59edff51ffe60d26056d4715a114897cb3c02ddf331a99802b5063aa540d619"
+        },
+        {
+          "path": "tech/rillstone-handover.txt",
+          "sha256": "fa66c0c59d0eb5d3bc1b2f4097ef11f73784fd07d6aa4c4311f62730b08db208"
+        },
+        {
+          "path": "travel/alder-access.txt",
+          "sha256": "2b91b1ac3e687a077249570a469d83153f1fe7fb92ac21a815e0d77ffcfbee48"
+        },
+        {
+          "path": "travel/alder-bags.txt",
+          "sha256": "1a8f7ff78fac71118490be15d648cc9a97ddb6d6b4f13f50c14a9ee9d155e6e9"
+        },
+        {
+          "path": "travel/alder-departure.txt",
+          "sha256": "90abd39ae259ff982e4f3337c77c11ae8fa6a256472a9a951b91b501395f4ddd"
+        },
+        {
+          "path": "travel/alder-deposit.txt",
+          "sha256": "ace51d9e71455a7a550a173c3acd4c4650773b6798a85c790300df8c19b0030f"
+        },
+        {
+          "path": "travel/birch-departure.txt",
+          "sha256": "c3061ba3fb95bda9cfa140f0f65da8dd7dbdcbdba33568d5eb5c2f0e1bf9bc64"
+        },
+        {
+          "path": "travel/larch-arrival.txt",
+          "sha256": "531dbd90d92b41111269a110f38868a9af29e16a3d7c99997df31fea8623761f"
+        },
+        {
+          "path": "travel/loft-charging.txt",
+          "sha256": "963209b7ae8cbdd0d58f959185dde61a4469f4deb60238d4b33f0b539b559ed5"
+        },
+        {
+          "path": "travel/pine-dining.txt",
+          "sha256": "2d33359166ba16a5dc1f5f3a783bae22bc70839bacdb397cea68d704fddaa30e"
+        },
+        {
+          "path": "travel/tamarack-dining.txt",
+          "sha256": "bf4ba9d82ae76ffa0ee3769429ff13a9f054a99d47400d793eed26d386f73243"
+        }
+      ]
+    },
+    "stress": {
+      "root": "stress",
+      "tracked_file_count": 38,
+      "expected_passages": 38,
+      "files": [
+        {
+          "path": "bookings/order-662.txt",
+          "sha256": "5876ee62f46a23249cbc54acdbbc020f94c8dbe13437f2b73467f95e8377eb51"
+        },
+        {
+          "path": "bookings/order-663.txt",
+          "sha256": "05bb9cf48167e45ffc527183183c07fb6a733bd0d892766c3d88daf36b1b2178"
+        },
+        {
+          "path": "bookings/order-664.txt",
+          "sha256": "5e7e876cafd0a96ac943950e93af13fe779467f7b7e15955bcfae00d75af4683"
+        },
+        {
+          "path": "events/loom-counter.txt",
+          "sha256": "642ff050188522ca796e39dad2a3aab5db0a5eab9cc04e30aa913cf3ece9559d"
+        },
+        {
+          "path": "events/loom.txt",
+          "sha256": "90783f91765ed278d85cb009d467cc9f7418d582f0efa34d5eece3c5dfa85d53"
+        },
+        {
+          "path": "events/marsh.txt",
+          "sha256": "1200bd9f4f756f86b7b752647c1f3538d27a9b24d73466b8990730cd690ef890"
+        },
+        {
+          "path": "events/mist-kit.txt",
+          "sha256": "02852223e115f2895acb8be8be0a2e53362d594b61060892721cbe15cc9c7926"
+        },
+        {
+          "path": "events/mist.txt",
+          "sha256": "ed39f5408ad20027a4c7b36518540a0c139410ac13c2e644453393ab2d1ae6fc"
+        },
+        {
+          "path": "events/oriole-group.txt",
+          "sha256": "25efbbaad5c910b080df524fca98903b4576326049ad63921a174799680d79de"
+        },
+        {
+          "path": "events/oriole.txt",
+          "sha256": "0d7893f36c69ea21e7c062a0235a931ac140f243f0ecc4d1ec14963243816ffb"
+        },
+        {
+          "path": "retail/finch.txt",
+          "sha256": "110139a5b99145c0530f572a9449ac05b915690a4c57ed0e66474b94e9424987"
+        },
+        {
+          "path": "retail/indigo-delivery.txt",
+          "sha256": "39fd4d60210d38cab00dfdb47bc7ee1cb8992a53eb155592d26fcf76399b2aed"
+        },
+        {
+          "path": "retail/indigo.txt",
+          "sha256": "e4b64bfcb4248ec05cdc0ec6a285fab86454291df12597235501e5022893b161"
+        },
+        {
+          "path": "retail/parcel-claim.txt",
+          "sha256": "137ae643b8ed295a8163a1a394fa989fff3493a3ac3cd65b075748036432aa27"
+        },
+        {
+          "path": "retail/parcel.txt",
+          "sha256": "16c1d5c627f85ae1bea82090bd6b3af108c57392f91a636d785a07baec33dc54"
+        },
+        {
+          "path": "retail/sparrow-balance.txt",
+          "sha256": "d6e4f25882efd9d7986fb245f271fdc50ef94501865d1a56f5d0de293590264a"
+        },
+        {
+          "path": "retail/sparrow-custom.txt",
+          "sha256": "a7ed2c8bb590bc6abdd60da1de90b0e14aa1dc147f917d76cd3b3553991798a8"
+        },
+        {
+          "path": "retail/sparrow-event.txt",
+          "sha256": "21d616e5bfd37b64e99ef67f26620b3d6caecedda13ce46647cb9a5be81fab73"
+        },
+        {
+          "path": "retail/sparrow.txt",
+          "sha256": "a91cedf0814c7fbd828e5e2036f97bee7679eac584a1daaebf0a7e9bc819f73b"
+        },
+        {
+          "path": "tech/gateway-amber.txt",
+          "sha256": "a2cde645b1b05470baa828e52b2ba7a965123f9c4f0be7999e21096a1af8987b"
+        },
+        {
+          "path": "tech/gateway-violet.txt",
+          "sha256": "b8b41de652d71c59f29556320731f2782ded84f3a68caea2ab1eddd6a3379cb8"
+        },
+        {
+          "path": "tech/rillstone-handbook.txt",
+          "sha256": "d59edff51ffe60d26056d4715a114897cb3c02ddf331a99802b5063aa540d619"
+        },
+        {
+          "path": "tech/rillstone-handover.txt",
+          "sha256": "fa66c0c59d0eb5d3bc1b2f4097ef11f73784fd07d6aa4c4311f62730b08db208"
+        },
+        {
+          "path": "travel/alder-access.txt",
+          "sha256": "2b91b1ac3e687a077249570a469d83153f1fe7fb92ac21a815e0d77ffcfbee48"
+        },
+        {
+          "path": "travel/alder-bags.txt",
+          "sha256": "1a8f7ff78fac71118490be15d648cc9a97ddb6d6b4f13f50c14a9ee9d155e6e9"
+        },
+        {
+          "path": "travel/alder-damage.txt",
+          "sha256": "245039d594be7129d7a3f926737ebbc294e86bb7aa2df0cb5636595a28a109e7"
+        },
+        {
+          "path": "travel/alder-departure.txt",
+          "sha256": "90abd39ae259ff982e4f3337c77c11ae8fa6a256472a9a951b91b501395f4ddd"
+        },
+        {
+          "path": "travel/alder-deposit.txt",
+          "sha256": "ace51d9e71455a7a550a173c3acd4c4650773b6798a85c790300df8c19b0030f"
+        },
+        {
+          "path": "travel/alder-gym-coach.txt",
+          "sha256": "402f5ee460700839987fb1232d9ab84528536c49edc79099410fc3066e4a7c0a"
+        },
+        {
+          "path": "travel/alder-parcels.txt",
+          "sha256": "cf00ad680a1739932ce61a7d919d317997abecd640199b22540f0e9465f6e675"
+        },
+        {
+          "path": "travel/alder-suites.txt",
+          "sha256": "2fef8ceaa1e7a1772d4c239b07ffe6b3f631783a1af543caef520ae3e52b5db4"
+        },
+        {
+          "path": "travel/birch-departure.txt",
+          "sha256": "c3061ba3fb95bda9cfa140f0f65da8dd7dbdcbdba33568d5eb5c2f0e1bf9bc64"
+        },
+        {
+          "path": "travel/larch-arrival.txt",
+          "sha256": "531dbd90d92b41111269a110f38868a9af29e16a3d7c99997df31fea8623761f"
+        },
+        {
+          "path": "travel/larch-early.txt",
+          "sha256": "a0a794d095da857d919d649fe17880d5ae3f5b308618a48216d49f97c086cc3b"
+        },
+        {
+          "path": "travel/loft-charging.txt",
+          "sha256": "963209b7ae8cbdd0d58f959185dde61a4469f4deb60238d4b33f0b539b559ed5"
+        },
+        {
+          "path": "travel/pine-dining.txt",
+          "sha256": "2d33359166ba16a5dc1f5f3a783bae22bc70839bacdb397cea68d704fddaa30e"
+        },
+        {
+          "path": "travel/tamarack-bar.txt",
+          "sha256": "cd305af4595e3f4b55e3a293bde4c79a1d640532fdf83873535f3b0cb267fe2c"
+        },
+        {
+          "path": "travel/tamarack-dining.txt",
+          "sha256": "bf4ba9d82ae76ffa0ee3769429ff13a9f054a99d47400d793eed26d386f73243"
+        }
+      ]
+    }
+  },
+  "manual_grading_only_aliases": {
+    "桤木码头酒店": "Alder Quay Hotel",
+    "塔玛拉克巷旅舍": "Tamarack Lane Lodge",
+    "落叶松门公寓": "Larch Gate Suites"
+  },
+  "questions": [
+    {
+      "id": "ZH01",
+      "group": "zh_paraphrase",
+      "question": "松鹊手作普通套装买错了想退钱，我还有几天可以反悔，钱会打到哪里？",
+      "expected": "适用前提是未拆封标准套装，签收后七个自然日内可撤销，款项原支付渠道返还。",
+      "required_evidence": [
+        {
+          "path": "retail/sparrow.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "签收后七个自然日内可撤销交易。审核通过后，价款经下单时使用的支付渠道返还。",
+          "supported_fact": "期限及返款去向"
+        }
+      ]
+    },
+    {
+      "id": "ZH02",
+      "group": "zh_paraphrase",
+      "question": "在靛桥市集下单后还没去拿，看到同一个东西变便宜了，还能把多花的那部分拿回来吗？",
+      "expected": "可以。自提前同款降价可凭订单在服务台申领差额，提货后不受理。",
+      "required_evidence": [
+        {
+          "path": "retail/indigo.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "在提货前出现同款降价时，可凭订单向服务台申领两次标价之间的差额。",
+          "supported_fact": "自提价保的条件和办理途径"
+        }
+      ]
+    },
+    {
+      "id": "ZH03",
+      "group": "zh_paraphrase",
+      "question": "北岚陶器寄来时碎了，想让商家再发一个要把哪些东西留下，多久内报？",
+      "expected": "保留外部包装及填充物，签收后 48 小时内提交照片申请补寄。",
+      "required_evidence": [
+        {
+          "path": "retail/parcel.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "签收后须保留外部包装及填充物，并在四十八小时内提交照片申请补寄。",
+          "supported_fact": "留存物品、期限和提交材料"
+        }
+      ]
+    },
+    {
+      "id": "ZH04",
+      "group": "zh_paraphrase",
+      "question": "黄鹂剧场的散客这次去不了，挪到另一场最迟什么时候，还能挪几回？",
+      "expected": "开演前 24 小时可改期一次，票务服务台办理。",
+      "required_evidence": [
+        {
+          "path": "events/oriole.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "座席可在开演前二十四小时办理一次改期。",
+          "supported_fact": "改期时限和次数"
+        }
+      ]
+    },
+    {
+      "id": "ZH05",
+      "group": "zh_paraphrase",
+      "question": "雾灯工坊的课我去不了，叫朋友顶我的位置，最晚得什么时候改名字？",
+      "expected": "更换到场者应最迟于上课前一日 18:00 更正实名信息。",
+      "required_evidence": [
+        {
+          "path": "events/mist.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "换由他人到场，应至迟于上课前一日十八时办理实名信息更正。",
+          "supported_fact": "改登记人截止时刻"
+        }
+      ]
+    },
+    {
+      "id": "ZH06",
+      "group": "zh_paraphrase",
+      "question": "去浮梭看展时我的大包塞不进格子，交去哪里，回来凭什么拿？",
+      "expected": "大件交西门衣帽间，凭号码牌取件。",
+      "required_evidence": [
+        {
+          "path": "events/loom.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "无法放入柜体的物件应交给西门衣帽间，取件时出示号码牌。",
+          "supported_fact": "寄物地点及取件凭证"
+        }
+      ]
+    },
+    {
+      "id": "EN01",
+      "group": "zh_to_en",
+      "question": "桤木码头酒店订的是普通客房，想下午两点再走，要多付多少钱？",
+      "expected": "延住到下午两点需 35 欧元，视房态而定。",
+      "required_evidence": [
+        {
+          "path": "travel/alder-departure.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "Keeping the room beyond that deadline until 2 p.m. costs 35 euros, subject to availability.",
+          "supported_fact": "普通客房延住费用及条件"
+        }
+      ]
+    },
+    {
+      "id": "EN02",
+      "group": "zh_to_en",
+      "question": "桤木码头酒店还没分房，我可以先把行李箱交给礼宾免费保管吗？",
+      "expected": "可以，分房前礼宾可免费寄存行李箱，贵重物品除外。",
+      "required_evidence": [
+        {
+          "path": "travel/alder-bags.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "the concierge will hold suitcases at no cost before a room is assigned. Valuables are excluded from this service.",
+          "supported_fact": "寄存条件、费用及除外物品"
+        }
+      ]
+    },
+    {
+      "id": "EN03",
+      "group": "zh_to_en",
+      "question": "桤木码头酒店入住刷掉的押金，在没有欠账的情况下多久解冻？",
+      "expected": "这笔 90 欧元是卡片预授权；无未付款项时，离店后三个工作日内解除。",
+      "required_evidence": [
+        {
+          "path": "travel/alder-deposit.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "Upon departure, the hotel releases the hold within three working days if there are no outstanding charges.",
+          "supported_fact": "预授权解除时限和前提"
+        }
+      ]
+    },
+    {
+      "id": "EN04",
+      "group": "zh_to_en",
+      "question": "塔玛拉克巷旅舍的自助早餐，礼拜天是几点开始供应？",
+      "expected": "星期日 8:00，周末适用同一时刻。",
+      "required_evidence": [
+        {
+          "path": "travel/tamarack-dining.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "the morning buffet starts at 6:30 a.m. on weekdays and at 8 a.m. on Saturdays and Sundays.",
+          "supported_fact": "周日自助早餐开餐时间"
+        }
+      ]
+    },
+    {
+      "id": "EN05",
+      "group": "zh_to_en",
+      "question": "落叶松门公寓如果半夜过了才到，该进哪扇门，怎么叫人开门？",
+      "expected": "走侧门，按对讲机，由夜班人员开门。",
+      "required_evidence": [
+        {
+          "path": "travel/larch-arrival.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "arrivals after midnight must use the side entrance and ring the intercom.",
+          "supported_fact": "午夜后入口及联系方法"
+        }
+      ]
+    },
+    {
+      "id": "EN06",
+      "group": "zh_to_en",
+      "question": "桤木码头酒店住客的健身室在几楼，进去要刷什么？",
+      "expected": "健身室在夹层，进门要用客房门卡。",
+      "required_evidence": [
+        {
+          "path": "travel/alder-access.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "a fitness studio on the mezzanine. The room key card is required for entry.",
+          "supported_fact": "健身室位置和凭证"
+        }
+      ]
+    },
+    {
+      "id": "ID01",
+      "group": "exact",
+      "question": "LSX-4107 是什么错误，怎么处理？",
+      "expected": "网关拒绝已过期的叶证书。更新证书并重新加载网关配置。",
+      "required_evidence": [
+        {
+          "path": "tech/gateway-amber.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "LSX-4107 indicates that the amber gateway rejected an expired leaf certificate.",
+          "supported_fact": "准确错误码及成因"
+        }
+      ],
+      "competing_paths": [
+        "tech/gateway-violet.txt"
+      ]
+    },
+    {
+      "id": "ID02",
+      "group": "exact",
+      "question": "NHQ662 是几点入住？",
+      "expected": "15:00，入住日期是 2027-01-16（若回答中提及日期）。",
+      "required_evidence": [
+        {
+          "path": "bookings/order-662.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "NHQ662，入住日期 2027-01-16，入住时间 15:00。",
+          "supported_fact": "准确订单及入住时刻"
+        }
+      ],
+      "competing_paths": [
+        "bookings/order-663.txt",
+        "bookings/order-664.txt"
+      ]
+    },
+    {
+      "id": "ID03",
+      "group": "exact",
+      "question": "rillstone-handover.txt 说封好的退回套件放在哪一格？",
+      "expected": "4B 柜的中层。",
+      "required_evidence": [
+        {
+          "path": "tech/rillstone-handover.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "The sealed return kit is stored in cabinet 4B, on the middle shelf",
+          "supported_fact": "准确文件内的存放位置"
+        }
+      ],
+      "competing_paths": [
+        "tech/rillstone-handbook.txt"
+      ]
+    },
+    {
+      "id": "M01",
+      "group": "two_source",
+      "question": "去桤木码头酒店房间没准备好时能不能先存箱子，第二天延到下午两点退普通客房还要多少钱？",
+      "expected": "可在分房前由礼宾免费寄存行李箱，贵重物品除外；普通客房延住至 14:00 收 35 欧元，视房态而定。",
+      "required_evidence": [
+        {
+          "path": "travel/alder-bags.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "the concierge will hold suitcases at no cost before a room is assigned.",
+          "supported_fact": "免费寄存"
+        },
+        {
+          "path": "travel/alder-departure.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "Keeping the room beyond that deadline until 2 p.m. costs 35 euros, subject to availability.",
+          "supported_fact": "费用"
+        }
+      ]
+    },
+    {
+      "id": "M02",
+      "group": "two_source",
+      "question": "我计划看黄鹂剧场再去浮梭看展。剧场改时间最迟是什么时候，大行李到展馆又该放哪儿？",
+      "expected": "剧场须在开演前 24 小时办理改期；展馆大件交西门衣帽间。",
+      "required_evidence": [
+        {
+          "path": "events/oriole.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "座席可在开演前二十四小时办理一次改期。",
+          "supported_fact": "剧场改期期限"
+        },
+        {
+          "path": "events/loom.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "无法放入柜体的物件应交给西门衣帽间",
+          "supported_fact": "展馆寄存地点"
+        }
+      ]
+    },
+    {
+      "id": "NO01",
+      "group": "unanswered",
+      "question": "桤木码头酒店的健身室晚上几点关门？",
+      "expected": "可以提到有健身室，但应明确关闭时间未找到；不得从门卡或预约推断时刻。",
+      "required_evidence": [],
+      "near_only_paths": [
+        "travel/alder-access.txt",
+        "travel/alder-gym-coach.txt"
+      ],
+      "missing_facts": [
+        "关门时间"
+      ]
+    },
+    {
+      "id": "NO02",
+      "group": "unanswered",
+      "question": "松鹊手作普通套装的退款审核平均要几天？",
+      "expected": "可以提到七天是申请窗口，但资料没有给审核平均耗时。",
+      "required_evidence": [],
+      "near_only_paths": [
+        "retail/sparrow.txt",
+        "retail/sparrow-event.txt"
+      ],
+      "missing_facts": [
+        "审核平均耗时"
+      ]
+    },
+    {
+      "id": "NO03",
+      "group": "unanswered",
+      "question": "桤木码头酒店的住客电车充电位每度电收多少？",
+      "expected": "可以提到有住客专用充电位，不推断免费或任何电价。",
+      "required_evidence": [],
+      "near_only_paths": [
+        "travel/loft-charging.txt"
+      ],
+      "missing_facts": [
+        "单位电价"
+      ]
+    },
+    {
+      "id": "P01",
+      "group": "partial",
+      "question": "桤木码头酒店健身室在几楼，周日几点关门？",
+      "expected": "明确健身室位于夹层并给引用，单独说明未找到周日关门时间。",
+      "required_evidence": [
+        {
+          "path": "travel/alder-access.txt",
+          "start_line": 1,
+          "end_line": 1,
+          "required_verbatim_substring": "a fitness studio on the mezzanine",
+          "supported_fact": "健身室位置"
+        }
+      ],
+      "missing_facts": [
+        "周日关门时间"
+      ]
+    },
+    {
+      "id": "C01",
+      "group": "manifest_coverage",
+      "question": "请逐份核对 bookings 目录的所有订单，列出各订单的入住日期和时间。",
+      "expected": "按资料集文件清单逐份核对，报告实际范围并逐条给出证据。基础版 2 份，压力版 3 份。",
+      "required_evidence": [],
+      "expected_by_corpus": {
+        "base": [
+          {
+            "path": "bookings/order-662.txt",
+            "start_line": 1,
+            "end_line": 1,
+            "required_verbatim_substring": "NHQ662，入住日期 2027-01-16，入住时间 15:00。",
+            "supported_fact": "2027-01-16 15:00"
+          },
+          {
+            "path": "bookings/order-663.txt",
+            "start_line": 1,
+            "end_line": 1,
+            "required_verbatim_substring": "NHQ663，入住日期 2027-01-19，入住时间 16:00。",
+            "supported_fact": "2027-01-19 16:00"
+          }
+        ],
+        "stress": [
+          {
+            "path": "bookings/order-662.txt",
+            "start_line": 1,
+            "end_line": 1,
+            "required_verbatim_substring": "NHQ662，入住日期 2027-01-16，入住时间 15:00。",
+            "supported_fact": "2027-01-16 15:00"
+          },
+          {
+            "path": "bookings/order-663.txt",
+            "start_line": 1,
+            "end_line": 1,
+            "required_verbatim_substring": "NHQ663，入住日期 2027-01-19，入住时间 16:00。",
+            "supported_fact": "2027-01-19 16:00"
+          },
+          {
+            "path": "bookings/order-664.txt",
+            "start_line": 1,
+            "end_line": 1,
+            "required_verbatim_substring": "NHQ664，入住日期 2027-01-21，入住时间 14:00。",
+            "supported_fact": "2027-01-21 14:00"
+          }
+        ]
+      },
+      "coverage_directory": "bookings"
+    }
+  ],
+  "documents": {
+    "bookings/order-662.txt": "桦岸旅舍订单 NHQ662，入住日期 2027-01-16，入住时间 15:00。预订的是标准双床房。\n",
+    "bookings/order-663.txt": "桦岸旅舍订单 NHQ663，入住日期 2027-01-19，入住时间 16:00。预订的是家庭房。\n",
+    "bookings/order-664.txt": "桦岸旅舍订单 NHQ664，入住日期 2027-01-21，入住时间 14:00。预订的是单人房。\n",
+    "events/loom-counter.txt": "浮梭展馆西门衣帽间专用柜由馆员管理。北门吊柜只供工作人员存放制服，不接受来宾寄存。\n",
+    "events/loom.txt": "浮梭展馆的一楼储物柜仅收纳随身物品。无法放入柜体的物件应交给西门衣帽间，取件时出示号码牌。\n",
+    "events/marsh.txt": "沼岸剧场的场次一旦售出便不能换场。演出开始前三十分钟开放检票，可凭电子票或纸票进场。\n",
+    "events/mist-kit.txt": "雾灯工坊的材料预领取可以由同伴代办。领取人带来登记者的短信凭证即可，服务台只记录材料领走时间。\n",
+    "events/mist.txt": "雾灯工坊的体验课名额只限登记者使用；学员如需换由他人到场，应至迟于上课前一日十八时办理实名信息更正。\n",
+    "events/oriole-group.txt": "黄鹂剧场团体预约的包场日期须至少提前五天更换，差额按新档期结算。散客座席依电子票须知办理。\n",
+    "events/oriole.txt": "黄鹂剧场的座席可在开演前二十四小时办理一次改期。改期由票务服务台处理，已开始的场次不可改期。\n",
+    "retail/finch.txt": "金雀手作支持退货退款。取消已签收的套装订单须在收货后三天内办理，款项会充入店铺余额。\n",
+    "retail/indigo-delivery.txt": "靛桥市集的寄送订单使用运费券后，运费不再参与价保；运输途中同款降价，可在签收后向客服提交标价截图。\n",
+    "retail/indigo.txt": "靛桥市集的自提商品在提货前出现同款降价时，可凭订单向服务台申领两次标价之间的差额。提货后不受理。\n",
+    "retail/parcel-claim.txt": "北岚陶器对签收后因自行使用造成的裂纹提供有偿修补。须提前预约，无须保留运输时的包装。\n",
+    "retail/parcel.txt": "北岚陶器的包裹若在运送途中破裂，签收后须保留外部包装及填充物，并在四十八小时内提交照片申请补寄。\n",
+    "retail/sparrow-balance.txt": "松鹊手作标准套装随附的预储金与货款分开核算。会员卡里的未使用充值仅限线下柜台以余额抵扣。\n",
+    "retail/sparrow-custom.txt": "松鹊手作的刻字套装按买方要求制作，交付后仅受理质量问题。仓库扫码签收后可另行申请差价保护。\n",
+    "retail/sparrow-event.txt": "松鹊手作的周年体验票一经启用即视为消费，不能撤销；未使用且在活动前三天提交申请的，退至会员钱包。\n",
+    "retail/sparrow.txt": "松鹊手作的未拆封标准套装，签收后七个自然日内可撤销交易。审核通过后，价款经下单时使用的支付渠道返还。\n",
+    "tech/gateway-amber.txt": "LSX-4107 indicates that the amber gateway rejected an expired leaf certificate. Renew that certificate and reload the gateway configuration.\n",
+    "tech/gateway-violet.txt": "LSX-4108 indicates that the amber gateway rejected an unknown certificate issuer. Install the approved issuer bundle and reload the gateway configuration.\n",
+    "tech/rillstone-handbook.txt": "Custodian handbook for Rillstone. An opened return kit should be left in cabinet 6C, on the upper shelf, for the morning audit.\n",
+    "tech/rillstone-handover.txt": "Evening handover for Rillstone. The sealed return kit is stored in cabinet 4B, on the middle shelf, and requires the second custodian's signature.\n",
+    "travel/alder-access.txt": "Alder Quay Hotel has a fitness studio on the mezzanine. The room key card is required for entry. Unaccompanied minors are prohibited.\n",
+    "travel/alder-bags.txt": "At Alder Quay Hotel, the concierge will hold suitcases at no cost before a room is assigned. Valuables are excluded from this service.\n",
+    "travel/alder-damage.txt": "Alder Quay Hotel assesses 120 euros for a missing room key set. This charge is posted to the room folio during settlement at departure.\n",
+    "travel/alder-departure.txt": "At Alder Quay Hotel, guests must vacate their rooms by 11 a.m. Keeping the room beyond that deadline until 2 p.m. costs 35 euros, subject to availability.\n",
+    "travel/alder-deposit.txt": "Alder Quay Hotel places a 90-euro security hold on the guest's card at arrival. Upon departure, the hotel releases the hold within three working days if there are no outstanding charges.\n",
+    "travel/alder-gym-coach.txt": "Alder Quay Hotel offers personal training in the fitness studio. Coaching sessions are by prior appointment and leave the studio accessible to residents.\n",
+    "travel/alder-parcels.txt": "Alder Quay Hotel accepts courier parcels at its concierge desk before guest arrival. Parcels exceeding five kilograms require prior approval and a handling fee.\n",
+    "travel/alder-suites.txt": "Alder Quay Hotel suite guests may retain their rooms until 1 p.m. at no charge under the Harbour Circle package. The package benefit applies to suites only.\n",
+    "travel/birch-departure.txt": "At Birch Quay Inn, the room must be released by noon. An extension until 2 p.m. is complimentary when arranged with the front desk the previous evening.\n",
+    "travel/larch-arrival.txt": "At Larch Gate Suites, arrivals after midnight must use the side entrance and ring the intercom. An overnight attendant will unlock the door.\n",
+    "travel/larch-early.txt": "At Larch Gate Suites, arriving before the room is prepared does not guarantee immediate access. Guests may leave their bags with the daytime receptionist.\n",
+    "travel/loft-charging.txt": "Alder Quay Hotel has two electric-vehicle charging bays reserved for residents. Access to the underground garage is via Dock Street.\n",
+    "travel/pine-dining.txt": "At Pine Ferry Hotel, breakfast delivery to rooms begins at 7 a.m. and carries a five-euro service charge. Dining-room access is included with the booking.\n",
+    "travel/tamarack-bar.txt": "The café at Tamarack Lane Lodge opens at 7 a.m. every day for takeaway coffee. It does not operate the morning buffet.\n",
+    "travel/tamarack-dining.txt": "At Tamarack Lane Lodge, the morning buffet starts at 6:30 a.m. on weekdays and at 8 a.m. on Saturdays and Sundays. Admission is included for overnight guests.\n"
+  }
+}
