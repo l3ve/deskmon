@@ -92,3 +92,11 @@ export function draftMention(parts: readonly DraftPart[], caret: number): DraftM
   if (at <= last.text.lastIndexOf("\n")) return null;
   return { start: caret - last.text.length + at, end: caret, query: last.text.slice(at + 1) };
 }
+
+export function sameDraft(left: readonly DraftPart[], right: readonly DraftPart[]): boolean {
+  return left.length === right.length && left.every((part, index) => {
+    const other = right[index];
+    if (part.type === "text") return other.type === "text" && part.text === other.text;
+    return other.type !== "text" && part.type === other.type && part.id === other.id;
+  });
+}

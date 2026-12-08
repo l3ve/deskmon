@@ -6,6 +6,7 @@ import {
   normalizeDraft,
   partLength,
   replaceDraft,
+  sameDraft,
   type DraftMention,
   type DraftPart,
   type DraftReference,
@@ -46,11 +47,15 @@ export class DraftComposer {
   private pendingDrops: { ids: number[]; target: DropTarget }[] = [];
   private revision = 0;
   private composing = false;
+  private compositionSequence = 0;
+  private compositionWaiters: (() => void)[] = [];
+  private editable = true;
   private reconcileAfterComposition = false;
 
   constructor(
     private readonly onChange: (previous: readonly DraftPart[]) => void,
     private readonly onSubmit: () => void,
+    private readonly onSelectionChange?: () => void,
   ) {
     this.root.className = "assistant-editor";
     this.input.className = "assistant-input";
@@ -73,7 +78,7 @@ export class DraftComposer {
     this.menu.hidden = true;
     this.root.append(this.input, this.menu);
 
-    this.input.addEventListener("input", () => this.acceptInput());
+    this.input.addEventListener("input", () => { if (!this.composing && this.editable) this.acceptInput(); });
     this.input.addEventListener("keydown", event => this.onKeyDown(event));
     this.input.addEventListener("beforeinput", event => this.onBeforeInput(event));
     this.input.addEventListener("paste", event => {
@@ -81,16 +86,20 @@ export class DraftComposer {
       if (!this.composing) this.insertText(event.clipboardData?.getData("text/plain") ?? "");
     });
     this.input.addEventListener("compositionstart", () => {
+      this.compositionSequence += 1;
       this.composing = true;
       this.closeMenu();
     });
     this.input.addEventListener("compositionend", () => {
-      this.composing = false;
+      const sequence = this.compositionSequence;
+      // WebKit can dispatch the final input after compositionend.
       window.setTimeout(() => {
-        if (this.composing) return;
-        this.updateSelection();
+        if (sequence !== this.compositionSequence) return;
+        this.composing = false;
+        this.acceptInput(true);
         if (this.reconcileAfterComposition) this.reconcileReferences();
         for (const { ids, target } of this.pendingDrops.splice(0)) this.insertDropped(ids, target);
+        for (const settled of this.compositionWaiters.splice(0)) settled();
       }, 0);
     });
     this.input.addEventListener("blur", () => this.closeMenu());
@@ -100,9 +109,24 @@ export class DraftComposer {
   get draft(): readonly DraftPart[] { return this.parts; }
   get version(): number { return this.revision; }
   get isComposing(): boolean { return this.composing; }
+  get currentSelection(): DraftSelection { return { ...this.selection }; }
+
+  finishComposition(): Promise<void> {
+    if (!this.composing) return Promise.resolve();
+    const settled = new Promise<void>(resolve => this.compositionWaiters.push(resolve));
+    this.input.blur();
+    return settled;
+  }
+
+  setEditable(editable: boolean): void {
+    this.editable = editable;
+    this.input.contentEditable = String(editable);
+    this.input.setAttribute("aria-readonly", String(!editable));
+    if (!editable) this.closeMenu();
+  }
 
   focus(): void {
-    if (document.activeElement === this.input) return;
+    if (!this.editable || document.activeElement === this.input) return;
     this.input.focus();
     this.restoreSelection(this.selection);
   }
@@ -111,14 +135,16 @@ export class DraftComposer {
     this.pendingDrops = [];
     this.reconcileAfterComposition = false;
     this.composing = false;
+    this.compositionSequence += 1;
+    for (const settled of this.compositionWaiters.splice(0)) settled();
     this.dismissedMentionStart = null;
     this.closeMenu();
     this.write([], { start: 0, end: 0 });
   }
 
-  restoreDraft(parts: DraftPart[]): void {
+  restoreDraft(parts: DraftPart[], selection?: DraftSelection): void {
     const end = draftLength(parts);
-    this.write(parts, { start: end, end });
+    this.write(parts, selection ?? { start: end, end });
   }
 
   setAttachments(attachments: readonly Attachment[], excluded: Set<number>): void {
@@ -144,6 +170,7 @@ export class DraftComposer {
   }
 
   insertDropped(ids: number[], target: DropTarget): void {
+    if (!this.editable) return;
     if (this.composing) {
       this.pendingDrops.push({ ids, target });
       return;
@@ -156,7 +183,7 @@ export class DraftComposer {
   }
 
   insertAttachment(id: number): void {
-    if (this.composing || this.excluded.has(id) || this.attachments.get(id)?.unavailable !== false) return;
+    if (!this.editable || this.composing || this.excluded.has(id) || this.attachments.get(id)?.unavailable !== false) return;
     this.updateSelection();
     this.replace({ start: this.selection.end, end: this.selection.end }, [{ type: "attachment", id }]);
   }
@@ -192,7 +219,7 @@ export class DraftComposer {
   }
 
   private onKeyDown(event: KeyboardEvent): void {
-    if (event.target !== this.input || this.composing || event.isComposing || event.keyCode === 229) return;
+    if (!this.editable || event.target !== this.input || this.composing || event.isComposing || event.keyCode === 229) return;
     if (!this.menu.hidden && ["ArrowDown", "ArrowUp", "Escape"].includes(event.key)) {
       event.preventDefault();
       if (event.key === "Escape") {
@@ -213,7 +240,7 @@ export class DraftComposer {
   }
 
   private onBeforeInput(event: InputEvent): void {
-    if (this.composing || event.isComposing) return;
+    if (!this.editable || this.composing || event.isComposing) return;
     if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") {
       event.preventDefault();
       this.insertText("\n");
@@ -245,6 +272,7 @@ export class DraftComposer {
   }
 
   private replace(selection: DraftSelection, insertion: readonly DraftPart[]): void {
+    if (!this.editable) return;
     const draft = replaceDraft(this.parts, selection.start, selection.end, insertion);
     const caret = selection.start + draftLength(insertion);
     this.input.focus();
@@ -317,12 +345,13 @@ export class DraftComposer {
     chip.querySelector("button")?.setAttribute("aria-label", `删除 Skill 引用 ${name}`);
   }
 
-  private acceptInput(): void {
+  private acceptInput(includeBlurred = false): void {
     this.setDraft(readDraft(this.input));
-    this.updateSelection();
+    this.updateSelection(includeBlurred);
   }
 
   private setDraft(parts: DraftPart[]): void {
+    if (sameDraft(this.parts, parts)) return;
     const previous = this.parts;
     this.parts = parts;
     this.revision += 1;
@@ -337,18 +366,19 @@ export class DraftComposer {
     return readDraft(prefix.cloneContents());
   }
 
-  private updateSelection(): void {
-    if (document.activeElement !== this.input || this.composing) return;
+  private updateSelection(includeBlurred = false): void {
+    if ((!includeBlurred && document.activeElement !== this.input) || this.composing) return;
     const selection = window.getSelection();
     if (!selection?.rangeCount) return;
     const range = selection.getRangeAt(0);
     if (!this.input.contains(range.startContainer) || !this.input.contains(range.endContainer)) return;
     const start = draftLength(this.readBefore(range.startContainer, range.startOffset));
-    this.selection = {
-      start,
-      end: range.collapsed ? start : draftLength(this.readBefore(range.endContainer, range.endOffset)),
-    };
-    this.renderMenu();
+    const end = range.collapsed ? start : draftLength(this.readBefore(range.endContainer, range.endOffset));
+    if (start !== this.selection.start || end !== this.selection.end) {
+      this.selection = { start, end };
+      this.onSelectionChange?.();
+    }
+    if (this.editable && document.activeElement === this.input) this.renderMenu();
   }
 
   private restoreSelection(selection: DraftSelection): void {

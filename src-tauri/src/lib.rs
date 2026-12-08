@@ -69,6 +69,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             assistant::desktop::assistant_snapshot,
+            assistant::desktop::assistant_set_presentation,
+            assistant::desktop::assistant_complete_presentation_handoff,
+            assistant::desktop::assistant_save_draft,
             assistant::desktop::assistant_set_document_collection_enabled,
             assistant::document_collection::desktop::document_collection_chat_state,
             assistant::document_collection::desktop::document_collection_status,

@@ -29,6 +29,13 @@ pub(super) struct Session {
     revision: u64,
     scope_id: u64,
     document_collection_enabled: bool,
+    presentation: Presentation,
+    presentation_revision: u64,
+    target: Option<ConversationTarget>,
+    target_revision: u64,
+    draft: SharedDraft,
+    draft_content_revision: u64,
+    pending_submission: Option<(u64, u64)>,
     next_id: u64,
     key_status: Option<KeyStatus>,
     messages: Vec<Message>,
@@ -44,6 +51,52 @@ pub(super) struct Session {
     approval_previews: ApprovalPreviews,
     reply: Option<Reply>,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Presentation {
+    #[default]
+    Closed,
+    Pet,
+    Full,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConversationTarget {
+    pub(super) kind: TargetKind,
+    pub(super) id: Option<u64>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TargetKind {
+    Reply,
+    Citations,
+    Approval,
+    Conflict,
+    Editor,
+    ExpiredRequest,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct DraftSelection {
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SharedDraft {
+    revision: u64,
+    parts: Vec<DraftPart>,
+    selection: DraftSelection,
+}
+
+pub(super) struct Submission {
+    pub(super) id: u64,
+    pub(super) parts: Vec<DraftPart>,
 }
 
 #[derive(Clone, Serialize)]
@@ -128,17 +181,23 @@ impl KeyStatus {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
     revision: u64,
-    scope_id: u64,
+    pub(super) scope_id: u64,
+    pub(super) presentation: Presentation,
+    presentation_revision: u64,
+    target: Option<ConversationTarget>,
+    target_revision: u64,
+    draft: SharedDraft,
+    submitting: bool,
     key_configured: bool,
     pub(super) provider_name: Option<String>,
     messages: Vec<Message>,
     reply_running: bool,
     error: Option<String>,
-    approval: Option<ApprovalCard>,
+    pub(super) approval: Option<ApprovalCard>,
     session_grants: Vec<SessionGrant>,
     attachments: Vec<Attachment>,
     document_collection_enabled: bool,
-    attachment_conflict: Option<ConflictCard>,
+    pub(super) attachment_conflict: Option<ConflictCard>,
     context_revision: u64,
     can_compact: bool,
     compacting: bool,
@@ -174,6 +233,12 @@ impl Session {
         Snapshot {
             revision: self.revision,
             scope_id: self.scope_id,
+            presentation: self.presentation,
+            presentation_revision: self.presentation_revision,
+            target: self.target,
+            target_revision: self.target_revision,
+            draft: self.draft.clone(),
+            submitting: self.pending_submission.is_some(),
             key_configured: self
                 .key_status
                 .as_ref()
@@ -201,7 +266,183 @@ impl Session {
         }
     }
 
+    pub(super) fn presentation(&self) -> Presentation {
+        self.presentation
+    }
+
+    pub(super) fn presentation_revision(&self) -> u64 {
+        self.presentation_revision
+    }
+
+    pub(super) fn set_presentation(
+        &mut self,
+        presentation: Presentation,
+        target: Option<ConversationTarget>,
+    ) {
+        if self.presentation != presentation {
+            self.presentation = presentation;
+            self.presentation_revision += 1;
+        }
+        self.target = target;
+        self.target_revision += 1;
+    }
+
+    pub(super) fn require_presentation(&self, presentation: Presentation) -> Result<(), String> {
+        if self.presentation != presentation {
+            return Err("对话已切换到另一界面".into());
+        }
+        Ok(())
+    }
+
+    fn require_draft_owner(
+        &self,
+        owner: Presentation,
+        scope: u64,
+        epoch: u64,
+        revision: u64,
+    ) -> Result<(), String> {
+        self.require_presentation(owner)?;
+        if scope != self.scope_id
+            || epoch != self.presentation_revision
+            || revision != self.draft.revision
+        {
+            return Err("草稿已变化，请重试".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_draft(
+        &mut self,
+        owner: Presentation,
+        scope: u64,
+        epoch: u64,
+        revision: u64,
+        parts: Vec<DraftPart>,
+        selection: DraftSelection,
+    ) -> Result<SharedDraft, String> {
+        self.require_draft_owner(owner, scope, epoch, revision)?;
+        // Editor ranges count UTF-16 code units and treat a reference as one unit.
+        let length = parts.iter().map(draft_part_length).sum();
+        let end = selection.end.min(length);
+        if self.update_draft(
+            parts,
+            DraftSelection {
+                start: selection.start.min(end),
+                end,
+            },
+        ) {
+            self.revision += 1;
+        }
+        Ok(self.draft.clone())
+    }
+
+    fn update_draft(&mut self, parts: Vec<DraftPart>, selection: DraftSelection) -> bool {
+        let changed = self.draft.parts != parts;
+        if changed {
+            self.draft_content_revision += 1;
+        }
+        if !changed && self.draft.selection == selection {
+            return false;
+        }
+        self.draft.revision += 1;
+        self.draft.parts = parts;
+        self.draft.selection = selection;
+        true
+    }
+
+    pub(super) fn remove_attachment(&mut self, id: u64, only_unsent: bool) {
+        let references_id = |part: &DraftPart| matches!(part, DraftPart::Attachment { id: reference } if *reference == id);
+        if only_unsent
+            && (self.pending_submission.is_some() || self.draft.parts.iter().any(references_id))
+        {
+            return;
+        }
+        self.attachments.remove(id, only_unsent);
+        if only_unsent || !self.draft.parts.iter().any(references_id) {
+            return;
+        }
+
+        let mut parts = Vec::new();
+        let mut selection = self.draft.selection;
+        let mut offset = 0;
+        for part in &self.draft.parts {
+            if references_id(part) {
+                selection.start -= usize::from(offset < self.draft.selection.start);
+                selection.end -= usize::from(offset < self.draft.selection.end);
+            } else {
+                parts.push(part.clone());
+            }
+            offset += draft_part_length(part);
+        }
+        self.update_draft(parts, selection);
+    }
+
+    pub(super) fn reserve_submission(
+        &mut self,
+        owner: Presentation,
+        scope: u64,
+        epoch: u64,
+        revision: u64,
+    ) -> Result<Submission, String> {
+        self.require_draft_owner(owner, scope, epoch, revision)?;
+        if self.pending_submission.is_some() || self.reply.is_some() {
+            return Err("请先停止当前回复".into());
+        }
+        if self.compaction.is_some() {
+            return Err("正在压缩上下文".into());
+        }
+
+        let mut parts = self.draft.parts.clone();
+        if let Some(DraftPart::Text { text }) = parts.first_mut() {
+            *text = text.trim_start().to_owned();
+        }
+        if let Some(DraftPart::Text { text }) = parts.last_mut() {
+            *text = text.trim_end().to_owned();
+        }
+        parts.retain(|part| !matches!(part, DraftPart::Text { text } if text.is_empty()));
+        if parts.is_empty() {
+            return Err("请输入消息".into());
+        }
+
+        self.next_id += 1;
+        self.pending_submission = Some((self.next_id, self.draft_content_revision));
+        Ok(Submission {
+            id: self.next_id,
+            parts,
+        })
+    }
+
+    pub(super) fn require_submission(&self, id: u64) -> Result<u64, String> {
+        self.pending_submission
+            .filter(|(pending, _)| *pending == id)
+            .map(|(_, content_revision)| content_revision)
+            .ok_or_else(|| "发送已取消".into())
+    }
+
+    pub(super) fn abandon_submission(&mut self, id: u64) -> Result<(), String> {
+        self.require_submission(id)?;
+        self.pending_submission = None;
+        Ok(())
+    }
+
+    pub(super) fn start_submission(
+        &mut self,
+        id: u64,
+        text: String,
+        system_prompt: String,
+        parts: Vec<DraftPart>,
+    ) -> Result<TurnContext, String> {
+        let content_revision = self.require_submission(id)?;
+        let context = self.begin_reply_with_draft(text, system_prompt, parts)?;
+        self.pending_submission = None;
+        if content_revision == self.draft_content_revision {
+            self.update_draft(Vec::new(), DraftSelection::default());
+        }
+        Ok(context)
+    }
+
     pub(super) fn cancel_reply(&mut self) {
+        self.pending_submission = None;
         if let Some((id, cancel)) = self.compaction.take() {
             cancel.cancel();
             self.trace_scope().compaction(id).record(
@@ -237,6 +478,7 @@ impl Session {
         self.context_revision += 1;
         self.context_limit = None;
         self.rejected_draft = None;
+        self.update_draft(Vec::new(), DraftSelection::default());
         self.attachments.clear();
         self.error = None;
     }
@@ -388,7 +630,7 @@ impl Session {
         &mut self,
         reason: Option<LimitReason>,
     ) -> Result<Compaction, String> {
-        if self.reply.is_some() || self.compaction.is_some() {
+        if self.pending_submission.is_some() || self.reply.is_some() || self.compaction.is_some() {
             return Err("请先结束当前回复或压缩".into());
         }
         if self.summary.is_none() && self.history.is_empty() {
@@ -773,6 +1015,10 @@ impl Session {
                     self.append_interrupted_status(turn.operations);
                 } else if display_index.is_none() {
                     self.messages.pop();
+                    if self.draft.parts.is_empty() {
+                        let end = reply.draft.iter().map(draft_part_length).sum();
+                        self.update_draft(reply.draft.clone(), DraftSelection { start: end, end });
+                    }
                     self.rejected_draft = Some(RejectedDraft {
                         id,
                         parts: reply.draft,
@@ -797,6 +1043,13 @@ impl Session {
             memory_feedback: None,
             memory_context: None,
         });
+    }
+}
+
+fn draft_part_length(part: &DraftPart) -> usize {
+    match part {
+        DraftPart::Text { text } => text.encode_utf16().count(),
+        _ => 1,
     }
 }
 

@@ -21,7 +21,7 @@ pub(crate) enum ConflictDecision {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ConflictCard {
-    id: u64,
+    pub(super) id: u64,
     path: PathBuf,
     can_force: bool,
 }
