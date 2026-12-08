@@ -1,9 +1,5 @@
 use super::{Countdown, CountdownSnapshot};
-use crate::{
-    notifications::{self, PetNotificationTone},
-    platform::now_ms,
-    settings::PreferencesState,
-};
+use crate::{notifications, platform::now_ms, settings::PreferencesState};
 use std::{sync::Mutex, thread, time::Duration};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -99,11 +95,9 @@ fn spawn_countdown_worker(app: AppHandle, countdown_id: u64, on_change: OnChange
         };
         if let Some(minutes) = completed_minutes {
             let _ = publish_countdown_change(&app, &completed_snapshot, on_change);
-            let _ = notifications::dispatch(
+            let _ = notifications::dispatch_countdown_finished(
                 &app,
-                Some("Deskmon".into()),
                 format!("{minutes} 分钟倒计时结束啦"),
-                PetNotificationTone::Normal,
             );
         }
         break;
