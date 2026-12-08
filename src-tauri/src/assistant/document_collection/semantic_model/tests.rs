@@ -224,8 +224,9 @@ async fn update_publishes_the_matching_index_and_reuses_it_after_restart() {
     let old_turn = fixture.turn(&runtime);
     assert_eq!(retrieved(fixture.turn(&runtime)).await, "first policy");
 
-    fixture.prepare_update(&runtime).await;
-    runtime.schedule_semantic(false, || {}).unwrap();
+    runtime
+        .start_model_install(ModelInstall::Update, fixture.app_data.clone(), || {})
+        .unwrap();
     wait_until(&runtime, |status| {
         status["semanticIndex"]["kind"] == "ready"
             && status["semanticModel"]["label"] == "Fixture Two"
@@ -252,6 +253,65 @@ async fn update_publishes_the_matching_index_and_reuses_it_after_restart() {
     });
     assert_eq!(retrieved(fixture.turn(&restarted)).await, "second policy");
     stop_watch(&restarted, watcher);
+}
+
+#[tokio::test]
+async fn a_committed_upgrade_keeps_the_same_selected_model_before_and_after_restart() {
+    let fixture = UpgradeFixture::new();
+    let runtime = fixture.runtime();
+    let watcher = fixture.watch(&runtime, true);
+    wait_until(&runtime, |status| {
+        status["semanticIndex"]["kind"] == "ready"
+    });
+    let old_turn = fixture.turn(&runtime);
+
+    // Simulate a failure reading the committed publication by corrupting its
+    // manifest only when the durable selection is written.
+    let connection = rusqlite::Connection::open(
+        fixture
+            .app_data
+            .join("document-collection/collection.sqlite3"),
+    )
+    .unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER unreadable_publication AFTER INSERT ON active_semantic_model
+             BEGIN
+               INSERT INTO directory_issues (relative_path, reason)
+                 VALUES ('damaged', x'FF');
+             END;",
+        )
+        .unwrap();
+    fixture.prepare_update(&runtime).await;
+    runtime.schedule_semantic(false, || {}).unwrap();
+    wait_until(&runtime, |status| {
+        status["semanticIndex"]["kind"] == "failed"
+            || status["semanticModel"]["update"]["kind"] == "failed"
+    });
+
+    let restarted = fixture.runtime();
+    assert_eq!(
+        status(&runtime)["semanticModel"]["version"],
+        status(&restarted)["semanticModel"]["version"]
+    );
+    assert_eq!(status(&runtime)["semanticModel"]["version"], "fixture/two");
+    assert_eq!(status(&runtime)["semanticIndex"]["kind"], "failed");
+    let mut fallback = fixture.turn(&runtime);
+    assert!(fallback.prefetch("退款申请", 10_000, 12).await.is_none());
+    assert_eq!(retrieved(old_turn).await, "first policy");
+
+    connection
+        .execute_batch(
+            "DROP TRIGGER unreadable_publication;
+             DELETE FROM directory_issues WHERE relative_path = 'damaged';",
+        )
+        .unwrap();
+    runtime.schedule_semantic(true, || {}).unwrap();
+    wait_until(&runtime, |status| {
+        status["semanticIndex"]["kind"] == "ready"
+    });
+    assert_eq!(retrieved(fixture.turn(&runtime)).await, "second policy");
+    stop_watch(&runtime, watcher);
 }
 
 #[tokio::test]
@@ -433,7 +493,9 @@ use super::{
     descriptor::{Artifact, Descriptor},
     Embedding, EmbeddingModel, Model,
 };
-use crate::assistant::document_collection::{CollectionRoot, Preferences, Turn};
+use crate::assistant::document_collection::{
+    runtime::ModelInstall, CollectionRoot, Preferences, Turn,
+};
 use serde_json::Value;
 use std::{
     path::Path,

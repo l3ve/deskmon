@@ -1,0 +1,4 @@
+{
+  "library": "libonnxruntime.1.19.2.dylib",
+  "cacheDirectory": "semantic-runtime"
+}

@@ -7,7 +7,7 @@ mod tests;
 
 pub(super) use cache::cache_directory;
 
-use super::index::Index;
+use super::index::{Committed, Index};
 use descriptor::{Descriptor, PROFILES};
 use serde::Serialize;
 use std::{
@@ -257,11 +257,11 @@ impl Model {
         state.set_update(status)
     }
 
-    pub(super) fn promote<T>(
+    pub(super) fn promote<'a>(
         &self,
         encoder: &Arc<dyn EmbeddingModel>,
-        publish: impl FnOnce() -> Result<T, String>,
-    ) -> Result<Option<T>, String> {
+        commit: impl FnOnce() -> Result<Committed<'a>, String>,
+    ) -> Result<Option<Committed<'a>>, String> {
         let mut state = self.state.lock().map_err(|_| UNAVAILABLE)?;
         if !state
             .candidate
@@ -270,9 +270,9 @@ impl Model {
         {
             return Ok(None);
         }
-        let published = publish()?;
+        let committed = commit()?;
         self.ready(&mut state, encoder.clone(), self.preferred());
-        Ok(Some(published))
+        Ok(Some(committed))
     }
 
     pub(super) fn with_current<T>(
