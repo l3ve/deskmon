@@ -4,7 +4,7 @@
 目标 triage 标签：ready-for-agent
 创建日期：2026-06-25
 最后更新：2026-07-24
-当前关系：窗口、移动、菜单、活动区域和 sprite 规则继续有效；旧计时器与提醒规则由 PRD 011 覆盖。
+当前关系：[PRD 011](011-unified-pet-dialog-notifications.md) 覆盖旧计时器与提醒规则。[PRD 023](023-pet-conversation.md) 将左键单击改为桌宠对话入口，待实现。
 
 ## 问题陈述
 
