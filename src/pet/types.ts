@@ -43,4 +43,6 @@ export interface WindowFramePayload {
   position: Point;
   size: Dimensions;
   cursor: Point;
+  windowFocused?: boolean;
+  otherApplicationActive?: boolean;
 }
