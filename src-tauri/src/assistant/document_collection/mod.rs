@@ -10,7 +10,7 @@ mod search;
 mod semantic_index;
 mod semantic_model;
 #[cfg(all(test, target_os = "macos"))]
-mod tests;
+pub(in crate::assistant) mod tests;
 mod turn;
 mod watch;
 

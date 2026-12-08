@@ -1,4 +1,4 @@
-use super::{CollectionRoot, Preferences, Runtime, Turn};
+use super::{CollectionRoot, Preferences, Runtime, Snapshot, Turn};
 use serde_json::Value;
 use std::{
     fs,
@@ -213,6 +213,68 @@ fn run_watch(
 
 fn ready(status: &Value) -> bool {
     status["usable"] == true && status["updating"] == false
+}
+
+pub(in crate::assistant) struct AcceptanceCollection {
+    pub(in crate::assistant) runtime: Arc<Runtime>,
+    pub(in crate::assistant) updates: mpsc::Receiver<Value>,
+    worker: thread::JoinHandle<()>,
+}
+
+impl AcceptanceCollection {
+    pub(in crate::assistant) fn start(
+        materials: &std::path::Path,
+        app_data: &std::path::Path,
+        artifacts: &std::path::Path,
+    ) -> (Self, Duration, Value, Instant) {
+        let installation = app_data.join("document-collection/semantic-models/bge-small-zh-v1.5/75c43b069aac4d136ba6bc1122f995fedcfd2781");
+        fs::create_dir_all(&installation).unwrap();
+        for file in ["model_quantized.onnx", "tokenizer.json"] {
+            fs::copy(artifacts.join(file), installation.join(file)).unwrap();
+        }
+        let runtime = Arc::new(Runtime::default());
+        let started = Instant::now();
+        runtime.semantic_model().restore(Ok(app_data));
+        let load = started.elapsed();
+        let status = serde_json::to_value(runtime.status().unwrap()).unwrap();
+        assert_eq!(status["semanticModel"]["kind"], "ready", "{status}");
+        let settings = Preferences {
+            root: Some(CollectionRoot::select(materials).unwrap()),
+            ..Preferences::default()
+        };
+        let watching = Instant::now();
+        let (updates, worker) = run_watch(&runtime, settings, app_data.to_owned());
+        (
+            Self {
+                runtime,
+                updates,
+                worker,
+            },
+            load,
+            status,
+            watching,
+        )
+    }
+
+    pub(in crate::assistant) fn enabled(&self, enabled: bool) -> (Snapshot, Value) {
+        self.runtime.set_semantic_enabled(enabled).unwrap();
+        let snapshot = self.runtime.snapshot().unwrap().unwrap();
+        let status = serde_json::to_value(self.runtime.status().unwrap()).unwrap();
+        let model = status["semanticModel"]["version"].as_str().unwrap();
+        assert!(snapshot.has_semantic(model), "{status}");
+        let versions = serde_json::json!({
+            "corpusVersion": snapshot.revision(), "vectorCorpusVersion": snapshot.revision(),
+            "modelVersion": model, "semanticEnabled": status["semanticEnabled"],
+        });
+        (snapshot, versions)
+    }
+
+    pub(in crate::assistant) fn stop(self) {
+        self.runtime
+            .reconfigure(Preferences::default(), false)
+            .unwrap();
+        self.worker.join().unwrap();
+    }
 }
 
 async fn evidence(turn: &mut Turn) -> Vec<Value> {
