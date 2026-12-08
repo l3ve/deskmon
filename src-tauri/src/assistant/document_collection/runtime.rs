@@ -15,7 +15,15 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default)]
-pub(crate) struct Runtime(Arc<Mutex<State>>, semantic_model::Model);
+pub(crate) struct Runtime {
+    state: Arc<Mutex<State>>,
+    model: semantic_model::Model,
+}
+
+pub(super) enum ModelInstall {
+    Download,
+    Update,
+}
 
 #[derive(Default)]
 struct State {
@@ -121,11 +129,14 @@ const UNAVAILABLE: &str = "资料集状态暂不可用";
 impl Runtime {
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn with_model(model: semantic_model::Model) -> Self {
-        Self(Arc::default(), model)
+        Self {
+            model,
+            ..Self::default()
+        }
     }
 
     pub(super) fn chat_state(&self) -> Result<ChatState, String> {
-        let state = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        let state = self.state.lock().map_err(|_| UNAVAILABLE)?;
         let availability = if state.updating {
             ChatAvailability::Updating
         } else if state.error.is_some() && state.published.is_none() {
@@ -141,8 +152,8 @@ impl Runtime {
     }
 
     pub(super) fn status(&self) -> Result<Status, String> {
-        let state = self.0.lock().map_err(|_| UNAVAILABLE)?;
-        let (model_revision, semantic_model) = self.semantic_model().status()?;
+        let state = self.state.lock().map_err(|_| UNAVAILABLE)?;
+        let (model_revision, semantic_model) = self.model.status()?;
         Ok(Status {
             revision: state.revision + model_revision,
             directory: state
@@ -165,17 +176,49 @@ impl Runtime {
         })
     }
 
+    pub(super) fn restore_model(
+        &self,
+        app_data: Result<&Path, String>,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.model.restore(app_data);
+        changed();
+        let _ = self.schedule_semantic(false, changed);
+    }
+
+    pub(super) fn start_model_install(
+        &self,
+        action: ModelInstall,
+        app_data: PathBuf,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        let download = match action {
+            ModelInstall::Download => self.model.begin_download()?,
+            ModelInstall::Update => self.model.begin_update()?,
+        };
+        if let Some(download) = download {
+            changed();
+            let runtime = self.clone();
+            tauri::async_runtime::spawn(async move {
+                download.install(&app_data, &changed).await;
+                let _ = runtime.schedule_semantic(false, changed);
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn semantic_model(&self) -> &semantic_model::Model {
-        &self.1
+        &self.model
     }
 
     pub(in crate::assistant) fn snapshot(&self) -> Result<Option<Snapshot>, String> {
-        let state = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        let state = self.state.lock().map_err(|_| UNAVAILABLE)?;
         let Some(snapshot) = state.published.clone() else {
             return Ok(None);
         };
         if state.preferences.semantic_enabled() {
-            if let Ok(Some(encoder)) = self.semantic_model().encoder() {
+            if let Ok(Some(encoder)) = self.model.encoder() {
                 return Ok(Some(snapshot.with_semantic(encoder)));
             }
         }
@@ -187,12 +230,12 @@ impl Runtime {
         preferences: Preferences,
         restore_cache: bool,
     ) -> Result<Option<Refresh>, String> {
-        let mut state = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        let mut state = self.state.lock().map_err(|_| UNAVAILABLE)?;
         if state.preferences.root != preferences.root {
             state.published = None;
         }
         state.preferences = preferences;
-        state.invalidate_semantic(self.semantic_model());
+        state.invalidate_semantic(&self.model);
         state.error = None;
         state.index_changed();
         state.generation += 1;
@@ -214,14 +257,14 @@ impl Runtime {
     }
 
     pub(super) fn set_default(&self, enabled: bool) -> Result<(), String> {
-        let mut state = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        let mut state = self.state.lock().map_err(|_| UNAVAILABLE)?;
         state.preferences.enabled_by_default = enabled;
         state.revision += 1;
         Ok(())
     }
 
     pub(super) fn set_semantic_enabled(&self, enabled: bool) -> Result<(), String> {
-        let mut state = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        let mut state = self.state.lock().map_err(|_| UNAVAILABLE)?;
         state.preferences.set_semantic_enabled(enabled);
         state.revision += 1;
         Ok(())
@@ -236,8 +279,8 @@ impl Runtime {
     }
 
     fn schedule_semantic_with(&self, retry: bool, changed: SemanticNotifier) -> Result<(), String> {
-        let mut state = self.0.lock().map_err(|_| UNAVAILABLE)?;
-        let model = self.semantic_model();
+        let mut state = self.state.lock().map_err(|_| UNAVAILABLE)?;
+        let model = &self.model;
         let Some(active) = model.encoder()? else {
             return Ok(());
         };
@@ -334,9 +377,8 @@ impl Runtime {
         staged: Staged<'_>,
         changed: &SemanticNotifier,
     ) -> Result<(), String> {
-        let mut state = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        let mut state = self.state.lock().map_err(|_| UNAVAILABLE)?;
         if build.cancel.is_cancelled()
-            || state.updating
             || !state
                 .published
                 .as_ref()
@@ -344,11 +386,11 @@ impl Runtime {
         {
             return Ok(());
         }
-        let model = self.semantic_model();
+        let model = &self.model;
         // Readers pin both the SQLite snapshot and encoder under this same
         // Runtime guard. SQLite also commits the selection with its vectors,
         // so restart can observe either complete pair.
-        let published = if build.upgrade {
+        let committed = if build.upgrade {
             model.promote(&build.encoder, || {
                 staged.commit_model(build.encoder.version())
             })?
@@ -357,14 +399,22 @@ impl Runtime {
                 .with_current(&build.encoder, || staged.commit())?
                 .transpose()?
         };
-        if let Some(snapshot) = published {
-            state.published = Some(snapshot);
-            state.semantic_index = SemanticStatus::Ready;
-            state.semantic_build = None;
-            state.revision += 1;
-            drop(state);
-            changed();
+        if let Some(committed) = committed {
+            state.semantic_index = match committed.open() {
+                Ok(snapshot) => {
+                    state.published = Some(snapshot);
+                    SemanticStatus::Ready
+                }
+                // A model-only commit keeps the document revision intact.
+                // A new turn can use the previous keyword view while the
+                // settings retry reopens the selected model's index.
+                Err(error) => SemanticStatus::Failed { error },
+            };
         }
+        state.semantic_build = None;
+        state.revision += 1;
+        drop(state);
+        changed();
         Ok(())
     }
 
@@ -374,7 +424,7 @@ impl Runtime {
         status: SemanticStatus,
         changed: &SemanticNotifier,
     ) {
-        let Ok(mut state) = self.0.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return;
         };
         if build.cancel.is_cancelled() {
@@ -389,8 +439,7 @@ impl Runtime {
                 SemanticStatus::Failed { error } => semantic_model::UpdateStatus::Failed { error },
                 _ => return,
             };
-            self.semantic_model()
-                .candidate_progress(&build.encoder, update)
+            self.model.candidate_progress(&build.encoder, update)
         } else if state.semantic_index != status {
             state.semantic_index = status;
             state.revision += 1;
@@ -481,7 +530,7 @@ impl Runtime {
         cached: Option<Snapshot>,
         changed: &impl Fn(),
     ) -> Result<(), String> {
-        let mut state = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        let mut state = self.state.lock().map_err(|_| UNAVAILABLE)?;
         if state.generation != refresh.generation {
             return Err("资料集索引更新已取消".into());
         }
@@ -490,14 +539,6 @@ impl Runtime {
             state.published = cached;
         }
         if load_cache || !state.updating || state.error.is_some() {
-            // Reconciliation should be able to publish a new keyword snapshot
-            // even while embeddings for the previous publication are in flight.
-            if state.semantic_build.is_some() {
-                state.cancel_semantic_build(self.semantic_model());
-                if matches!(state.semantic_index, SemanticStatus::Building { .. }) {
-                    state.semantic_index = SemanticStatus::Waiting;
-                }
-            }
             state.updating = true;
             state.error = None;
             state.index_changed();
@@ -515,7 +556,7 @@ impl Runtime {
         changed: &impl Fn(),
     ) -> Result<(), String> {
         let previous = {
-            let state = self.0.lock().map_err(|_| UNAVAILABLE)?;
+            let state = self.state.lock().map_err(|_| UNAVAILABLE)?;
             if state.generation != refresh.generation {
                 return Ok(());
             }
@@ -530,15 +571,22 @@ impl Runtime {
     }
 
     fn publish(&self, refresh: &Refresh, staged: Option<Staged<'_>>) -> Result<bool, String> {
-        let mut state = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        let mut state = self.state.lock().map_err(|_| UNAVAILABLE)?;
         if state.generation != refresh.generation {
             return Ok(false);
         }
         if let Some(staged) = staged {
             // Configuration changes and publication share this guard. A superseded
             // transaction rolls back instead of touching the on-disk publication.
-            state.published = Some(staged.commit()?);
-            state.invalidate_semantic(self.semantic_model());
+            let committed = staged.commit()?;
+            state.invalidate_semantic(&self.model);
+            match committed.open() {
+                Ok(snapshot) => state.published = Some(snapshot),
+                Err(error) => {
+                    state.published = None;
+                    return Err(error);
+                }
+            }
         }
         state.updating = false;
         state.error = None;
@@ -547,7 +595,7 @@ impl Runtime {
     }
 
     pub(super) fn fail(&self, refresh: &Refresh, error: String, root_unavailable: bool) -> bool {
-        let Ok(mut state) = self.0.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return false;
         };
         if state.generation != refresh.generation {
@@ -555,7 +603,7 @@ impl Runtime {
         }
         if root_unavailable {
             state.published = None;
-            state.invalidate_semantic(self.semantic_model());
+            state.invalidate_semantic(&self.model);
         }
         if !state.updating && state.error.as_ref() == Some(&error) {
             return false;

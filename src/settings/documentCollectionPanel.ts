@@ -13,6 +13,10 @@ import {
 } from "../documentCollectionClient";
 import { element } from "./dom";
 
+function downloadPercent(progress: { downloadedBytes: number; totalBytes: number }): number {
+  return Math.floor((100 * progress.downloadedBytes) / progress.totalBytes);
+}
+
 export class DocumentCollectionPanel {
   private status: DocumentCollectionStatus | null = null;
   private busy = false;
@@ -178,7 +182,7 @@ export class DocumentCollectionPanel {
         action = "下载模型";
         break;
       case "downloading":
-        message = `正在下载本地模型 ${Math.floor((100 * model.downloadedBytes) / model.totalBytes)}%`;
+        message = `正在下载本地模型 ${downloadPercent(model)}%`;
         break;
       case "ready":
         if (index?.kind === "building") {
@@ -219,7 +223,7 @@ export class DocumentCollectionPanel {
         this.updateStatus.textContent = `可更新至 ${update.label}`;
         break;
       case "downloading":
-        this.updateStatus.textContent = `正在下载新版模型 ${Math.floor((100 * update.downloadedBytes) / update.totalBytes)}% · ${update.label}`;
+        this.updateStatus.textContent = `正在下载新版模型 ${downloadPercent(update)}% · ${update.label}`;
         break;
       case "waiting":
         this.updateStatus.textContent = status?.directory

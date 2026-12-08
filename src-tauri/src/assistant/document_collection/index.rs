@@ -4,7 +4,7 @@ use super::{
     CollectionRoot, STORAGE_DIRECTORY,
 };
 use rusqlite::{
-    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
 };
 use serde::Serialize;
 use std::{
@@ -68,6 +68,124 @@ pub(super) struct Match {
     pub(super) relative_path: String,
     pub(super) location: passages::Location,
     pub(super) excerpt: String,
+}
+
+pub(super) struct SearchIndex<'a>(&'a Connection);
+
+impl SearchIndex<'_> {
+    pub(super) fn keyword_ids(&self, query: &str, limit: usize) -> Result<Vec<i64>, String> {
+        let expression = keyword_expression(query);
+        if expression.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.0
+            .prepare_cached(
+                "SELECT rowid FROM passage_terms WHERE passage_terms MATCH ?1 ORDER BY rank, rowid LIMIT ?2",
+            )
+            .map_err(search_error)?
+            .query_map(params![expression, limit as i64], |row| row.get(0))
+            .map_err(search_error)?
+            .collect::<Result<_, _>>()
+            .map_err(search_error)
+    }
+
+    pub(super) fn neighbor_ids(
+        &self,
+        model: &str,
+        query: &semantic_model::Embedding,
+        limit: usize,
+    ) -> Result<Vec<i64>, String> {
+        semantic_index::nearest(self.0, model, query, limit)
+    }
+
+    pub(super) fn file_paths(&self) -> Result<Vec<String>, String> {
+        self.0
+            .prepare_cached("SELECT relative_path FROM files ORDER BY relative_path")
+            .map_err(search_error)?
+            .query_map([], |row| row.get(0))
+            .map_err(search_error)?
+            .collect::<Result<_, _>>()
+            .map_err(search_error)
+    }
+
+    pub(super) fn best_file_passage(&self, path: &str, query: &str) -> Result<Option<i64>, String> {
+        self.0
+            .prepare_cached(
+                "SELECT COALESCE(
+                    (SELECT id FROM passage_terms JOIN passages ON id = passage_terms.rowid
+                      WHERE passage_terms MATCH ?2 AND relative_path = ?1 ORDER BY rank, id LIMIT 1),
+                    (SELECT id FROM passages WHERE relative_path = ?1 ORDER BY id LIMIT 1)
+                )",
+            )
+            .map_err(search_error)?
+            .query_row(params![path, keyword_expression(query)], |row| row.get(0))
+            .map_err(search_error)
+    }
+
+    pub(super) fn identifier_ids(
+        &self,
+        token: &str,
+        limit: usize,
+        mut is_exact: impl FnMut(&Match) -> bool,
+    ) -> Result<Vec<i64>, String> {
+        // FTS narrows the scan. Ranking verifies the punctuation and boundaries
+        // against the original excerpt or heading.
+        let phrase = format!("\"{}\"", terms(token, false).join(" "));
+        let mut statement = self
+            .0
+            .prepare_cached(
+                "SELECT id, relative_path, location, excerpt
+                   FROM passage_terms JOIN passages ON id = passage_terms.rowid
+                  WHERE passage_terms MATCH ?1 ORDER BY rank, id",
+            )
+            .map_err(search_error)?;
+        let mut rows = statement.query([phrase]).map_err(search_error)?;
+        let mut ids = Vec::new();
+        while ids.len() < limit {
+            let Some(row) = rows.next().map_err(search_error)? else {
+                break;
+            };
+            let hit = read_match(row)?;
+            if is_exact(&hit) {
+                ids.push(hit.id);
+            }
+        }
+        Ok(ids)
+    }
+
+    pub(super) fn passage(&self, id: i64) -> Result<Option<Match>, String> {
+        let mut statement = self
+            .0
+            .prepare_cached(
+                "SELECT id, relative_path, location, excerpt FROM passages WHERE id = ?1",
+            )
+            .map_err(search_error)?;
+        let mut rows = statement.query([id]).map_err(search_error)?;
+        rows.next()
+            .map_err(search_error)?
+            .map(read_match)
+            .transpose()
+    }
+}
+
+fn read_match(row: &Row<'_>) -> Result<Match, String> {
+    let location: String = row.get(2).map_err(search_error)?;
+    Ok(Match {
+        id: row.get(0).map_err(search_error)?,
+        relative_path: row.get(1).map_err(search_error)?,
+        location: serde_json::from_str(&location).map_err(search_error)?,
+        excerpt: row.get(3).map_err(search_error)?,
+    })
+}
+
+fn keyword_expression(query: &str) -> String {
+    let mut seen = HashSet::new();
+    terms(query, false)
+        .into_iter()
+        .filter(|term| seen.insert(term.clone()))
+        .map(|term| format!("\"{term}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ")
 }
 
 pub(super) struct File {
@@ -140,17 +258,23 @@ pub(super) struct Staged<'a> {
     transaction: Transaction<'a>,
 }
 
-impl Staged<'_> {
-    pub(super) fn commit_model(self, version: &str) -> Result<Snapshot, String> {
+pub(super) struct Committed<'a>(&'a Index);
+
+impl<'a> Staged<'a> {
+    pub(super) fn commit_model(self, version: &str) -> Result<Committed<'a>, String> {
         semantic_index::select_model(&self.transaction, version)?;
         self.commit()
     }
 
-    pub(super) fn commit(self) -> Result<Snapshot, String> {
+    pub(super) fn commit(self) -> Result<Committed<'a>, String> {
         self.transaction.commit().map_err(index_error)?;
-        self.index
-            .snapshot()?
-            .ok_or_else(|| index_error("未发布索引"))
+        Ok(Committed(self.index))
+    }
+}
+
+impl Committed<'_> {
+    pub(super) fn open(self) -> Result<Snapshot, String> {
+        self.0.snapshot()?.ok_or_else(|| index_error("未发布索引"))
     }
 }
 
@@ -645,10 +769,11 @@ impl Snapshot {
     ) -> Result<Vec<Match>, String> {
         let connection = self.published.reader.lock().map_err(search_error)?;
         let sql = if keywords.is_some() {
-            "SELECT id, location, excerpt FROM passage_terms JOIN passages ON id = passage_terms.rowid
+            "SELECT id, relative_path, location, excerpt
+               FROM passage_terms JOIN passages ON id = passage_terms.rowid
                WHERE relative_path = ?1 AND id > ?2 AND passage_terms MATCH ?3 ORDER BY id"
         } else {
-            "SELECT id, location, excerpt FROM passages
+            "SELECT id, relative_path, location, excerpt FROM passages
                WHERE relative_path = ?1 AND id > ?2 ORDER BY id"
         };
         let mut statement = connection.prepare_cached(sql).map_err(search_error)?;
@@ -669,24 +794,16 @@ impl Snapshot {
             let Some(row) = rows.next().map_err(search_error)? else {
                 break;
             };
-            let excerpt: String = row.get(2).map_err(search_error)?;
-            let location: String = row.get(1).map_err(search_error)?;
-            let location: passages::Location =
-                serde_json::from_str(&location).map_err(search_error)?;
+            let hit = read_match(row)?;
             // The section heading can label a bare value. A filename match or a
             // heading with no accompanying content is not focused evidence.
             if keywords.is_some_and(|keywords| {
-                location.is_heading_only(&excerpt)
-                    || !keywords.matches_passage(&excerpt, location.heading())
+                hit.location.is_heading_only(&hit.excerpt)
+                    || !keywords.matches_passage(&hit.excerpt, hit.location.heading())
             }) {
                 continue;
             }
-            hits.push(Match {
-                id: row.get(0).map_err(search_error)?,
-                relative_path: relative_path.into(),
-                location,
-                excerpt,
-            });
+            hits.push(hit);
         }
         Ok(hits)
     }
@@ -696,27 +813,19 @@ impl Snapshot {
         query: String,
         limit: usize,
     ) -> Result<Vec<Match>, String> {
-        // A repeated keyword in one section should leave room for evidence from other sections.
-        let mut sections = HashSet::new();
-        let mut distinct = Vec::new();
-        let mut remaining = Vec::new();
-        for hit in self.search(&[query], limit * 3)? {
-            let section = (
-                hit.relative_path.clone(),
-                hit.location.heading().map(str::to_owned),
-            );
-            if sections.insert(section) {
-                distinct.push(hit);
-            } else {
-                remaining.push(hit);
-            }
-        }
-        distinct.extend(remaining);
-        distinct.truncate(limit);
-        Ok(distinct)
+        self.retrieve(&[query], limit, true)
     }
 
     pub(super) fn search(&self, queries: &[String], limit: usize) -> Result<Vec<Match>, String> {
+        self.retrieve(queries, limit, false)
+    }
+
+    fn retrieve(
+        &self,
+        queries: &[String],
+        limit: usize,
+        diversify_sections: bool,
+    ) -> Result<Vec<Match>, String> {
         // Query encoding can take the ONNX lock. Keep it outside SQLite and
         // hold only the turn's frozen model and database view.
         let encoded = self.encoder.as_ref().map(|model| {
@@ -728,12 +837,13 @@ impl Snapshot {
         });
         let reader = self.published.reader.lock().map_err(search_error)?;
         search::retrieve(
-            &reader,
+            SearchIndex(&reader),
             queries,
             encoded
                 .as_ref()
                 .map(|(model, vectors)| (*model, vectors.as_slice())),
             limit,
+            diversify_sections,
         )
     }
 }

@@ -1,6 +1,7 @@
 use super::{cache::Verified, Embedding, EmbeddingModel, EMBEDDING_DIM};
 use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
 use ort::{session::Session, value::Tensor};
+use serde::Deserialize;
 use std::{env, sync::Mutex};
 use tokenizers::{Tokenizer, TruncationParams};
 
@@ -8,7 +9,13 @@ const MAX_BATCH_SIZE: usize = 16;
 
 const MAX_TOKENS: usize = 512;
 const QUERY_PREFIX: &str = "为这个句子生成表示以用于检索相关文章：";
-const RUNTIME_LIBRARY: &str = "libonnxruntime.1.19.2.dylib";
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimePackage<'a> {
+    library: &'a str,
+    #[cfg(debug_assertions)]
+    cache_directory: &'a str,
+}
 
 pub(in super::super) struct Encoder {
     version: &'static str,
@@ -45,7 +52,7 @@ impl Encoder {
     }
 
     pub(super) fn initialize_runtime() -> Result<(), String> {
-        // The official 1.19.2 runtime has minos 11.0 on both Mac architectures.
+        // The packaged runtime has minos 11.0 on both Mac architectures.
         let minimum = NSOperatingSystemVersion {
             majorVersion: 11,
             minorVersion: 0,
@@ -54,20 +61,23 @@ impl Encoder {
         if !NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(minimum) {
             return Err("本地语义模型需要 macOS 11 或更高版本".into());
         }
+        let package: RuntimePackage<'_> =
+            serde_json::from_str(include_str!("../../../../semantic-runtime.json"))
+                .map_err(encode_error)?;
         let executable = env::current_exe().map_err(encode_error)?;
         let library = executable
             .parent()
             .filter(|folder| folder.ends_with("MacOS"))
             .and_then(|folder| folder.parent())
-            .map(|contents| contents.join("Frameworks").join(RUNTIME_LIBRARY));
+            .map(|contents| contents.join("Frameworks").join(package.library));
         #[cfg(debug_assertions)]
         let library = library.or_else(|| {
             let target = format!("{}-apple-darwin", env::consts::ARCH);
             Some(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("semantic-runtime")
+                    .join(package.cache_directory)
                     .join(target)
-                    .join(RUNTIME_LIBRARY),
+                    .join(package.library),
             )
         });
         let library = library.ok_or("无法定位 Deskmon 的本地推理运行库")?;

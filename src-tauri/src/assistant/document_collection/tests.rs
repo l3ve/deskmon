@@ -234,7 +234,7 @@ impl AcceptanceCollection {
         }
         let runtime = Arc::new(Runtime::default());
         let started = Instant::now();
-        runtime.semantic_model().restore(Ok(app_data));
+        runtime.restore_model(Ok(app_data), || {});
         let load = started.elapsed();
         let status = serde_json::to_value(runtime.status().unwrap()).unwrap();
         assert_eq!(status["semanticModel"]["kind"], "ready", "{status}");
@@ -411,6 +411,59 @@ fn collection_reports_missing_ranges_and_keeps_readable_evidence_from_other_file
     assert!(evidence
         .iter()
         .all(|hit| !hit.excerpt.contains("INCOMPLETE")));
+}
+
+#[tokio::test]
+async fn prefetch_prioritizes_complete_paths_and_compound_ids_across_passages() {
+    let directory = tempfile::tempdir().unwrap();
+    let materials = directory.path().join("materials");
+    fs::create_dir_all(materials.join("b")).unwrap();
+    fs::write(materials.join("b/report.txt"), "另一份报告。").unwrap();
+    fs::write(materials.join("b/报告.txt"), "又一份报告。").unwrap();
+    fs::write(materials.join("decoy.txt"), "123 456 报告报告报告。").unwrap();
+    fs::write(
+        materials.join("source.md"),
+        "# 报告
+编号 123-456 的首段。
+
+编号 123-456 的次段。",
+    )
+    .unwrap();
+    let runtime = Arc::new(Runtime::default());
+    let (updates, watcher) = run_watch(
+        &runtime,
+        Preferences {
+            root: Some(CollectionRoot::select(&materials).unwrap()),
+            ..Preferences::default()
+        },
+        directory.path().join("app-data"),
+    );
+    wait_for(&updates, ready);
+
+    let mut results = Vec::new();
+    for question in [
+        "a/report.txt（订单 123-456）报告",
+        "a/项目报告.txt（订单 123-456）报告",
+    ] {
+        let mut turn = Turn::new(runtime.snapshot().unwrap().unwrap());
+        let (_, result) = turn.prefetch(question, 10_000, 1).await.unwrap();
+        results.push(serde_json::from_str::<Value>(&result).unwrap());
+    }
+
+    runtime.reconfigure(Preferences::default(), false).unwrap();
+    watcher.join().unwrap();
+
+    for result in results {
+        let evidence = result["evidence"].as_array().unwrap();
+        assert_eq!(evidence[0]["relativePath"], "source.md", "{evidence:?}");
+        assert_eq!(evidence[1]["relativePath"], "source.md", "{evidence:?}");
+        assert!(
+            evidence[..2]
+                .iter()
+                .any(|hit| hit["excerpt"].as_str().unwrap().contains("次段")),
+            "{evidence:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -631,6 +684,14 @@ async fn keyword_revision_publishes_while_vectors_build_and_old_turns_keep_their
         serde_json::to_value(&cited[0]).unwrap()["excerpt"],
         "ZK42 Original policy stores bags at reception."
     );
+    // A file outside the supported formats wakes the watcher without changing
+    // the published collection. Its batch must leave the in-flight build alone.
+    fs::write(materials.join("preview.bin"), "not indexed").unwrap();
+    wait_for(&updates, |status| status["updating"] == true);
+    wait_for(&updates, ready);
+    // Leave a second permit so a restarted build fails the count assertion
+    // instead of waiting for the fixture encoder's timeout.
+    resume.send(()).unwrap();
     resume.send(()).unwrap();
     wait_for(&updates, semantic_ready);
     assert_eq!(

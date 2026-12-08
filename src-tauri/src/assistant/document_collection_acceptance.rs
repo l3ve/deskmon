@@ -86,10 +86,18 @@ fn replay_model_turn(
         .iter()
         .any(|source| !prefetch.iter().any(|hit| matches(hit, source)))
     {
+        let queries = if question["id"] == "P01" {
+            json!([
+                "Alder Quay Hotel fitness studio",
+                "Alder Quay Hotel Sunday closing hours"
+            ])
+        } else {
+            json!([question["question"]])
+        };
         emit_tool(
             socket,
             "search_document_collection",
-            json!({"queries":[question["question"]]}),
+            json!({"queries":queries}),
         );
     } else {
         let answer = replay_answer(question, expected, prefetch);
@@ -128,6 +136,10 @@ fn replay_answer(question: &Value, expected: &[Value], evidence: &[Value]) -> St
         .collect();
     if markers.len() != expected.len() {
         return "回放未找到全部标注证据。".into();
+    }
+    if question["id"] == "P01" {
+        let marker = markers[0];
+        return format!("健身室位于夹层{marker}。资料里没有找到周日关门时间。");
     }
     if question["group"] == "manifest_coverage" {
         return expected
@@ -442,6 +454,15 @@ async fn frozen_corpus_through_the_agent_question_and_reference_paths() {
                 if !real_model && question["group"] == "exact" {
                     assert_eq!(result["ranks"], json!([1]), "{corpus} {mode} {id}");
                     assert_eq!(result["citedAll"], true, "{corpus} {mode} {id}");
+                }
+                if !real_model && id == "P01" {
+                    assert_eq!(result["citedAll"], true, "{corpus} {mode} {id}");
+                    assert_eq!(result["opened"], json!([true]));
+                    let marker = result["citations"][0]["marker"].as_str().unwrap();
+                    assert_eq!(
+                        result["answer"],
+                        format!("健身室位于夹层{marker}。资料里没有找到周日关门时间。")
+                    );
                 }
                 if !real_model && question["group"] == "manifest_coverage" {
                     let expected = required(question, corpus);

@@ -3,8 +3,10 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-const version = "1.19.2";
-const library = `libonnxruntime.${version}.dylib`;
+const { library, cacheDirectory } = JSON.parse(
+  await readFile(new URL("../src-tauri/semantic-runtime.json", import.meta.url), "utf8"),
+);
+const [, version] = /^libonnxruntime\.(\d+\.\d+\.\d+)\.dylib$/.exec(library);
 const releases = {
   "aarch64-apple-darwin": {
     arch: "arm64",
@@ -33,7 +35,7 @@ async function sha256(file) {
 
 async function prepareRuntime(target) {
   const { arch, archiveHash, libraryHash } = releases[target];
-  const relative = `semantic-runtime/${target}`;
+  const relative = `${cacheDirectory}/${target}`;
   const directory = join("src-tauri", relative);
   const files = { [library]: libraryHash, ...notices };
   const checks = await Promise.all(
