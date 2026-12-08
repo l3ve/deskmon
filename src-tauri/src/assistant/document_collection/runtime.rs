@@ -2,7 +2,7 @@ use super::{
     index::{index_error, FileSummary, Index, Staged},
     semantic_model,
     watch::{Batch, Watch},
-    CollectionRoot, Preferences, Snapshot,
+    CollectionRoot, Preferences, RetrievalMode, Snapshot,
 };
 use serde::Serialize;
 use std::{
@@ -104,7 +104,7 @@ pub(crate) struct Status {
     error: Option<String>,
     files: FileSummary,
     semantic_model: semantic_model::Status,
-    semantic_enabled: bool,
+    retrieval_mode: RetrievalMode,
     semantic_index: SemanticStatus,
 }
 
@@ -171,7 +171,7 @@ impl Runtime {
                 .map(|index| index.files().clone())
                 .unwrap_or_default(),
             semantic_model,
-            semantic_enabled: state.preferences.semantic_enabled(),
+            retrieval_mode: state.preferences.retrieval_mode,
             semantic_index: state.semantic_index.clone(),
         })
     }
@@ -217,12 +217,12 @@ impl Runtime {
         let Some(snapshot) = state.published.clone() else {
             return Ok(None);
         };
-        if state.preferences.semantic_enabled() {
-            if let Ok(Some(encoder)) = self.model.encoder() {
-                return Ok(Some(snapshot.with_semantic(encoder)));
-            }
-        }
-        Ok(Some(snapshot))
+        let mode = state.preferences.retrieval_mode;
+        let encoder = match mode {
+            RetrievalMode::Bm25 => None,
+            RetrievalMode::Vector | RetrievalMode::Hybrid => self.model.encoder().ok().flatten(),
+        };
+        Ok(Some(snapshot.with_retrieval(mode, encoder)))
     }
 
     pub(super) fn reconfigure(
@@ -263,9 +263,9 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn set_semantic_enabled(&self, enabled: bool) -> Result<(), String> {
+    pub(super) fn set_retrieval_mode(&self, mode: RetrievalMode) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|_| UNAVAILABLE)?;
-        state.preferences.set_semantic_enabled(enabled);
+        state.preferences.set_retrieval_mode(mode);
         state.revision += 1;
         Ok(())
     }

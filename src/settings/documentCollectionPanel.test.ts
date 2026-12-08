@@ -2,7 +2,7 @@
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, expect, it, vi } from "vitest";
-import { DOCUMENT_COLLECTION_CHANGED } from "../documentCollectionClient";
+import { DOCUMENT_COLLECTION_CHANGED, type DocumentCollectionRetrievalMode } from "../documentCollectionClient";
 import { DocumentCollectionPanel } from "./documentCollectionPanel";
 
 afterEach(() => {
@@ -21,7 +21,7 @@ it("资料集状态加载恢复后能查看文件和目录的处理结果", asyn
     usable: true,
     error: null,
     semanticModel: { kind: "checking" },
-    semanticEnabled: true,
+    retrievalMode: "hybrid",
     semanticIndex: { kind: "waiting" },
     files: {
       readableCount: 2,
@@ -75,7 +75,7 @@ it("只有主动点击才下载模型，后台失败可重试且关键词状态�
       error: null,
       files: { readableCount: 2, issues: [], unreadableDirectories: [] },
       semanticModel: model,
-      semanticEnabled: true,
+      retrievalMode: "hybrid",
       semanticIndex: { kind: "waiting" },
     };
   }, { shouldMockEvents: true });
@@ -108,14 +108,14 @@ it("只有主动点击才下载模型，后台失败可重试且关键词状态�
   await vi.waitFor(() => expect(panel.element.textContent).toContain("正在准备语义索引"));
 });
 
-it("语义检索开关独立于对话默认启用，并随索引状态更新", async () => {
+it("检索三档独立于对话默认启用，仅向量需要就绪的索引", async () => {
   mockWindows("settings");
-  let enabled = true;
+  let mode: DocumentCollectionRetrievalMode = "hybrid";
   let retries = 0;
   let index: unknown = { kind: "building", completed: 1, total: 2 };
   mockIPC((command, args) => {
-    if (command === "document_collection_set_semantic_enabled") {
-      enabled = (args as { enabled: boolean }).enabled;
+    if (command === "document_collection_set_retrieval_mode") {
+      mode = (args as { mode: DocumentCollectionRetrievalMode }).mode;
     }
     if (command === "document_collection_retry_semantic_index") {
       retries++;
@@ -130,7 +130,7 @@ it("语义检索开关独立于对话默认启用，并随索引状态更新", a
       error: null,
       files: { readableCount: 2, issues: [], unreadableDirectories: [] },
       semanticModel: { kind: "ready", version: "bge/v1", label: "BGE", update: null },
-      semanticEnabled: enabled,
+      retrievalMode: mode,
       semanticIndex: index,
     };
   }, { shouldMockEvents: true });
@@ -142,11 +142,18 @@ it("语义检索开关独立于对话默认启用，并随索引状态更新", a
       label => label.textContent === text,
     )?.querySelector("input");
 
-  await vi.waitFor(() => expect(checkbox("启用语义检索")?.checked).toBe(true));
+  const selector = panel.element.querySelector("select")!;
+  const vector = selector.querySelector<HTMLOptionElement>('[value="vector"]')!;
+  const chooseMode = (value: DocumentCollectionRetrievalMode) => {
+    selector.value = value;
+    selector.dispatchEvent(new Event("change"));
+  };
+  await vi.waitFor(() => expect(selector.disabled).toBe(false));
+  expect(selector.value).toBe("hybrid");
+  expect(vector.disabled).toBe(true);
   expect(panel.element.textContent).toContain("正在建立语义索引 1/2");
-  checkbox("启用语义检索")!.click();
-  await vi.waitFor(() => expect(checkbox("启用语义检索")?.checked).toBe(false));
-  expect(enabled).toBe(false);
+  chooseMode("bm25");
+  await vi.waitFor(() => expect(mode).toBe("bm25"));
   expect(checkbox("新对话默认启用")?.checked).toBe(true);
 
   index = { kind: "failed", error: "无法建立语义索引" };
@@ -163,7 +170,16 @@ it("语义检索开关独立于对话默认启用，并随索引状态更新", a
   index = { kind: "ready" };
   await emit(DOCUMENT_COLLECTION_CHANGED);
   await vi.waitFor(() => expect(panel.element.textContent).toContain("语义索引已就绪"));
-  expect(checkbox("启用语义检索")?.checked).toBe(false);
+  expect(selector.value).toBe("bm25");
+  expect(vector.disabled).toBe(false);
+  chooseMode("vector");
+  await vi.waitFor(() => expect(mode).toBe("vector"));
+
+  index = { kind: "building", completed: 1, total: 2 };
+  await emit(DOCUMENT_COLLECTION_CHANGED);
+  await vi.waitFor(() => expect(panel.element.textContent).toContain("仅向量检索暂不可用"));
+  expect(selector.value).toBe("vector");
+  expect(vector.disabled).toBe(true);
 });
 
 it("显示当前模型和可用新版本，更新失败后可主动重试", async () => {
@@ -181,7 +197,7 @@ it("显示当前模型和可用新版本，更新失败后可主动重试", asyn
       error: null,
       files: { readableCount: 2, issues: [], unreadableDirectories: [] },
       semanticModel: { kind: "ready", version: "bge/v1", label: "当前 BGE", update },
-      semanticEnabled: true,
+      retrievalMode: "hybrid",
       semanticIndex: { kind: "ready" },
     };
   }, { shouldMockEvents: true });

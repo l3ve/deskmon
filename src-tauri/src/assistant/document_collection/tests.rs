@@ -1,4 +1,4 @@
-use super::{CollectionRoot, Preferences, Runtime, Snapshot, Turn};
+use super::{CollectionRoot, Preferences, RetrievalMode, Runtime, Snapshot, Turn};
 use serde_json::Value;
 use std::{
     fs,
@@ -6,6 +6,34 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[test]
+fn legacy_semantic_preference_migrates_to_a_retrieval_mode() {
+    for (input, expected) in [
+        (serde_json::json!({}), RetrievalMode::Hybrid),
+        (
+            serde_json::json!({"semanticEnabled": true}),
+            RetrievalMode::Hybrid,
+        ),
+        (
+            serde_json::json!({"semanticEnabled": false}),
+            RetrievalMode::Bm25,
+        ),
+        (
+            serde_json::json!({"retrievalMode": "vector"}),
+            RetrievalMode::Vector,
+        ),
+    ] {
+        let preferences: Preferences = serde_json::from_value(input).unwrap();
+        assert_eq!(preferences.retrieval_mode, expected);
+        let saved = serde_json::to_value(preferences).unwrap();
+        assert_eq!(
+            saved["retrievalMode"],
+            serde_json::to_value(expected).unwrap()
+        );
+        assert!(saved.get("semanticEnabled").is_none());
+    }
+}
 
 #[tokio::test]
 async fn an_automatic_update_keeps_the_turns_original_evidence_until_the_next_turn() {
@@ -257,14 +285,19 @@ impl AcceptanceCollection {
     }
 
     pub(in crate::assistant) fn enabled(&self, enabled: bool) -> (Snapshot, Value) {
-        self.runtime.set_semantic_enabled(enabled).unwrap();
+        let mode = if enabled {
+            RetrievalMode::Hybrid
+        } else {
+            RetrievalMode::Bm25
+        };
+        self.runtime.set_retrieval_mode(mode).unwrap();
         let snapshot = self.runtime.snapshot().unwrap().unwrap();
         let status = serde_json::to_value(self.runtime.status().unwrap()).unwrap();
         let model = status["semanticModel"]["version"].as_str().unwrap();
         assert!(snapshot.has_semantic(model), "{status}");
         let versions = serde_json::json!({
             "corpusVersion": snapshot.revision(), "vectorCorpusVersion": snapshot.revision(),
-            "modelVersion": model, "semanticEnabled": status["semanticEnabled"],
+            "modelVersion": model, "retrievalMode": status["retrievalMode"],
         });
         (snapshot, versions)
     }
@@ -530,6 +563,18 @@ async fn semantic_evidence_is_available_to_prefetch_and_followup_with_exact_matc
     let question = "能在入住前寄存行李吗";
     let mut keyword_turn = Turn::new(runtime.snapshot().unwrap().unwrap());
     assert!(keyword_turn.prefetch(question, 10_000, 1).await.is_none());
+    runtime.set_retrieval_mode(RetrievalMode::Vector).unwrap();
+    let mut unavailable = Turn::new(runtime.snapshot().unwrap().unwrap());
+    let exact = json!({"queries": ["gateway.txt里错误码ERR-42怎么处理"]}).to_string();
+    assert!(unavailable
+        .prefetch("错误码ERR-42怎么处理", 10_000, 1)
+        .await
+        .is_none());
+    assert_eq!(
+        unavailable.search(&exact, 10_000).await.unwrap_err(),
+        "仅向量检索暂不可用"
+    );
+    runtime.set_retrieval_mode(RetrievalMode::Hybrid).unwrap();
 
     runtime
         .semantic_model()
@@ -571,6 +616,25 @@ async fn semantic_evidence_is_available_to_prefetch_and_followup_with_exact_matc
         assert_eq!(result["evidence"][0]["relativePath"], expected, "{query}");
     }
     assert!(keyword_turn.prefetch(question, 10_000, 3).await.is_none());
+
+    runtime.set_retrieval_mode(RetrievalMode::Vector).unwrap();
+    let mut vector_prefetch = Turn::new(runtime.snapshot().unwrap().unwrap());
+    let mut vector_search = Turn::new(runtime.snapshot().unwrap().unwrap());
+    runtime.set_retrieval_mode(RetrievalMode::Bm25).unwrap();
+    let mut keyword_only = Turn::new(runtime.snapshot().unwrap().unwrap());
+    let (_, initial) = vector_prefetch
+        .prefetch("错误码ERR-42怎么处理", 10_000, 4)
+        .await
+        .unwrap();
+    let subsequent = vector_search.search(&exact, 10_000).await.unwrap();
+    for result in [initial, subsequent] {
+        let evidence: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(evidence["evidence"][0]["relativePath"], "welcome.txt");
+    }
+    let result: Value =
+        serde_json::from_str(&keyword_only.search(&exact, 10_000).await.unwrap()).unwrap();
+    assert_eq!(result["evidence"][0]["relativePath"], "gateway.txt");
+
     runtime.reconfigure(Preferences::default(), false).unwrap();
     watcher.join().unwrap();
 }
@@ -700,7 +764,7 @@ async fn keyword_revision_publishes_while_vectors_build_and_old_turns_keep_their
     );
 
     let mut enabled_turn = Turn::new(runtime.snapshot().unwrap().unwrap());
-    runtime.set_semantic_enabled(false).unwrap();
+    runtime.set_retrieval_mode(RetrievalMode::Bm25).unwrap();
     let mut disabled_turn = Turn::new(runtime.snapshot().unwrap().unwrap());
     assert_eq!(paths(&mut enabled_turn, question).await[0], "hotel.md");
     assert!(paths(&mut disabled_turn, question).await.is_empty());
@@ -708,9 +772,9 @@ async fn keyword_revision_publishes_while_vectors_build_and_old_turns_keep_their
     watcher.join().unwrap();
 
     let mut settings = settings;
-    settings.set_semantic_enabled(false);
+    settings.set_retrieval_mode(RetrievalMode::Bm25);
     let stored = serde_json::to_value(settings).unwrap();
-    assert_eq!(stored["semanticEnabled"], json!(false));
+    assert_eq!(stored["retrievalMode"], json!("bm25"));
     let settings: Preferences = serde_json::from_value(stored).unwrap();
     let restarted = Arc::new(Runtime::default());
     restarted.semantic_model().install_fixture(encoder);
@@ -719,7 +783,7 @@ async fn keyword_revision_publishes_while_vectors_build_and_old_turns_keep_their
     let mut disabled_turn = Turn::new(restarted.snapshot().unwrap().unwrap());
     assert!(paths(&mut disabled_turn, question).await.is_empty());
 
-    restarted.set_semantic_enabled(true).unwrap();
+    restarted.set_retrieval_mode(RetrievalMode::Hybrid).unwrap();
     let mut reenabled_turn = Turn::new(restarted.snapshot().unwrap().unwrap());
     assert_eq!(paths(&mut reenabled_turn, question).await[0], "hotel.md");
     assert!(encoded_passages.try_recv().is_err());

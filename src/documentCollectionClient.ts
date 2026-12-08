@@ -16,7 +16,7 @@ export interface DocumentCollectionStatus {
   usable: boolean;
   error: string | null;
   semanticModel: DocumentCollectionSemanticModel;
-  semanticEnabled: boolean;
+  retrievalMode: DocumentCollectionRetrievalMode;
   semanticIndex: DocumentCollectionSemanticIndex;
   files: {
     readableCount: number;
@@ -24,6 +24,8 @@ export interface DocumentCollectionStatus {
     unreadableDirectories: { relativePath: string; reason: string }[];
   };
 }
+
+export type DocumentCollectionRetrievalMode = "bm25" | "vector" | "hybrid";
 
 export type DocumentCollectionSemanticModel =
   | { kind: "checking" }
@@ -100,8 +102,8 @@ export function retryDocumentCollectionSemanticIndex(): Promise<void> {
   return invoke("document_collection_retry_semantic_index");
 }
 
-export function setDocumentCollectionSemanticEnabled(enabled: boolean): Promise<void> {
-  return invoke("document_collection_set_semantic_enabled", { enabled });
+export function setDocumentCollectionRetrievalMode(mode: DocumentCollectionRetrievalMode): Promise<void> {
+  return invoke("document_collection_set_retrieval_mode", { mode });
 }
 
 export function setDocumentCollectionDefault(enabled: boolean): Promise<void> {

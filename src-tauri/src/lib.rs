@@ -75,7 +75,7 @@ pub fn run() {
             assistant::document_collection::desktop::document_collection_download_model,
             assistant::document_collection::desktop::document_collection_update_model,
             assistant::document_collection::desktop::document_collection_retry_semantic_index,
-            assistant::document_collection::desktop::document_collection_set_semantic_enabled,
+            assistant::document_collection::desktop::document_collection_set_retrieval_mode,
             assistant::document_collection::desktop::document_collection_choose_directory,
             assistant::document_collection::desktop::document_collection_remove_directory,
             assistant::document_collection::desktop::document_collection_set_default,

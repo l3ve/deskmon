@@ -1,6 +1,7 @@
 use super::{
     index::{Match, SearchIndex},
     semantic_model::Embedding,
+    RetrievalMode,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -12,6 +13,7 @@ const RRF_K: f64 = 60.0;
 pub(super) fn retrieve(
     index: SearchIndex<'_>,
     queries: &[String],
+    mode: RetrievalMode,
     semantic: Option<(&str, &[Option<Embedding>])>,
     limit: usize,
     diversify_sections: bool,
@@ -20,17 +22,20 @@ pub(super) fn retrieve(
     let mut exact = Vec::new();
     let mut ranked = Vec::new();
     for (offset, query) in queries.iter().enumerate() {
-        exact.push(precise_hits(&index, query, candidate_limit)?);
-        let keywords = index.keyword_ids(query, candidate_limit)?;
         let neighbors = semantic.and_then(|(version, vectors)| {
-            index
-                .neighbor_ids(version, vectors.get(offset)?.as_ref()?, candidate_limit)
-                .ok()
+            let vector = vectors.get(offset)?.as_ref()?;
+            Some(index.neighbor_ids(version, vector, candidate_limit))
         });
-        ranked.push(match neighbors {
-            Some(neighbors) => fuse(neighbors, &keywords),
-            None => keywords,
-        });
+        if mode == RetrievalMode::Vector {
+            ranked.push(neighbors.ok_or("仅向量检索暂不可用")??);
+        } else {
+            exact.push(precise_hits(&index, query, candidate_limit)?);
+            let keywords = index.keyword_ids(query, candidate_limit)?;
+            ranked.push(match neighbors {
+                Some(Ok(neighbors)) => fuse(neighbors, &keywords),
+                _ => keywords,
+            });
+        }
     }
 
     let mut seen = HashSet::new();

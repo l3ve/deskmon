@@ -1,7 +1,7 @@
 use super::{
     passages, search, semantic_index,
     semantic_model::{self, EmbeddingModel},
-    CollectionRoot, STORAGE_DIRECTORY,
+    CollectionRoot, RetrievalMode, STORAGE_DIRECTORY,
 };
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
@@ -22,6 +22,7 @@ const DATABASE_NAME: &str = "collection.sqlite3";
 pub(in crate::assistant) struct Snapshot {
     published: Arc<PublishedIndex>,
     encoder: Option<Arc<dyn EmbeddingModel>>,
+    mode: RetrievalMode,
 }
 
 struct PublishedIndex {
@@ -473,6 +474,7 @@ impl Index {
                 files,
             }),
             encoder: None,
+            mode: RetrievalMode::Bm25,
         }))
     }
 
@@ -627,10 +629,13 @@ impl Snapshot {
         self.published.semantic_version.as_deref() == Some(model)
     }
 
-    pub(super) fn with_semantic(mut self, encoder: Arc<dyn EmbeddingModel>) -> Self {
-        if self.has_semantic(encoder.version()) {
-            self.encoder = Some(encoder);
-        }
+    pub(super) fn with_retrieval(
+        mut self,
+        mode: RetrievalMode,
+        encoder: Option<Arc<dyn EmbeddingModel>>,
+    ) -> Self {
+        self.encoder = encoder.filter(|encoder| self.has_semantic(encoder.version()));
+        self.mode = mode;
         self
     }
 
@@ -839,6 +844,7 @@ impl Snapshot {
         search::retrieve(
             SearchIndex(&reader),
             queries,
+            self.mode,
             encoded
                 .as_ref()
                 .map(|(model, vectors)| (*model, vectors.as_slice())),

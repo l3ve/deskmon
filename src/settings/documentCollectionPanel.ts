@@ -7,8 +7,9 @@ import {
   removeDocumentCollectionDirectory,
   retryDocumentCollectionSemanticIndex,
   setDocumentCollectionDefault,
-  setDocumentCollectionSemanticEnabled,
+  setDocumentCollectionRetrievalMode,
   updateDocumentCollectionModel,
+  type DocumentCollectionRetrievalMode,
   type DocumentCollectionStatus,
 } from "../documentCollectionClient";
 import { element } from "./dom";
@@ -33,8 +34,9 @@ export class DocumentCollectionPanel {
   private readonly issueSummary = element("summary", "");
   private readonly issueList = element("ul", "");
   private readonly model = element("div", "settings-document-model");
-  private readonly semanticEnabled = element("input", "");
-  private readonly semanticLabel = element("label", "settings-document-default");
+  private readonly retrievalMode = element("select", "settings-tool-permission");
+  private readonly vectorOption = new Option("仅向量", "vector");
+  private readonly retrievalStatus = element("p", "cli-tool-feedback");
   private readonly modelStatus = element("p", "cli-tool-feedback");
   private readonly updateStatus = element("p", "cli-tool-feedback");
   private readonly updateModel = element("button", "ghost-button", "更新模型");
@@ -58,22 +60,24 @@ export class DocumentCollectionPanel {
     this.downloadModel.type = "button";
     this.updateModel.type = "button";
     this.retryIndex.type = "button";
-    this.semanticEnabled.type = "checkbox";
-    this.semanticLabel.append(this.semanticEnabled, "启用语义检索");
+    this.retrievalMode.append(new Option("混合检索", "hybrid"), new Option("仅 BM25", "bm25"), this.vectorOption);
+    const retrievalLabel = element("label", "settings-document-default");
+    retrievalLabel.append("检索方式", this.retrievalMode);
+    this.retrievalStatus.setAttribute("role", "status");
     this.modelStatus.setAttribute("role", "status");
     this.updateStatus.setAttribute("role", "status");
     const modelActions = element("div", "screenshot-directory-actions");
     modelActions.append(this.downloadModel, this.updateModel, this.retryIndex);
-    this.model.append(element("h4", "field-label", "语义检索"), this.semanticLabel, this.modelStatus, this.updateStatus, modelActions);
+    this.model.append(element("h4", "field-label", "语义检索"), retrievalLabel, this.retrievalStatus, this.modelStatus, this.updateStatus, modelActions);
     this.element.append(title, description, this.directory, actions, defaultLabel, this.progress, this.issues, this.model);
     this.choose.addEventListener("click", () => void this.change(chooseDocumentCollectionDirectory));
     this.remove.addEventListener("click", () => void this.change(removeDocumentCollectionDirectory));
     this.downloadModel.addEventListener("click", () => void this.change(downloadDocumentCollectionModel));
     this.updateModel.addEventListener("click", () => void this.change(updateDocumentCollectionModel));
     this.retryIndex.addEventListener("click", () => void this.change(retryDocumentCollectionSemanticIndex));
-    this.semanticEnabled.addEventListener("change", () => {
-      const enabled = this.semanticEnabled.checked;
-      void this.change(() => setDocumentCollectionSemanticEnabled(enabled));
+    this.retrievalMode.addEventListener("change", () => {
+      const mode = this.retrievalMode.value as DocumentCollectionRetrievalMode;
+      void this.change(() => setDocumentCollectionRetrievalMode(mode));
     });
     this.defaultEnabled.addEventListener("change", () => {
       const enabled = this.defaultEnabled.checked;
@@ -160,9 +164,12 @@ export class DocumentCollectionPanel {
     const status = this.status;
     const model = status?.semanticModel;
     const index = status?.semanticIndex;
-    this.semanticLabel.hidden = model?.kind !== "ready";
-    this.semanticEnabled.checked = status?.semanticEnabled ?? false;
-    this.semanticEnabled.disabled = this.busy;
+    const vectorReady = status?.usable === true && model?.kind === "ready" && index?.kind === "ready";
+    this.retrievalMode.value = status?.retrievalMode ?? "hybrid";
+    this.retrievalMode.disabled = this.busy || !status;
+    this.vectorOption.disabled = !vectorReady;
+    this.retrievalStatus.hidden = status?.retrievalMode !== "vector" || vectorReady;
+    this.retrievalStatus.textContent = this.retrievalStatus.hidden ? "" : "仅向量检索暂不可用，等待语义索引就绪。";
     this.retryIndex.hidden = model?.kind !== "ready" || index?.kind !== "failed";
     this.retryIndex.disabled = this.busy;
     this.model.hidden = !model;

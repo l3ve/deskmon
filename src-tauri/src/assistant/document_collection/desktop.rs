@@ -1,6 +1,6 @@
 use super::{
     runtime::{ChatState, ModelInstall, Status},
-    CollectionRoot, Preferences, Runtime,
+    CollectionRoot, Preferences, RetrievalMode, Runtime,
 };
 use crate::{
     assistant::desktop::{require_window, with_state, WINDOW},
@@ -210,18 +210,18 @@ pub(crate) fn document_collection_retry_semantic_index(
 }
 
 #[tauri::command]
-pub(crate) async fn document_collection_set_semantic_enabled(
+pub(crate) async fn document_collection_set_retrieval_mode(
     window: WebviewWindow,
-    enabled: bool,
+    mode: RetrievalMode,
 ) -> Result<(), String> {
     require_window(&window, SETTINGS_WINDOW)?;
     on_main_thread(window.app_handle().clone(), move |app| {
         app.state::<PreferencesState>()
             .update_assistant(&app, |settings| {
-                settings.document_collection.set_semantic_enabled(enabled);
+                settings.document_collection.set_retrieval_mode(mode);
                 Ok(())
             })?;
-        app.state::<Runtime>().set_semantic_enabled(enabled)?;
+        app.state::<Runtime>().set_retrieval_mode(mode)?;
         let _ = app.emit(STATE_EVENT, ());
         Ok(())
     })

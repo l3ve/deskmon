@@ -1,5 +1,5 @@
 use rustix::fs::{self as fd, Dir, FileType, Mode, OFlags, CWD};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -19,12 +19,42 @@ const FILE: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RetrievalMode {
+    Bm25,
+    Vector,
+    #[default]
+    Hybrid,
+}
+
+fn deserialize_retrieval_mode<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RetrievalMode, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SavedMode {
+        Mode(RetrievalMode),
+        LegacyEnabled(bool),
+    }
+
+    Ok(match SavedMode::deserialize(deserializer)? {
+        SavedMode::Mode(mode) => mode,
+        SavedMode::LegacyEnabled(false) => RetrievalMode::Bm25,
+        SavedMode::LegacyEnabled(true) => RetrievalMode::Hybrid,
+    })
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Preferences {
     pub(super) root: Option<CollectionRoot>,
     pub(super) enabled_by_default: bool,
-    pub(super) semantic_enabled: bool,
+    #[serde(
+        alias = "semanticEnabled",
+        deserialize_with = "deserialize_retrieval_mode"
+    )]
+    pub(super) retrieval_mode: RetrievalMode,
 }
 
 impl Default for Preferences {
@@ -32,7 +62,7 @@ impl Default for Preferences {
         Self {
             root: None,
             enabled_by_default: true,
-            semantic_enabled: true,
+            retrieval_mode: RetrievalMode::default(),
         }
     }
 }
@@ -42,12 +72,8 @@ impl Preferences {
         self.enabled_by_default
     }
 
-    pub(super) fn semantic_enabled(&self) -> bool {
-        self.semantic_enabled
-    }
-
-    pub(super) fn set_semantic_enabled(&mut self, enabled: bool) {
-        self.semantic_enabled = enabled;
+    pub(super) fn set_retrieval_mode(&mut self, mode: RetrievalMode) {
+        self.retrieval_mode = mode;
     }
 }
 
