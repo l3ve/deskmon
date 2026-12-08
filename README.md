@@ -153,6 +153,7 @@ npm run tauri -- build
 - [文档导航](docs/README.md)
 - [需求文档索引](docs/prds/README.md)
 - [V1 手工验收清单](docs/qa/v1-smoke-checklist.md)
+- [资料集语义检索验收与复现](docs/qa/document-collection-semantic-search-acceptance.md)
 - [工程日志](.ai/logs/)
 - [长期关键决策](.ai/keypoint.md)
 
