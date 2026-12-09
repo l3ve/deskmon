@@ -4,83 +4,24 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   DOCUMENT_COLLECTION_CHANGED, getDocumentCollectionChatState,
-  type DocumentCitation, type DocumentCollectionChatState,
+  type DocumentCollectionChatState,
 } from "../documentCollectionClient";
 import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
 import { DraftComposer } from "./composer";
+import {
+  CONVERSATION_STATE_EVENT, PRESENTATION_HANDOFF_EVENT, PRESENTATION_RESUME_EVENT,
+  ConversationDraft, completePresentationHandoff,
+  type ApprovalCard, type BashApproval, type ContextUsage, type ConversationSnapshot,
+  type ConversationTarget, type DraftCheck, type Message, type PresentationHandoff,
+} from "./conversation";
 import { renderDocumentCitations } from "./document-collection";
-import { attachmentIds, prepareDraft, type DraftPart } from "./draft";
+import { attachmentIds, prepareDraft, sameDraft, type DraftPart } from "./draft";
 import { AssistantMemory } from "./memory";
 import { MarkdownReplies } from "./markdown";
-import type { MemoryFeedback } from "./memory-state";
 import { listSkills, SKILLS_CHANGED_EVENT } from "./skills";
-import { renderWebSearches, type WebSearch } from "./web-search";
+import { renderWebSearches } from "./web-search";
 import "./styles.css";
-import { sessionPermissionDescription, type PermissionLevel, type SessionPermissionGrant } from "./permissions";
-
-interface Message {
-  role: "user" | "assistant";
-  text: string;
-  replyId?: number;
-  totalTokens?: number | null;
-  usedSkills?: string[];
-  webSearches?: WebSearch[];
-  documentCitations?: DocumentCitation[];
-  completed?: boolean;
-  memoryFeedback?: MemoryFeedback | null;
-}
-
-interface Snapshot {
-  revision: number;
-  scopeId: number;
-  keyConfigured: boolean;
-  providerName: string | null;
-  messages: Message[];
-  replyRunning: boolean;
-  error: string | null;
-  approval?: ApprovalCard | null;
-  sessionGrants?: SessionPermissionGrant[];
-  attachments: Attachment[];
-  documentCollectionEnabled: boolean;
-  attachmentConflict: AttachmentConflict | null;
-  contextRevision: number;
-  canCompact: boolean;
-  compacting: boolean;
-  contextLimit: "estimated" | "model" | "followUp" | null;
-  rejectedDraft: { id: number; parts: DraftPart[] } | null;
-}
-
-interface ContextUsage {
-  limit: number | null;
-  estimatedTokens: number;
-  blocked: boolean;
-  draftTooLarge: boolean;
-}
-
-interface DraftCheck {
-  context: ContextUsage;
-  error: string | null;
-}
-
-interface ApprovalCard {
-  id: number;
-  toolName: string;
-  kind: "fileRead" | "fileEdit" | "directoryRead" | "bash" | "webSearch";
-  path: string;
-  oldText: string | null;
-  newText: string | null;
-  requiredLevel: PermissionLevel | null;
-  directories: string[];
-  bash?: BashApproval;
-  webSearch?: { query: string; provider: string };
-}
-
-interface BashApproval {
-  command: string;
-  cwd: string;
-  directories: { path: string; access: 1 | 2 }[];
-  network: boolean;
-}
+import { sessionPermissionDescription, type SessionPermissionGrant } from "./permissions";
 
 export function mountAssistant(root: HTMLElement): void {
   const controller = new AssistantController(root);
@@ -88,7 +29,7 @@ export function mountAssistant(root: HTMLElement): void {
 }
 
 class AssistantController {
-  private snapshot: Snapshot | null = null;
+  private snapshot: ConversationSnapshot | null = null;
   private operation: string | null = null;
   private feedback: string | null = null;
   private approvalId: number | null = null;
@@ -110,6 +51,7 @@ class AssistantController {
   private skillListRequest = 0;
   private skillListError: string | null = null;
   private readingAttachments = false;
+  private pendingTarget: ConversationTarget | null = null;
   private documentCollection: DocumentCollectionChatState | null = null;
 
   private readonly sessionPermissions = element("details", "assistant-session-permissions");
@@ -132,7 +74,7 @@ class AssistantController {
   }, render => {
     const followingReply = this.isFollowingReply();
     render();
-    if (followingReply) this.scrollToReply();
+    if (!this.revealTarget() && followingReply) this.scrollToReply();
   });
   private readonly memory = new AssistantMemory(this.messages, () => this.snapshot);
   private readonly approval = element("section", "assistant-approval");
@@ -140,7 +82,15 @@ class AssistantController {
   private readonly emptyState = element("p", "assistant-empty");
   private readonly replyStatus = element("p", "assistant-reply-status");
   private readonly composer = element("form", "assistant-composer");
-  private readonly editor = new DraftComposer(previous => this.draftChanged(previous), () => void this.submit());
+  private readonly editor = new DraftComposer(
+    previous => this.draftChanged(previous),
+    () => void this.submit(),
+    () => this.sharedDraft.selectionChanged(),
+  );
+  private readonly sharedDraft = new ConversationDraft("full", this.editor, error => {
+    this.feedback = error;
+    this.renderError();
+  });
   private readonly shelf = new AttachmentShelf(
     id => this.editor.insertAttachment(id), id => void this.removeAttachment(id, false),
   );
@@ -174,6 +124,8 @@ class AssistantController {
 
     this.messages.setAttribute("aria-label", "对话记录");
     this.replyStatus.setAttribute("role", "status");
+    this.approval.tabIndex = -1;
+    this.conflict.tabIndex = -1;
     this.stream.setAttribute("role", "region");
     this.stream.setAttribute("aria-label", "对话内容");
     this.stream.tabIndex = 0;
@@ -214,7 +166,7 @@ class AssistantController {
     this.compact.addEventListener("click", () => void this.run("assistant_compact", {
       estimatedLimit: Boolean((this.exactUsage ?? this.estimatedUsage)?.blocked),
     }));
-    this.restore.addEventListener("click", () => this.restoreRejectedDraft(true));
+    this.restore.addEventListener("click", () => this.restoreRejectedDraft());
     this.collectionToggle.addEventListener("click", () => {
       const snapshot = this.snapshot;
       if (snapshot) void this.run("assistant_set_document_collection_enabled", {
@@ -228,7 +180,12 @@ class AssistantController {
   async start(): Promise<void> {
     try {
       await Promise.all([
-        listen<Snapshot>("deskmon-assistant-state", ({ payload }) => this.accept(payload)),
+        listen<ConversationSnapshot>(CONVERSATION_STATE_EVENT, ({ payload }) => this.accept(payload)),
+        listen<PresentationHandoff>(PRESENTATION_HANDOFF_EVENT, ({ payload }) => void this.handoff(payload)),
+        listen<number>(PRESENTATION_RESUME_EVENT, ({ payload }) => {
+          this.sharedDraft.resume(payload);
+          this.editor.focus();
+        }),
         listen(SKILLS_CHANGED_EVENT, () => void this.refreshSkills()),
         listen(DOCUMENT_COLLECTION_CHANGED, () => void this.refreshDocumentCollection()),
         getCurrentWebview().onDragDropEvent(({ payload }) => {
@@ -275,7 +232,7 @@ class AssistantController {
   }
 
   private dropAttachments(paths: string[]): void {
-    if (!paths.length) return;
+    if (!paths.length || this.snapshot?.presentation !== "full") return;
     const origin = this.editor.dropTarget();
     const scope = this.snapshot?.scopeId;
     this.pendingDrops += 1;
@@ -313,7 +270,7 @@ class AssistantController {
 
   private async refresh(): Promise<boolean> {
     try {
-      this.accept(await invoke<Snapshot>("assistant_snapshot"));
+      this.accept(await invoke<ConversationSnapshot>("assistant_snapshot"));
       return true;
     } catch (error) {
       this.feedback = String(error);
@@ -322,7 +279,23 @@ class AssistantController {
     }
   }
 
-  private accept(snapshot: Snapshot): void {
+  private async handoff(request: PresentationHandoff): Promise<void> {
+    let ready = false;
+    try {
+      await this.dropQueue;
+      await this.sharedDraft.release(request.presentationRevision);
+      ready = true;
+    } catch (error) {
+      this.feedback = String(error);
+      this.renderError();
+    }
+    await completePresentationHandoff(request, ready).catch(error => {
+      this.feedback = String(error);
+      this.renderError();
+    });
+  }
+
+  private accept(snapshot: ConversationSnapshot): void {
     const previous = this.snapshot;
     if (previous && snapshot.revision <= previous.revision) return;
 
@@ -337,11 +310,20 @@ class AssistantController {
       this.pendingAttachmentItems.clear();
       this.removingAttachments.clear();
       this.unreferencedAttachments.clear();
-      this.editor.clear();
       this.restoredDraftId = null;
+      this.pendingTarget = null;
     }
     this.syncAttachments();
-    this.restoreRejectedDraft(false);
+    this.sharedDraft.accept(snapshot);
+    if (snapshot.rejectedDraft && sameDraft(snapshot.draft.parts, snapshot.rejectedDraft.parts)) {
+      this.restoredDraftId = snapshot.rejectedDraft.id;
+    }
+    if (snapshot.presentation === "full" && snapshot.targetRevision !== previous?.targetRevision) {
+      this.feedback = null;
+      this.pendingTarget = snapshot.target ?? (previous?.presentation !== "full" ? { kind: "editor" } : null);
+    } else if (snapshot.presentation !== "full") {
+      this.pendingTarget = null;
+    }
     if (scopeChanged || snapshot.contextRevision !== previous?.contextRevision
       || snapshot.providerName !== previous?.providerName || snapshot.keyConfigured !== previous?.keyConfigured
       || snapshot.documentCollectionEnabled !== previous?.documentCollectionEnabled) {
@@ -357,6 +339,7 @@ class AssistantController {
           || message.documentCitations?.length !== old?.documentCitations?.length;
       });
     this.render();
+    if (this.revealTarget()) return;
     if (scopeChanged) {
       this.stream.scrollTop = 0;
     } else if ((messagesChanged || snapshot.approval?.id !== previous?.approval?.id
@@ -373,16 +356,12 @@ class AssistantController {
     this.editor.focus();
     this.readingAttachments = attachmentIds(parts).size > 0;
     this.cancelDraftCheck();
-    const sent = await this.run<ContextUsage | null>("assistant_send", { parts }, usage => {
+    await this.run<ContextUsage | null>("assistant_send", () => this.sharedDraft.flush(), usage => {
       if (!usage) return true;
       if (this.snapshot?.scopeId === scope && this.editor.version === version) this.exactUsage = usage;
       return false;
     });
     this.readingAttachments = false;
-    if (sent && this.snapshot?.scopeId === scope && this.editor.version === version && !this.editor.isComposing
-      && !this.snapshot?.rejectedDraft) {
-      this.editor.clear();
-    }
     this.scheduleDraftCheck();
     this.removeUnusedAttachments();
     this.renderControls();
@@ -393,20 +372,20 @@ class AssistantController {
     await this.run("assistant_reset", { confirmDraft: hasDraft && this.hasContextLimit() });
   }
 
-  private restoreRejectedDraft(append: boolean): void {
+  private restoreRejectedDraft(): void {
     const rejected = this.snapshot?.rejectedDraft;
-    if (!rejected || this.restoredDraftId === rejected.id || this.editor.isComposing) return;
+    if (this.snapshot?.presentation !== "full" || !rejected || this.restoredDraftId === rejected.id || this.editor.isComposing) return;
     const current = prepareDraft(this.editor.draft);
     if (sameDraft(current, rejected.parts)) {
       this.restoredDraftId = rejected.id;
       return;
     }
-    if (current.length && !append) return;
     this.restoredDraftId = rejected.id;
     this.editor.restoreDraft(current.length ? [...rejected.parts, { type: "text", text: "\n\n" }, ...current] : rejected.parts);
   }
 
   private draftChanged(previous: readonly DraftPart[]): void {
+    this.sharedDraft.changed();
     this.exactUsage = null;
     this.estimatedUsage = null;
     const current = attachmentIds(this.editor.draft);
@@ -433,12 +412,12 @@ class AssistantController {
   }
 
   private removeUnusedAttachments(): void {
-    if (this.operation === "assistant_send" || this.pendingDrops) return;
+    if (this.snapshot?.presentation !== "full" || this.operation === "assistant_send" || this.pendingDrops) return;
     const current = attachmentIds(this.editor.draft);
     for (const id of this.unreferencedAttachments) {
       this.unreferencedAttachments.delete(id);
       if (!current.has(id) && this.attachments.some(item => item.id === id && !item.sent)) {
-        void this.removeAttachment(id, true);
+        void this.sharedDraft.flush().then(() => this.removeAttachment(id, true)).catch(() => {});
       }
     }
   }
@@ -476,7 +455,7 @@ class AssistantController {
   private scheduleDraftCheck(): void {
     this.cancelDraftCheck();
     const parts = prepareDraft(this.editor.draft);
-    if (!this.snapshot || this.operation === "assistant_send") return;
+    if (this.snapshot?.presentation !== "full" || this.operation === "assistant_send") return;
     const checkId = this.checkingDraft;
     this.checkTimer = window.setTimeout(() => void this.checkDraft(checkId, parts), 180);
   }
@@ -496,14 +475,18 @@ class AssistantController {
     this.renderControls();
   }
 
-  private async run<T = void>(command: string, args?: Record<string, unknown>, acceptResult?: (value: T) => boolean): Promise<boolean> {
+  private async run<T = void>(
+    command: string,
+    args?: Record<string, unknown> | (() => Promise<Record<string, unknown>>),
+    acceptResult?: (value: T) => boolean,
+  ): Promise<boolean> {
     if (this.operation) return false;
     this.operation = command;
     this.feedback = null;
     this.renderControls();
     this.renderError();
     try {
-      const result = await invoke<T>(command, args);
+      const result = await invoke<T>(command, typeof args === "function" ? await args() : args);
       if (acceptResult && !acceptResult(result)) return false;
       if (command !== "assistant_open_settings") await this.refresh();
       return true;
@@ -727,6 +710,10 @@ class AssistantController {
         this.messages.append(article);
       }
       article.classList.toggle("assistant-message-user", message.role === "user");
+      const entry = article as HTMLElement;
+      if (message.replyId === undefined) delete entry.dataset.replyId;
+      else entry.dataset.replyId = String(message.replyId);
+      entry.tabIndex = -1;
       setText(article.children[0], message.role === "user" ? "你" : this.providerName());
       const body = article.children[1] as HTMLElement;
       body.classList.toggle("assistant-message-markdown", message.replyId !== undefined);
@@ -752,7 +739,51 @@ class AssistantController {
     });
   }
 
+  private revealTarget(): boolean {
+    const target = this.pendingTarget;
+    if (!target) return false;
+    switch (target.kind) {
+      case "editor":
+        this.editor.focus();
+        break;
+      case "approval":
+      case "conflict": {
+        const approval = target.kind === "approval";
+        const id = approval ? this.snapshot?.approval?.id : this.snapshot?.attachmentConflict?.id;
+        if (id === undefined || id !== target.id) {
+          this.feedback = "该请求已结束。";
+          this.renderError();
+        } else {
+          this.focusTarget(approval ? this.approval : this.conflict);
+        }
+        break;
+      }
+      case "expiredRequest":
+        this.feedback = "该请求已结束。";
+        this.renderError();
+        break;
+      case "citations":
+      case "reply": {
+        const message = [...this.messages.querySelectorAll<HTMLElement>("[data-reply-id]")]
+          .find(article => article.dataset.replyId === String(target.id));
+        if (!message || message.hidden) return true;
+        const citations = message.querySelector<HTMLElement>(".assistant-document-citations");
+        this.focusTarget(target.kind === "citations" && citations && !citations.hidden ? citations : message);
+        break;
+      }
+    }
+    this.pendingTarget = null;
+    return true;
+  }
+
+  private focusTarget(target: HTMLElement): void {
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "start" });
+  }
+
   private isFollowingReply(): boolean {
+    if (this.messages.contains(document.activeElement)) return false;
     if (this.stream.scrollHeight - this.stream.scrollTop - this.stream.clientHeight < 48) return true;
     const bounds = this.stream.getBoundingClientRect();
     const bottom = this.replyStatus.getBoundingClientRect().bottom;
@@ -776,12 +807,12 @@ class AssistantController {
 
   private renderControls(): void {
     const snapshot = this.snapshot;
-    const busy = Boolean(this.operation);
+    const busy = Boolean(this.operation) || Boolean(snapshot?.submitting);
     const draft = prepareDraft(this.editor.draft);
     const usage = this.exactUsage ?? this.estimatedUsage;
     const rejected = snapshot?.rejectedDraft;
     const modelBlocked = Boolean(snapshot?.contextLimit && (!rejected || sameDraft(draft, rejected.parts)));
-    this.send.disabled = !snapshot?.keyConfigured || snapshot.replyRunning || snapshot.compacting || busy || this.pendingDrops > 0
+    this.send.disabled = snapshot?.presentation !== "full" || !snapshot.keyConfigured || snapshot.replyRunning || snapshot.compacting || busy || this.pendingDrops > 0
       || Boolean(usage?.blocked) || modelBlocked
       || !draft.length || draft.some(part => part.type === "attachment" && this.removingAttachments.has(part.id));
     this.compact.hidden = !snapshot?.canCompact && !this.hasContextLimit();
@@ -806,7 +837,7 @@ class AssistantController {
     this.collectionToggle.disabled = !snapshot || busy;
     setText(this.collectionStatus, collection?.availability === "updating" ? "资料集更新中"
       : collection?.availability === "unavailable" ? "资料集暂不可用" : "");
-    this.stopReply.hidden = !snapshot?.replyRunning && !snapshot?.compacting;
+    this.stopReply.hidden = !snapshot?.replyRunning && !snapshot?.compacting && !snapshot?.submitting;
     setText(this.stopReply, snapshot?.compacting ? "取消压缩" : "停止回复");
     this.stopReply.disabled = busy;
     this.reset.disabled = !snapshot || busy;
@@ -815,14 +846,6 @@ class AssistantController {
     this.conflict.querySelectorAll("button").forEach(button => { button.disabled = busy; });
     this.sessionPermissions.querySelectorAll("button").forEach(button => { button.disabled = busy; });
   }
-}
-
-function sameDraft(left: readonly DraftPart[], right: readonly DraftPart[]): boolean {
-  return left.length === right.length && left.every((part, index) => {
-    const other = right[index];
-    if (part.type === "text") return other.type === "text" && part.text === other.text;
-    return other.type !== "text" && part.type === other.type && part.id === other.id;
-  });
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(

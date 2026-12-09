@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use tauri::AppHandle;
+use tauri::{AppHandle, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 pub(crate) fn pick_folder(app: &AppHandle, title: &str) -> Result<Option<PathBuf>, String> {
@@ -9,6 +9,23 @@ pub(crate) fn pick_folder(app: &AppHandle, title: &str) -> Result<Option<PathBuf
         .blocking_pick_folder()
         .map(|path| path.into_path().map_err(|error| error.to_string()))
         .transpose()
+}
+
+pub(crate) fn pick_files(
+    app: &AppHandle,
+    title: &str,
+    parent: Option<&WebviewWindow>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut dialog = app.dialog().file().set_title(title);
+    if let Some(parent) = parent {
+        dialog = dialog.set_parent(parent);
+    }
+    dialog
+        .blocking_pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| path.into_path().map_err(|error| error.to_string()))
+        .collect()
 }
 
 pub(crate) async fn confirm_dialog(

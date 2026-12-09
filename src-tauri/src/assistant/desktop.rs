@@ -5,7 +5,10 @@ use super::{
     document_collection,
     memory::desktop as memory,
     permissions::{ApprovalDecision, PermissionRequest},
-    session::{KeyStatus, PermissionSnapshot, Session, Snapshot},
+    session::{
+        ConversationTarget, DraftSelection, KeyStatus, PermissionSnapshot, Presentation, Session,
+        SharedDraft, Snapshot, Submission, TargetKind,
+    },
     skills::{desktop as skill_desktop, SkillRegistry, TurnSkills},
     tools,
     trace::TraceStatus,
@@ -13,10 +16,15 @@ use super::{
 };
 use crate::{
     model::{ChatClient, ChatMessage, Provider, ToolCall},
+    notifications::{
+        notify_pending_request, RequestNotificationKind, RequestNotificationPolicy,
+        RequestNotificationTarget,
+    },
+    pet,
     platform::{
         clipboard,
-        dialogs::{confirm_dialog, pick_folder},
-        show_window_in_front,
+        dialogs::{confirm_dialog, pick_files, pick_folder},
+        on_main_thread, show_window_in_front,
     },
     settings::{
         model_preferences,
@@ -29,15 +37,19 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tauri::{
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
     WindowEvent,
 };
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const WINDOW: &str = "assistant";
 const STATE_EVENT: &str = "deskmon-assistant-state";
+const HANDOFF_EVENT: &str = "deskmon-assistant-presentation-request";
+const RESUME_EVENT: &str = "deskmon-assistant-presentation-resume";
 
 #[tauri::command]
 pub(crate) fn assistant_copy_reply_code(window: WebviewWindow, text: String) -> Result<(), String> {
@@ -46,44 +58,347 @@ pub(crate) fn assistant_copy_reply_code(window: WebviewWindow, text: String) -> 
 }
 
 pub(crate) struct Assistant {
-    state: Mutex<Session>,
+    state: Mutex<DesktopState>,
     key_access: Mutex<()>,
     trace_access: Mutex<()>,
+    presentation_access: AsyncMutex<()>,
+    handoff: Mutex<Handoff>,
+}
+
+struct DesktopState {
+    session: Session,
+    request_notifications: RequestNotificationPolicy,
 }
 
 impl Assistant {
     pub(crate) fn new(document_collection_enabled: bool) -> Self {
         Self {
-            state: Mutex::new(Session::new(document_collection_enabled)),
+            state: Mutex::new(DesktopState {
+                session: Session::new(document_collection_enabled),
+                request_notifications: RequestNotificationPolicy::default(),
+            }),
             key_access: Mutex::default(),
             trace_access: Mutex::default(),
+            presentation_access: AsyncMutex::default(),
+            handoff: Mutex::default(),
         }
     }
 }
 
-pub(crate) fn open_window(app: AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(WINDOW) {
-        return show_window_in_front(&window);
+#[derive(Default)]
+struct Handoff {
+    pet_ready: bool,
+    full_ready: bool,
+    next_id: u64,
+    awaiting: Option<(u64, Presentation, oneshot::Sender<bool>)>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HandoffRequest {
+    id: u64,
+    presentation_revision: u64,
+    presentation: Presentation,
+}
+
+fn window_presentation(label: &str) -> Result<Presentation, String> {
+    match label {
+        WINDOW => Ok(Presentation::Full),
+        pet::WINDOW => Ok(Presentation::Pet),
+        _ => Err("此窗口无法调用该功能".into()),
     }
-    let window =
-        WebviewWindowBuilder::new(&app, WINDOW, WebviewUrl::App("index.html#assistant".into()))
-            .title("AI 对话")
-            .inner_size(820.0, 700.0)
-            .min_inner_size(560.0, 480.0)
-            .center()
-            .resizable(true)
-            .build()
-            .map_err(|err| err.to_string())?;
-    show_window_in_front(&window)
+}
+
+fn presentation_label(presentation: Presentation) -> Option<&'static str> {
+    match presentation {
+        Presentation::Closed => None,
+        Presentation::Pet => Some(pet::WINDOW),
+        Presentation::Full => Some(WINDOW),
+    }
+}
+
+fn full_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        return Ok(window);
+    }
+    WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("index.html#assistant".into()))
+        .title("AI 对话")
+        .inner_size(820.0, 700.0)
+        .min_inner_size(560.0, 480.0)
+        .center()
+        .resizable(true)
+        .visible(false)
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+enum Reveal {
+    Simple(Option<ConversationTarget>),
+    Request {
+        kind: RequestKind,
+        id: u64,
+        scope: u64,
+    },
+    ExpiredRequest,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RequestKind {
+    Approval,
+    Conflict,
+}
+
+impl Reveal {
+    fn target(self, state: &Session) -> Option<ConversationTarget> {
+        let (kind, id) = match self {
+            Self::Simple(target) => return target,
+            Self::ExpiredRequest => (TargetKind::ExpiredRequest, None),
+            Self::Request { kind, id, scope } => {
+                let snapshot = state.snapshot();
+                let request = match kind {
+                    RequestKind::Approval => snapshot
+                        .approval
+                        .map(|card| (TargetKind::Approval, card.id)),
+                    RequestKind::Conflict => snapshot
+                        .attachment_conflict
+                        .map(|card| (TargetKind::Conflict, card.id)),
+                };
+                match request {
+                    Some((kind, pending_id)) if scope == snapshot.scope_id && id == pending_id => {
+                        (kind, Some(id))
+                    }
+                    _ => (TargetKind::ExpiredRequest, None),
+                }
+            }
+        };
+        Some(ConversationTarget { kind, id })
+    }
+}
+
+fn route_later(app: AppHandle, reveal: Reveal) {
+    tauri::async_runtime::spawn(async move {
+        let _ = route(&app, Presentation::Full, reveal, None, None).await;
+    });
+}
+
+pub(crate) fn open_window(app: AppHandle) -> Result<(), String> {
+    route_later(app, Reveal::Simple(None));
+    Ok(())
+}
+
+pub(crate) fn open_request(app: AppHandle, kind: RequestKind, id: u64, scope: u64) {
+    route_later(app, Reveal::Request { kind, id, scope });
+}
+
+pub(crate) fn open_stale_request(app: AppHandle) {
+    route_later(app, Reveal::ExpiredRequest);
+}
+
+pub(crate) fn open_notification_request(
+    app: AppHandle,
+    target: Option<RequestNotificationTarget>,
+) -> Result<(), String> {
+    if let Some(target) = target {
+        let kind = match target.kind {
+            RequestNotificationKind::Approval => RequestKind::Approval,
+            RequestNotificationKind::AttachmentConflict => RequestKind::Conflict,
+        };
+        open_request(app, kind, target.id, target.scope_id);
+    } else {
+        open_stale_request(app);
+    }
+    Ok(())
 }
 
 pub(crate) fn handle_window_event(window: &Window, event: &WindowEvent) {
     if window.label() == WINDOW {
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
-            let _ = window.hide();
+            let app = window.app_handle().clone();
+            let Ok(epoch) = with_state(&app, Session::presentation_revision) else {
+                return;
+            };
+            tauri::async_runtime::spawn(async move {
+                let _ = route(
+                    &app,
+                    Presentation::Closed,
+                    Reveal::Simple(None),
+                    Some(Presentation::Full),
+                    Some(epoch),
+                )
+                .await;
+            });
         }
     }
+}
+
+async fn ask_handoff(
+    app: &AppHandle,
+    current: Presentation,
+    epoch: u64,
+    next: Presentation,
+) -> Result<(), String> {
+    let Some(label) = presentation_label(current) else {
+        return Ok(());
+    };
+    let assistant = app.state::<Assistant>();
+    let (id, receiver) = {
+        let mut handoff = assistant.handoff.lock().map_err(|_| "无法切换对话界面")?;
+        let ready = match current {
+            Presentation::Pet => handoff.pet_ready,
+            Presentation::Full => handoff.full_ready,
+            Presentation::Closed => false,
+        };
+        if !ready {
+            return Ok(());
+        }
+        handoff.next_id += 1;
+        let id = handoff.next_id;
+        let (sender, receiver) = oneshot::channel();
+        handoff.awaiting = Some((id, current, sender));
+        (id, receiver)
+    };
+    let sent = app.emit_to(
+        label,
+        HANDOFF_EVENT,
+        HandoffRequest {
+            id,
+            presentation_revision: epoch,
+            presentation: next,
+        },
+    );
+    let ready = sent.is_ok()
+        && matches!(
+            tokio::time::timeout(Duration::from_secs(3), receiver).await,
+            Ok(Ok(true))
+        );
+    assistant
+        .handoff
+        .lock()
+        .map_err(|_| "无法切换对话界面")?
+        .awaiting = None;
+    if !ready {
+        let _ = app.emit_to(label, RESUME_EVENT, epoch);
+        return Err("草稿暂未交接，请重试".into());
+    }
+    Ok(())
+}
+
+async fn route(
+    app: &AppHandle,
+    next: Presentation,
+    reveal: Reveal,
+    source: Option<Presentation>,
+    expected_epoch: Option<u64>,
+) -> Result<(), String> {
+    let assistant = app.state::<Assistant>();
+    let _guard = assistant.presentation_access.lock().await;
+    let (current, epoch) = with_state(app, |state| {
+        (state.presentation(), state.presentation_revision())
+    })?;
+    if expected_epoch.is_some_and(|expected| expected != epoch)
+        || (next == Presentation::Closed && source != Some(current))
+    {
+        return Ok(());
+    }
+    if next == Presentation::Full {
+        on_main_thread(app.clone(), |app| full_window(&app)).await??;
+    }
+    if current != next {
+        ask_handoff(app, current, epoch, next).await?;
+    }
+
+    let result = on_main_thread(app.clone(), move |app| {
+        if current == Presentation::Full && next != current {
+            if let Some(window) = app.get_webview_window(WINDOW) {
+                window.hide().map_err(|error| error.to_string())?;
+            }
+        }
+        if next == Presentation::Full {
+            let window = full_window(&app)?;
+            show_window_in_front(&window)?;
+        }
+        update(&app, |state| {
+            let target = reveal.target(state);
+            state.set_presentation(next, target);
+            Ok(())
+        })
+    })
+    .await?;
+    if result.is_err() {
+        if let Some(label) = presentation_label(current) {
+            let _ = app.emit_to(label, RESUME_EVENT, epoch);
+        }
+    }
+    result
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_set_presentation(
+    window: WebviewWindow,
+    presentation: Presentation,
+    target: Option<ConversationTarget>,
+    presentation_revision: Option<u64>,
+) -> Result<(), String> {
+    let source = window_presentation(window.label())?;
+    route(
+        window.app_handle(),
+        presentation,
+        Reveal::Simple(target),
+        Some(source),
+        presentation_revision,
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) fn assistant_complete_presentation_handoff(
+    window: WebviewWindow,
+    id: u64,
+    presentation_revision: u64,
+    ready: bool,
+) -> Result<(), String> {
+    let source = window_presentation(window.label())?;
+    let app = window.app_handle();
+    if with_state(app, Session::presentation_revision)? != presentation_revision {
+        return Ok(());
+    }
+    let assistant = app.state::<Assistant>();
+    let mut handoff = assistant.handoff.lock().map_err(|_| "无法切换对话界面")?;
+    if handoff
+        .awaiting
+        .as_ref()
+        .is_some_and(|(pending, owner, _)| *pending == id && *owner == source)
+    {
+        if let Some((_, _, sender)) = handoff.awaiting.take() {
+            let _ = sender.send(ready);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn assistant_save_draft(
+    window: WebviewWindow,
+    scope_id: u64,
+    presentation_revision: u64,
+    revision: u64,
+    parts: Vec<DraftPart>,
+    selection: DraftSelection,
+) -> Result<SharedDraft, String> {
+    let owner = window_presentation(window.label())?;
+    let shared = window.app_handle().state::<Assistant>();
+    let mut state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
+    // Draft edits return their revision directly. The other view receives the
+    // draft with its next session snapshot, including the ownership transition.
+    state.session.save_draft(
+        owner,
+        scope_id,
+        presentation_revision,
+        revision,
+        parts,
+        selection,
+    )
 }
 
 #[tauri::command]
@@ -92,8 +407,9 @@ pub(crate) fn assistant_set_document_collection_enabled(
     scope_id: u64,
     enabled: bool,
 ) -> Result<(), String> {
-    require_window(&window, WINDOW)?;
+    let owner = window_presentation(window.label())?;
     update(window.app_handle(), |state| {
+        state.require_presentation(owner)?;
         if state.scope_id() != scope_id {
             return Err("对话已切换，请重试".into());
         }
@@ -149,6 +465,7 @@ pub(crate) fn assistant_resolve_approval(
 ) -> Result<(), String> {
     require_window(&window, WINDOW)?;
     update(window.app_handle(), |state| {
+        state.require_presentation(Presentation::Full)?;
         state.resolve_approval(approval_id, decision, directory.as_deref())
     })
 }
@@ -161,8 +478,16 @@ pub(crate) fn assistant_resolve_attachment_conflict(
 ) -> Result<(), String> {
     require_window(&window, WINDOW)?;
     update(window.app_handle(), |state| {
+        state.require_presentation(Presentation::Full)?;
         state.resolve_attachment_conflict(id, decision)
     })
+}
+
+pub(super) fn require_active_conversation_window(window: &WebviewWindow) -> Result<(), String> {
+    let owner = window_presentation(window.label())?;
+    with_state(window.app_handle(), |state| {
+        state.require_presentation(owner)
+    })?
 }
 
 pub(super) fn require_window(window: &WebviewWindow, label: &str) -> Result<(), String> {
@@ -175,17 +500,38 @@ pub(super) fn require_window(window: &WebviewWindow, label: &str) -> Result<(), 
 pub(super) fn with_state<T>(app: &AppHandle, f: impl FnOnce(&Session) -> T) -> Result<T, String> {
     let shared = app.state::<Assistant>();
     let state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
-    Ok(f(&state))
+    Ok(f(&state.session))
 }
 
 fn update<T>(
     app: &AppHandle,
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let (result, snapshot, grants_changed) = {
+    let (result, snapshot, grants_changed, request_notifications) = {
         let shared = app.state::<Assistant>();
         let mut state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
-        state.update(f)?
+        let (result, snapshot, grants_changed) = state.session.update(f)?;
+        let pending = [
+            snapshot
+                .approval
+                .as_ref()
+                .map(|card| (RequestNotificationKind::Approval, card.id)),
+            snapshot
+                .attachment_conflict
+                .as_ref()
+                .map(|card| (RequestNotificationKind::AttachmentConflict, card.id)),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(kind, id)| RequestNotificationTarget {
+            scope_id: snapshot.scope_id,
+            kind,
+            id,
+        });
+        let notifications = state
+            .request_notifications
+            .update(snapshot.presentation == Presentation::Closed, pending);
+        (result, snapshot, grants_changed, notifications)
     };
     if let Some(permissions) = grants_changed {
         let _ = app.emit_to(
@@ -194,7 +540,13 @@ fn update<T>(
             permissions,
         );
     }
-    let _ = app.emit_to(WINDOW, STATE_EVENT, snapshot);
+    let _ = app.emit_to(WINDOW, STATE_EVENT, &snapshot);
+    let _ = app.emit_to(pet::WINDOW, STATE_EVENT, &snapshot);
+    for target in request_notifications {
+        if let Err(error) = notify_pending_request(app, target) {
+            eprintln!("无法发送待处理请求的系统通知: {error}");
+        }
+    }
     Ok(result)
 }
 
@@ -329,10 +681,25 @@ pub(crate) async fn assistant_clear_key(window: WebviewWindow) -> Result<(), Str
 }
 
 #[tauri::command]
-pub(crate) async fn assistant_snapshot(window: WebviewWindow) -> Result<Snapshot, String> {
-    require_window(&window, WINDOW)?;
+pub(crate) async fn assistant_snapshot(
+    window: WebviewWindow,
+    load_key: Option<bool>,
+) -> Result<Snapshot, String> {
+    let owner = window_presentation(window.label())?;
     let app = window.app_handle().clone();
-    if with_state(&app, |state| state.key_status().is_none())? {
+    {
+        let assistant = app.state::<Assistant>();
+        let mut handoff = assistant
+            .handoff
+            .lock()
+            .map_err(|_| "AI 对话状态暂不可用")?;
+        match owner {
+            Presentation::Pet => handoff.pet_ready = true,
+            Presentation::Full => handoff.full_ready = true,
+            Presentation::Closed => unreachable!(),
+        }
+    }
+    if load_key.unwrap_or(true) && with_state(&app, |state| state.key_status().is_none())? {
         let provider = model_preferences(&app)?.provider()?;
         let provider_name = provider.name().to_owned();
         let access_app = app.clone();
@@ -355,7 +722,7 @@ pub(crate) async fn assistant_snapshot(window: WebviewWindow) -> Result<Snapshot
 
 #[tauri::command]
 pub(crate) fn assistant_open_settings(window: WebviewWindow) -> Result<(), String> {
-    require_window(&window, WINDOW)?;
+    require_active_conversation_window(&window)?;
     open_model_service_settings(window.app_handle().clone())
 }
 
@@ -366,6 +733,7 @@ pub(crate) async fn assistant_reset(
 ) -> Result<(), String> {
     require_window(&window, WINDOW)?;
     let app = window.app_handle();
+    let epoch = with_state(app, Session::presentation_revision)?;
     if confirm_draft
         && !confirm_dialog(
             app.clone(),
@@ -379,6 +747,10 @@ pub(crate) async fn assistant_reset(
     }
     let collection_default = document_collection::desktop::enabled_by_default(app)?;
     update(app, |state| {
+        state.require_presentation(Presentation::Full)?;
+        if state.presentation_revision() != epoch {
+            return Err("对话已切换，请重试".into());
+        }
         state.reset_chat(collection_default);
         memory::clear_pending(app);
         Ok(())
@@ -387,8 +759,9 @@ pub(crate) async fn assistant_reset(
 
 #[tauri::command]
 pub(crate) fn assistant_stop_reply(window: WebviewWindow) -> Result<(), String> {
-    require_window(&window, WINDOW)?;
+    let owner = window_presentation(window.label())?;
     update(window.app_handle(), |state| {
+        state.require_presentation(owner)?;
         state.cancel_reply();
         Ok(())
     })
@@ -403,6 +776,7 @@ pub(crate) fn assistant_compact(
     let app = window.app_handle().clone();
     let client = model_preferences(&app)?.chat_model()?;
     let job = update(&app, |state| {
+        state.require_presentation(Presentation::Full)?;
         let job = state.begin_compaction(estimated_limit.then_some(LimitReason::Estimated))?;
         job.record_start(&client);
         Ok(job)
@@ -416,13 +790,30 @@ pub(crate) fn assistant_compact(
 }
 
 #[tauri::command]
+pub(crate) async fn assistant_choose_attachments(
+    window: WebviewWindow,
+) -> Result<Vec<PathBuf>, String> {
+    require_active_conversation_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        // A macOS sheet follows the pet's small window, which can sit at the screen edge.
+        let parent = (window.label() == WINDOW).then_some(&window);
+        pick_files(window.app_handle(), "选择附件", parent)
+    })
+    .await
+    .map_err(|_| "暂时无法打开文件选择器")?
+}
+
+#[tauri::command]
 pub(crate) async fn assistant_add_attachments(
     window: WebviewWindow,
     paths: Vec<PathBuf>,
 ) -> Result<AddedAttachments, String> {
-    require_window(&window, WINDOW)?;
+    let owner = window_presentation(window.label())?;
     let app = window.app_handle().clone();
-    let scope = with_state(&app, Session::scope_id)?;
+    let (scope, epoch) = with_state(&app, |state| {
+        state.require_presentation(owner)?;
+        Ok::<_, String>((state.scope_id(), state.presentation_revision()))
+    })??;
     let supports_images = model_preferences(&app)?
         .chat_model()?
         .supports_attachment_images();
@@ -433,6 +824,10 @@ pub(crate) async fn assistant_add_attachments(
     .map_err(|_| "暂时无法检查附件")?;
     update(&app, |state| {
         require_scope(state, scope)?;
+        state.require_presentation(owner)?;
+        if state.presentation_revision() != epoch {
+            return Err("对话已切换，请重新添加附件".into());
+        }
         Ok(state.attachments.accept(preflight))
     })
 }
@@ -443,9 +838,13 @@ pub(crate) fn assistant_remove_attachment(
     id: u64,
     only_unsent: Option<bool>,
 ) -> Result<(), String> {
-    require_window(&window, WINDOW)?;
+    let owner = window_presentation(window.label())?;
     update(window.app_handle(), |state| {
-        state.attachments.remove(id, only_unsent.unwrap_or(false));
+        state.require_presentation(owner)?;
+        state.remove_attachment(
+            id,
+            owner == Presentation::Pet || only_unsent.unwrap_or(false),
+        );
         Ok(())
     })
 }
@@ -463,11 +862,15 @@ fn require_scope(state: &Session, scope: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn attachment_failure(app: &AppHandle, scope: u64, failure: DraftFailure) -> String {
+fn attachment_failure(
+    app: &AppHandle,
+    scope: u64,
+    submission: u64,
+    failure: DraftFailure,
+) -> String {
     let _ = update(app, |state| {
         require_scope(state, scope)?;
-        state.attachments.failure(&failure);
-        Ok(())
+        state.record_attachment_failure(submission, &failure)
     });
     failure.message
 }
@@ -635,8 +1038,9 @@ pub(crate) async fn assistant_check_draft(
     window: WebviewWindow,
     parts: Vec<DraftPart>,
 ) -> Result<DraftCheck, String> {
-    require_window(&window, WINDOW)?;
+    let owner = window_presentation(window.label())?;
     let app = window.app_handle();
+    with_state(app, |state| state.require_presentation(owner))??;
     let client = model_preferences(app)?.chat_model()?;
     let (context, draft, skills) = resolve_draft(app, &client, &parts).await?;
     let has_attachments = draft.has_attachments();
@@ -685,12 +1089,29 @@ pub(crate) async fn assistant_check_draft(
 #[tauri::command]
 pub(crate) async fn assistant_send(
     window: WebviewWindow,
-    parts: Vec<DraftPart>,
+    scope_id: u64,
+    presentation_revision: u64,
+    revision: u64,
 ) -> Result<Option<Usage>, String> {
-    require_window(&window, WINDOW)?;
+    let owner = window_presentation(window.label())?;
     let app = window.app_handle().clone();
-    let client = Arc::new(model_preferences(&app)?.chat_model()?);
-    let (draft_context, draft, skills) = resolve_draft(&app, &client, &parts).await?;
+    let submission = update(&app, |state| {
+        state.reserve_submission(owner, scope_id, presentation_revision, revision)
+    })?;
+    let id = submission.id;
+    let result = send_reserved_draft(&app, submission).await;
+    let _ = update(&app, |state| state.abandon_submission(id));
+    result
+}
+
+async fn send_reserved_draft(
+    app: &AppHandle,
+    submission: Submission,
+) -> Result<Option<Usage>, String> {
+    let Submission { id, parts } = submission;
+    let client = Arc::new(model_preferences(app)?.chat_model()?);
+    let (draft_context, draft, skills) = resolve_draft(app, &client, &parts).await?;
+    with_state(app, |state| state.require_submission(id))??;
     let supports_images = client.supports_attachment_images();
     let items = draft.items.clone();
     let attachment_budget = draft_context.attachment_budget;
@@ -699,13 +1120,13 @@ pub(crate) async fn assistant_send(
     })
     .await
     .map_err(|_| "暂时无法读取附件")?
-    .map_err(|failure| attachment_failure(&app, draft_context.scope, failure))?;
+    .map_err(|failure| attachment_failure(app, draft_context.scope, id, failure))?;
     if skills.has_loaded() && loaded.prompt.len() > attachment_budget {
         return Err("Skill 和消息超过本轮可用上下文，请减少引用或缩短对话".into());
     }
     let images = attachments::encode_images(&client, loaded.images)
         .await
-        .map_err(|failure| attachment_failure(&app, draft_context.scope, failure))?;
+        .map_err(|failure| attachment_failure(app, draft_context.scope, id, failure))?;
     let content_bytes = loaded.prompt.len();
     let user = if images.is_empty() {
         ChatMessage::User(loaded.prompt)
@@ -723,7 +1144,7 @@ pub(crate) async fn assistant_send(
     );
     let has_attachments = !items.is_empty();
     let (skills, memory) = prepare_additions(
-        &app,
+        app,
         &client,
         &draft_context,
         skills,
@@ -741,16 +1162,19 @@ pub(crate) async fn assistant_send(
         has_attachments,
     );
     if usage.blocked {
-        with_state(&app, |state| draft_context.require_current(state))??;
+        with_state(app, |state| {
+            state.require_submission(id)?;
+            draft_context.require_current(state)
+        })??;
         return Ok(Some(usage));
     }
-    let context = update(&app, |state| {
+    let context = update(app, |state| {
         draft_context.require_current(state)?;
         if !state.attachments.contains(&items) {
             return Err("发送期间附件已移除，请检查后重试".into());
         }
         let mut context =
-            state.begin_reply_with_draft(loaded.display, draft_context.system_prompt, parts)?;
+            state.start_submission(id, loaded.display, draft_context.system_prompt, parts)?;
         state.attachments.mark_sent(&items);
         context.skills = skills;
         context.memory = memory;
@@ -762,7 +1186,7 @@ pub(crate) async fn assistant_send(
         }
         Ok(context)
     })?;
-    tauri::async_runtime::spawn(run_reply(app, context, client, loaded.text_edits));
+    tauri::async_runtime::spawn(run_reply(app.clone(), context, client, loaded.text_edits));
     Ok(None)
 }
 

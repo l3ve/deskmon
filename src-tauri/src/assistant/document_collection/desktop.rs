@@ -3,7 +3,7 @@ use super::{
     CollectionRoot, Preferences, RetrievalMode, Runtime,
 };
 use crate::{
-    assistant::desktop::{require_window, with_state, WINDOW},
+    assistant::desktop::{require_active_conversation_window, require_window, with_state, WINDOW},
     platform::{
         dialogs::{confirm_dialog, pick_folder},
         on_main_thread,
@@ -121,7 +121,9 @@ fn start_model_install(window: WebviewWindow, action: ModelInstall) -> Result<()
 
 #[tauri::command]
 pub(crate) fn document_collection_chat_state(window: WebviewWindow) -> Result<ChatState, String> {
-    require_window(&window, WINDOW)?;
+    if window.label() != WINDOW {
+        require_active_conversation_window(&window)?;
+    }
     window.state::<Runtime>().chat_state()
 }
 

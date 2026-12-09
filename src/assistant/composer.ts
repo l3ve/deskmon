@@ -6,6 +6,7 @@ import {
   normalizeDraft,
   partLength,
   replaceDraft,
+  sameDraft,
   type DraftMention,
   type DraftPart,
   type DraftReference,
@@ -32,6 +33,8 @@ export class DraftComposer {
   readonly root = document.createElement("div");
   private readonly input = document.createElement("div");
   private readonly menu = document.createElement("div");
+  private readonly referenceSearch = document.createElement("input");
+  private explicitSelection: DraftSelection | null = null;
   private parts: DraftPart[] = [];
   private selection: DraftSelection = { start: 0, end: 0 };
   private attachments = new Map<number, Attachment>();
@@ -46,11 +49,16 @@ export class DraftComposer {
   private pendingDrops: { ids: number[]; target: DropTarget }[] = [];
   private revision = 0;
   private composing = false;
+  private compositionSequence = 0;
+  private compositionWaiters: (() => void)[] = [];
+  private editable = true;
   private reconcileAfterComposition = false;
 
   constructor(
     private readonly onChange: (previous: readonly DraftPart[]) => void,
     private readonly onSubmit: () => void,
+    private readonly onSelectionChange?: () => void,
+    private readonly referencePopup?: HTMLElement,
   ) {
     this.root.className = "assistant-editor";
     this.input.className = "assistant-input";
@@ -71,9 +79,22 @@ export class DraftComposer {
     this.menu.setAttribute("role", "listbox");
     this.menu.setAttribute("aria-label", "选择 Skill 或附件");
     this.menu.hidden = true;
-    this.root.append(this.input, this.menu);
+    this.root.append(this.input);
+    if (this.referencePopup) {
+      this.referenceSearch.type = "search";
+      this.referenceSearch.setAttribute("aria-label", "搜索 Skill 或附件");
+      this.referenceSearch.setAttribute("aria-controls", this.menu.id);
+      this.referenceSearch.placeholder = "搜索 Skill 或附件";
+      this.referenceSearch.addEventListener("input", () => this.renderMenu());
+      this.referenceSearch.addEventListener("keydown", event => this.onMentionKey(event));
+      this.referenceSearch.addEventListener("blur", () => { if (this.explicitSelection) this.closeMenu(); });
+      this.referencePopup.hidden = true;
+      this.referencePopup.append(this.referenceSearch, this.menu);
+    } else {
+      this.root.append(this.menu);
+    }
 
-    this.input.addEventListener("input", () => this.acceptInput());
+    this.input.addEventListener("input", () => { if (!this.composing && this.editable) this.acceptInput(); });
     this.input.addEventListener("keydown", event => this.onKeyDown(event));
     this.input.addEventListener("beforeinput", event => this.onBeforeInput(event));
     this.input.addEventListener("paste", event => {
@@ -81,44 +102,75 @@ export class DraftComposer {
       if (!this.composing) this.insertText(event.clipboardData?.getData("text/plain") ?? "");
     });
     this.input.addEventListener("compositionstart", () => {
+      this.compositionSequence += 1;
       this.composing = true;
       this.closeMenu();
     });
     this.input.addEventListener("compositionend", () => {
-      this.composing = false;
+      const sequence = this.compositionSequence;
+      // WebKit can dispatch the final input after compositionend.
       window.setTimeout(() => {
-        if (this.composing) return;
-        this.updateSelection();
+        if (sequence !== this.compositionSequence) return;
+        this.composing = false;
+        this.acceptInput(true);
         if (this.reconcileAfterComposition) this.reconcileReferences();
         for (const { ids, target } of this.pendingDrops.splice(0)) this.insertDropped(ids, target);
+        for (const settled of this.compositionWaiters.splice(0)) settled();
       }, 0);
     });
-    this.input.addEventListener("blur", () => this.closeMenu());
+    this.input.addEventListener("blur", () => { if (!this.explicitSelection) this.closeMenu(); });
     document.addEventListener("selectionchange", () => this.updateSelection());
   }
 
   get draft(): readonly DraftPart[] { return this.parts; }
   get version(): number { return this.revision; }
   get isComposing(): boolean { return this.composing; }
+  get currentSelection(): DraftSelection { return { ...this.selection }; }
+
+  finishComposition(): Promise<void> {
+    if (!this.composing) return Promise.resolve();
+    const settled = new Promise<void>(resolve => this.compositionWaiters.push(resolve));
+    this.input.blur();
+    return settled;
+  }
+
+  setEditable(editable: boolean): void {
+    this.editable = editable;
+    this.input.contentEditable = String(editable);
+    this.input.setAttribute("aria-readonly", String(!editable));
+    if (!editable) this.closeMenu();
+  }
 
   focus(): void {
-    if (document.activeElement === this.input) return;
+    if (!this.editable || document.activeElement === this.input) return;
     this.input.focus();
     this.restoreSelection(this.selection);
+  }
+
+  openReferencePicker(): void {
+    if (!this.referencePopup || !this.editable || this.composing) return;
+    this.updateSelection();
+    this.closeMenu();
+    this.explicitSelection = { ...this.selection };
+    this.referenceSearch.value = "";
+    this.renderMenu();
+    this.referenceSearch.focus();
   }
 
   clear(): void {
     this.pendingDrops = [];
     this.reconcileAfterComposition = false;
     this.composing = false;
+    this.compositionSequence += 1;
+    for (const settled of this.compositionWaiters.splice(0)) settled();
     this.dismissedMentionStart = null;
     this.closeMenu();
     this.write([], { start: 0, end: 0 });
   }
 
-  restoreDraft(parts: DraftPart[]): void {
+  restoreDraft(parts: DraftPart[], selection?: DraftSelection): void {
     const end = draftLength(parts);
-    this.write(parts, { start: end, end });
+    this.write(parts, selection ?? { start: end, end });
   }
 
   setAttachments(attachments: readonly Attachment[], excluded: Set<number>): void {
@@ -144,6 +196,7 @@ export class DraftComposer {
   }
 
   insertDropped(ids: number[], target: DropTarget): void {
+    if (!this.editable) return;
     if (this.composing) {
       this.pendingDrops.push({ ids, target });
       return;
@@ -156,7 +209,7 @@ export class DraftComposer {
   }
 
   insertAttachment(id: number): void {
-    if (this.composing || this.excluded.has(id) || this.attachments.get(id)?.unavailable !== false) return;
+    if (!this.editable || this.composing || this.excluded.has(id) || this.attachments.get(id)?.unavailable !== false) return;
     this.updateSelection();
     this.replace({ start: this.selection.end, end: this.selection.end }, [{ type: "attachment", id }]);
   }
@@ -192,28 +245,47 @@ export class DraftComposer {
   }
 
   private onKeyDown(event: KeyboardEvent): void {
-    if (event.target !== this.input || this.composing || event.isComposing || event.keyCode === 229) return;
-    if (!this.menu.hidden && ["ArrowDown", "ArrowUp", "Escape"].includes(event.key)) {
-      event.preventDefault();
-      if (event.key === "Escape") {
-        this.dismissedMentionStart = this.mention?.start ?? null;
-        this.closeMenu();
-      } else if (this.candidates.length) {
-        const step = event.key === "ArrowDown" ? 1 : -1;
-        this.activeIndex = (this.activeIndex + step + this.candidates.length) % this.candidates.length;
-        this.updateActiveOption(true);
-      }
-      return;
-    }
+    if (!this.editable || event.target !== this.input || this.composing || event.isComposing || event.keyCode === 229) return;
+    if (this.onMentionKey(event)) return;
     if (event.key !== "Enter" || event.metaKey || event.ctrlKey || event.altKey) return;
     event.preventDefault();
     if (event.shiftKey) this.insertText("\n");
-    else if (!this.menu.hidden && this.candidates.length) this.choose(this.candidates[this.activeIndex].reference);
     else this.onSubmit();
   }
 
+  private onMentionKey(event: KeyboardEvent): boolean {
+    if (this.menu.hidden || event.isComposing || event.keyCode === 229) return false;
+    switch (event.key) {
+      case "Escape": {
+        event.preventDefault();
+        const explicit = Boolean(this.explicitSelection);
+        if (!explicit) this.dismissedMentionStart = this.mention?.start ?? null;
+        this.closeMenu();
+        if (explicit) this.focus();
+        return true;
+      }
+      case "ArrowDown":
+      case "ArrowUp":
+        event.preventDefault();
+        if (this.candidates.length) {
+          const step = event.key === "ArrowDown" ? 1 : -1;
+          this.activeIndex = (this.activeIndex + step + this.candidates.length) % this.candidates.length;
+          this.updateActiveOption(true);
+        }
+        return true;
+      case "Enter":
+        if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey
+          || (!this.candidates.length && !this.referencePopup)) return false;
+        event.preventDefault();
+        if (this.candidates.length) this.choose(this.candidates[this.activeIndex].reference);
+        return true;
+      default:
+        return false;
+    }
+  }
+
   private onBeforeInput(event: InputEvent): void {
-    if (this.composing || event.isComposing) return;
+    if (!this.editable || this.composing || event.isComposing) return;
     if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") {
       event.preventDefault();
       this.insertText("\n");
@@ -245,6 +317,7 @@ export class DraftComposer {
   }
 
   private replace(selection: DraftSelection, insertion: readonly DraftPart[]): void {
+    if (!this.editable) return;
     const draft = replaceDraft(this.parts, selection.start, selection.end, insertion);
     const caret = selection.start + draftLength(insertion);
     this.input.focus();
@@ -317,12 +390,13 @@ export class DraftComposer {
     chip.querySelector("button")?.setAttribute("aria-label", `删除 Skill 引用 ${name}`);
   }
 
-  private acceptInput(): void {
+  private acceptInput(includeBlurred = false): void {
     this.setDraft(readDraft(this.input));
-    this.updateSelection();
+    this.updateSelection(includeBlurred);
   }
 
   private setDraft(parts: DraftPart[]): void {
+    if (sameDraft(this.parts, parts)) return;
     const previous = this.parts;
     this.parts = parts;
     this.revision += 1;
@@ -337,18 +411,23 @@ export class DraftComposer {
     return readDraft(prefix.cloneContents());
   }
 
-  private updateSelection(): void {
-    if (document.activeElement !== this.input || this.composing) return;
+  private updateSelection(includeBlurred = false): void {
+    if (this.explicitSelection) {
+      this.renderMenu();
+      return;
+    }
+    if ((!includeBlurred && document.activeElement !== this.input) || this.composing) return;
     const selection = window.getSelection();
     if (!selection?.rangeCount) return;
     const range = selection.getRangeAt(0);
     if (!this.input.contains(range.startContainer) || !this.input.contains(range.endContainer)) return;
     const start = draftLength(this.readBefore(range.startContainer, range.startOffset));
-    this.selection = {
-      start,
-      end: range.collapsed ? start : draftLength(this.readBefore(range.endContainer, range.endOffset)),
-    };
-    this.renderMenu();
+    const end = range.collapsed ? start : draftLength(this.readBefore(range.endContainer, range.endOffset));
+    if (start !== this.selection.start || end !== this.selection.end) {
+      this.selection = { start, end };
+      this.onSelectionChange?.();
+    }
+    if (this.editable && document.activeElement === this.input) this.renderMenu();
   }
 
   private restoreSelection(selection: DraftSelection): void {
@@ -381,11 +460,12 @@ export class DraftComposer {
   }
 
   private renderMenu(): void {
-    const mention = this.selection.start === this.selection.end
-      ? draftMention(this.parts, this.selection.start)
-      : null;
+    const explicit = this.explicitSelection;
+    const mention = explicit ? { ...explicit, query: this.referenceSearch.value }
+      : this.selection.start === this.selection.end ? draftMention(this.parts, this.selection.start) : null;
     if (mention?.start !== this.dismissedMentionStart) this.dismissedMentionStart = null;
-    if (!mention || mention.start === this.dismissedMentionStart || (!this.attachments.size && !this.skills.size)) {
+    if (!mention || (!explicit && mention.start === this.dismissedMentionStart)
+      || (!this.referencePopup && !this.attachments.size && !this.skills.size)) {
       this.closeMenu();
       return;
     }
@@ -398,7 +478,7 @@ export class DraftComposer {
       .filter(item => !item.unavailable && !this.excluded.has(item.id) && matches(item.name, item.path))
       .map(({ id, name, path }) => ({ reference: { type: "attachment", id }, name, path }));
     const candidates = [...skills, ...attachments];
-    const key = JSON.stringify([mention, candidates]);
+    const key = JSON.stringify([Boolean(explicit), mention, candidates]);
     if (this.mention && this.menuKey === key) return;
     this.mention = mention;
     this.candidates = candidates;
@@ -415,6 +495,10 @@ export class DraftComposer {
     this.renderGroup("Skill", skills);
     this.renderGroup("附件", attachments);
     this.menu.hidden = false;
+    if (this.referencePopup) {
+      this.referenceSearch.hidden = !explicit;
+      this.referencePopup.hidden = false;
+    }
     this.updateActiveOption(false);
   }
 
@@ -448,25 +532,32 @@ export class DraftComposer {
   }
 
   private updateActiveOption(scroll: boolean): void {
+    const input = this.explicitSelection ? this.referenceSearch : this.input;
     if (!this.candidates.length) {
-      this.input.removeAttribute("aria-activedescendant");
+      input.removeAttribute("aria-activedescendant");
       return;
     }
     for (const [index, option] of this.options.entries()) {
       option.setAttribute("aria-selected", String(index === this.activeIndex));
     }
     const active = this.options[this.activeIndex];
-    this.input.setAttribute("aria-activedescendant", active.id);
+    input.setAttribute("aria-activedescendant", active.id);
     if (scroll) active.scrollIntoView({ block: "nearest" });
   }
 
   private choose(reference: DraftReference): void {
-    if (this.mention) this.replace(this.mention, [reference]);
+    const mention = this.mention;
+    if (!mention) return;
+    this.closeMenu();
+    this.replace(mention, [reference]);
   }
 
   private closeMenu(): void {
     this.mention = null;
+    this.explicitSelection = null;
     this.menu.hidden = true;
+    if (this.referencePopup) this.referencePopup.hidden = true;
+    this.referenceSearch.removeAttribute("aria-activedescendant");
     this.input.removeAttribute("aria-activedescendant");
   }
 }

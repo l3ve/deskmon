@@ -36,6 +36,7 @@ import {
   type ReminderPresentationSession,
   type ReminderPresentationStatus,
 } from "./reminderPresentation/session";
+import { createPetConversation } from "./conversation";
 import { spriteSlimeSkin, type PetFacing, type PetMood, type PetSkin } from "./slime";
 import type { CountdownSnapshot } from "../countdown/types";
 import type { Dimensions, Point, Rect } from "../geometry";
@@ -46,6 +47,12 @@ interface DragState {
   startScreen: Point;
   offset: Point;
   active: boolean;
+  fromPet: boolean;
+  compact: boolean;
+}
+
+interface PetNotificationPayload extends ReminderPayload {
+  source?: "countdownFinished";
 }
 
 const clickThreshold = 7;
@@ -78,7 +85,7 @@ class PetController {
   private lastWindowSync = 0;
   private mood: PetMood = "idle";
   private monitors: MonitorPayload[] = [];
-  private moveInFlight = false;
+  private moveInFlight: Promise<void> | null = null;
   private pendingMoveTarget: Point | null = null;
   private persistAfterMove = false;
   private petDimensions: Dimensions = { width: 104, height: 104 };
@@ -86,6 +93,8 @@ class PetController {
   private pointerOverPet = false;
   private position: Point = { x: 0, y: 0 };
   private reminderPresentation: ReminderPresentationSession;
+  private conversation: ReturnType<typeof createPetConversation>;
+  private canvasScale = 1;
   private reminderStatus: ReminderPresentationStatus = { active: false, tone: null };
   private restMood: RestMood = "idle";
   private restUntil = 0;
@@ -117,6 +126,30 @@ class PetController {
         }
       },
     });
+    this.conversation = createPetConversation({
+      root,
+      canvas,
+      onVisibilityChanged: async (open, tracked) => {
+        this.invalidateCursorInteraction();
+        if (open) {
+          this.pendingMoveTarget = null;
+          await Promise.all([this.reminderPresentation.suspendForConversation(), this.moveInFlight]);
+          this.syncPresentationAnchor();
+        } else {
+          if (tracked) {
+            this.position = tracked.position;
+            this.petWindowDimensions = {
+              width: this.petDimensions.width * tracked.scaleFactor,
+              height: this.petDimensions.height * tracked.scaleFactor,
+            };
+            void this.syncPresentationAnchor();
+          }
+          this.reminderPresentation.resume("conversation");
+          this.restUntil = performance.now() + petCadence.dragReleaseRestMs;
+          this.pickTarget();
+        }
+      },
+    });
     this.canvas.addEventListener("pointerenter", () => {
       this.pointerOverPet = true;
       this.invalidateCursorInteraction();
@@ -130,6 +163,8 @@ class PetController {
     this.root.addEventListener("pointerup", (event) => this.onPointerUp(event));
     this.root.addEventListener("pointercancel", () => this.finishDrag());
     this.root.addEventListener("contextmenu", (event) => {
+      if (event.target !== this.canvas && !(event.target instanceof Element &&
+        event.target.closest(".reminder-presentation"))) return;
       event.preventDefault();
       this.suppressCursorInteraction(cursorInteractionCadence.menuProtectionMs);
       void invoke("show_pet_menu");
@@ -140,6 +175,7 @@ class PetController {
     this.applyBootstrap(await invoke<PetBootstrapPayload>("get_bootstrap"));
     void ensureNotificationPermission();
     this.installListeners();
+    await this.conversation.start();
     this.resizeCanvas();
     this.pickTarget();
     requestAnimationFrame((time) => this.tick(time));
@@ -151,7 +187,11 @@ class PetController {
         this.settings.movementPaused = event.payload;
       }
     });
-    void listen<ReminderPayload>("deskmon-pet-notification", (event) => {
+    void listen<PetNotificationPayload>("deskmon-pet-notification", (event) => {
+      if (event.payload.source === "countdownFinished" && this.conversation.isOpen) {
+        this.conversation.showCountdownFinished();
+        return;
+      }
       this.reminderPresentation.receive(event.payload);
     });
     void listen<CountdownSnapshot>("deskmon-countdown-changed", (event) => {
@@ -160,6 +200,7 @@ class PetController {
     });
     void listen<boolean>("deskmon-screenshot-state-changed", (event) => {
       this.screenshotActive = event.payload;
+      this.conversation.setScreenshotActive(event.payload);
       if (event.payload) {
         this.reminderPresentation.pause("screenshot");
       } else {
@@ -170,7 +211,7 @@ class PetController {
       if (this.settings) {
         this.settings.petVisible = event.payload;
       }
-      this.syncReminderAnchor();
+      this.syncPresentationAnchor();
     });
     void listen("deskmon-settings-changed", async () => {
       this.applyBootstrap(await invoke<PetBootstrapPayload>("get_bootstrap"));
@@ -187,11 +228,12 @@ class PetController {
     this.petWindowDimensions = bootstrap.petWindowDimensions;
     this.position = bootstrap.petPosition;
     this.countdown = bootstrap.countdown;
-    this.syncReminderAnchor();
+    this.syncPresentationAnchor();
   }
 
   private resizeCanvas(): void {
     const dpr = window.devicePixelRatio || 1;
+    this.canvasScale = dpr;
     this.canvas.style.width = `${this.petDimensions.width}px`;
     this.canvas.style.height = `${this.petDimensions.height}px`;
     const width = Math.max(1, Math.round(this.petDimensions.width * dpr));
@@ -205,6 +247,8 @@ class PetController {
   private tick(time: number): void {
     const dtSeconds = Math.min(0.05, (time - this.lastFrameTime) / 1000);
     this.lastFrameTime = time;
+    if (this.canvasScale !== (window.devicePixelRatio || 1)) this.resizeCanvas();
+    this.conversation.sampleCursor(time);
     this.updateMovement(time, dtSeconds);
     this.draw(time);
     requestAnimationFrame((nextTime) => this.tick(nextTime));
@@ -218,6 +262,11 @@ class PetController {
     const cursorAllowed = this.syncCursorInteractionAvailability(time);
     if (this.drag?.active) {
       this.mood = "dragged";
+      return;
+    }
+    if (this.conversation.isOpen) {
+      this.facing = this.conversation.facing;
+      this.mood = this.conversation.waiting ? "timer-waiting" : "idle";
       return;
     }
     if (this.reminderStatus.active) {
@@ -270,10 +319,10 @@ class PetController {
     this.syncWindowPosition(time);
   }
 
-  private syncReminderAnchor(): void {
+  private syncPresentationAnchor(): Promise<void> {
     const settings = this.settings;
     if (!settings) {
-      return;
+      return Promise.resolve();
     }
     const environment: ReminderPresentationEnvironment = {
       petPosition: this.position,
@@ -285,6 +334,12 @@ class PetController {
       visible: settings.petVisible,
     };
     this.reminderPresentation.anchorChanged(environment);
+    return this.conversation.anchorChanged({
+      petDimensions: environment.petDimensions,
+      alwaysOnTop: environment.alwaysOnTop,
+      visible: environment.visible,
+      legacyAnchor: this.reminderStatus.active ? this.position : undefined,
+    });
   }
 
   private coordinateScale(): number {
@@ -332,10 +387,13 @@ class PetController {
   }
 
   private requestWindowMove(point: Point, persistAfterMove = false): void {
+    if (this.conversation.isOpen) {
+      return;
+    }
     if (this.reminderStatus.active) {
       this.position = { ...point };
       this.persistAfterMove ||= persistAfterMove;
-      this.syncReminderAnchor();
+      void this.syncPresentationAnchor();
       return;
     }
     this.pendingMoveTarget = { ...point };
@@ -349,15 +407,15 @@ class PetController {
     }
     const point = this.pendingMoveTarget;
     this.pendingMoveTarget = null;
-    this.moveInFlight = true;
-    invoke<Point>("move_pet_window", { x: point.x, y: point.y })
+    this.moveInFlight = invoke<Point>("move_pet_window", { x: point.x, y: point.y })
       .then((savedPoint) => {
         if (!this.pendingMoveTarget) {
           this.position = savedPoint;
         }
       })
+      .catch(() => {})
       .finally(() => {
-        this.moveInFlight = false;
+        this.moveInFlight = null;
         if (this.pendingMoveTarget) {
           this.flushWindowMove();
         } else if (this.persistAfterMove) {
@@ -375,7 +433,7 @@ class PetController {
       screenshotActive: this.screenshotActive,
       dragActive: this.drag !== null,
       pointerOverPet: this.pointerOverPet,
-      presentationActive: this.reminderStatus.active,
+      presentationActive: this.reminderStatus.active || this.conversation.isOpen,
       suppressionActive: time < this.cursorInteractionSuppressedUntil,
     });
   }
@@ -530,7 +588,9 @@ class PetController {
   }
 
   private onPointerDown(event: PointerEvent): void {
-    if (event.button !== 0) {
+    const fromPet = event.target === this.canvas;
+    const fromReminder = event.target instanceof Element && event.target.closest(".reminder-presentation");
+    if (event.button !== 0 || this.screenshotActive || (!fromPet && !fromReminder)) {
       return;
     }
     event.preventDefault();
@@ -538,23 +598,27 @@ class PetController {
     this.root.setPointerCapture(event.pointerId);
     const dpr = window.devicePixelRatio || 1;
     const fallbackCursor = { x: event.screenX * dpr, y: event.screenY * dpr };
+    const compact = this.conversation.isOpen;
+    const canvas = this.canvas.getBoundingClientRect();
     const drag: DragState = {
       pointerId: event.pointerId,
       active: false,
-      startScreen: fallbackCursor,
-      offset: {
+      startScreen: { x: event.screenX, y: event.screenY },
+      offset: compact ? { x: event.clientX - canvas.x, y: event.clientY - canvas.y } : {
         x: fallbackCursor.x - this.position.x,
         y: fallbackCursor.y - this.position.y,
       },
+      fromPet,
+      compact,
     };
     this.drag = drag;
     this.reminderPresentation.pause("drag");
+    if (compact) return;
     void invoke<WindowFramePayload>("get_pet_window_frame")
       .then((frame) => {
         if (this.drag !== drag || drag.active) {
           return;
         }
-        drag.startScreen = frame.cursor;
         drag.offset = {
           x: frame.cursor.x - this.position.x,
           y: frame.cursor.y - this.position.y,
@@ -571,11 +635,16 @@ class PetController {
     }
     const dpr = window.devicePixelRatio || 1;
     const screen = { x: event.screenX * dpr, y: event.screenY * dpr };
-    if (!this.drag.active && distance(screen, this.drag.startScreen) > clickThreshold * dpr) {
+    if (!this.drag.active && distance({ x: event.screenX, y: event.screenY }, this.drag.startScreen) > clickThreshold) {
       this.drag.active = true;
       this.mood = "dragged";
+      if (this.drag.compact) this.conversation.setDragging(true);
     }
     if (this.drag.active) {
+      if (this.drag.compact) {
+        void this.conversation.moveDrag(this.drag.offset, false);
+        return;
+      }
       const next = {
         x: screen.x - this.drag.offset.x,
         y: screen.y - this.drag.offset.y,
@@ -591,17 +660,21 @@ class PetController {
     if (!this.drag || this.drag.pointerId !== event.pointerId) {
       return;
     }
-    const { active } = this.drag;
+    const drag = this.drag;
+    const { active, fromPet } = drag;
     const finalPosition = { ...this.position };
-    this.finishDrag();
+    this.finishDrag(active && drag.compact);
     if (active) {
-      this.requestWindowMove(finalPosition, true);
+      if (drag.compact) void this.conversation.moveDrag(drag.offset, true);
+      else this.requestWindowMove(finalPosition, true);
       this.restUntil = performance.now() + petCadence.dragReleaseRestMs;
       this.pickTarget();
+    } else if (fromPet) {
+      void this.conversation.toggle();
     }
   }
 
-  private finishDrag(): void {
+  private finishDrag(releasingCompactDrag = false): void {
     if (this.drag) {
       try {
         this.root.releasePointerCapture(this.drag.pointerId);
@@ -610,6 +683,7 @@ class PetController {
       }
     }
     this.drag = null;
+    if (!releasingCompactDrag) this.conversation.setDragging(false);
     this.reminderPresentation.resume("drag");
   }
 

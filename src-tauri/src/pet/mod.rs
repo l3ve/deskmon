@@ -1,8 +1,9 @@
+pub(crate) mod conversation_desktop;
 pub(crate) mod geometry;
 
 use crate::{
     countdown::{self, CountdownSnapshot},
-    platform::now_ms,
+    platform::{now_ms, on_main_thread},
     settings::PreferencesState,
 };
 use geometry::{
@@ -86,6 +87,7 @@ impl Default for PetPreferences {
 #[derive(Default)]
 pub(crate) struct PetDesktop {
     last_position_saved_at_ms: Mutex<u64>,
+    conversation_hit_testing: Mutex<Option<bool>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -153,6 +155,7 @@ pub(crate) fn apply_preferences(
             .set_always_on_top(preferences.always_on_top)
             .map_err(|error| error.to_string())?;
         resize_and_place_pet_window(app, layout.pet_position, layout.pet_dimensions)?;
+        publish_window_reset(app, preferences.pet_visible);
     }
     Ok(())
 }
@@ -255,7 +258,7 @@ pub(crate) fn move_pet_window(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn set_pet_temporary_presentation(
+pub(crate) async fn set_pet_temporary_presentation(
     app: AppHandle,
     x: f64,
     y: f64,
@@ -264,32 +267,80 @@ pub(crate) fn set_pet_temporary_presentation(
     always_on_top: bool,
     visible: bool,
     ignore_cursor_events: Option<bool>,
-) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(WINDOW) {
-        window
-            .set_size(Size::Logical(LogicalSize::new(width, height)))
-            .map_err(|err| err.to_string())?;
-        window
-            .set_position(Position::Physical(PhysicalPosition::new(
-                x.round() as i32,
-                y.round() as i32,
-            )))
-            .map_err(|err| err.to_string())?;
-        window
-            .set_always_on_top(always_on_top)
-            .map_err(|err| err.to_string())?;
-        if let Some(ignore_cursor_events) = ignore_cursor_events {
+    focusable: Option<bool>,
+    focus: Option<bool>,
+    anchor: Option<Point>,
+    logical_position: Option<bool>,
+) -> Result<Option<conversation_desktop::TrackedPosition>, String> {
+    let compact = logical_position == Some(true);
+    let apply = move |app: AppHandle| {
+        let mut tracked = None;
+        if let Some(window) = app.get_webview_window(WINDOW) {
+            let relinquish_focus =
+                focusable == Some(false) && window.is_focused().map_err(|err| err.to_string())?;
             window
-                .set_ignore_cursor_events(ignore_cursor_events)
+                .set_size(Size::Logical(LogicalSize::new(width, height)))
                 .map_err(|err| err.to_string())?;
+            if compact {
+                let pet = app
+                    .state::<PreferencesState>()
+                    .read_pet(|settings| settings.pet_size.logical_dimensions())?;
+                tracked =
+                    conversation_desktop::project_position(&window, Point { x, y }, anchor, pet)?;
+            } else {
+                window
+                    .set_position(Position::Physical(PhysicalPosition::new(
+                        x.round() as i32,
+                        y.round() as i32,
+                    )))
+                    .map_err(|err| err.to_string())?;
+            }
+            window
+                .set_always_on_top(always_on_top)
+                .map_err(|err| err.to_string())?;
+            if let Some(ignore_cursor_events) = ignore_cursor_events {
+                window
+                    .set_ignore_cursor_events(ignore_cursor_events)
+                    .map_err(|err| err.to_string())?;
+            }
+            if let Some(focusable) = focusable {
+                let desktop = app.state::<PetDesktop>();
+                let mut hit_testing = desktop
+                    .conversation_hit_testing
+                    .lock()
+                    .map_err(|_| "pet hit testing lock poisoned")?;
+                if focusable != hit_testing.is_some() {
+                    window
+                        .set_focusable(focusable)
+                        .map_err(|err| err.to_string())?;
+                    *hit_testing = focusable.then_some(false);
+                }
+            }
+            if relinquish_focus {
+                window.hide().map_err(|err| err.to_string())?;
+            }
+            if visible {
+                if !window.is_visible().map_err(|err| err.to_string())? {
+                    window.show().map_err(|err| err.to_string())?;
+                }
+                if focus == Some(true) {
+                    window.set_focus().map_err(|err| err.to_string())?;
+                }
+            } else {
+                window.hide().map_err(|err| err.to_string())?;
+            }
         }
-        if visible {
-            window.show().map_err(|err| err.to_string())?;
-        } else {
-            window.hide().map_err(|err| err.to_string())?;
+        if let Some(position) = tracked.as_ref().map(|tracked| tracked.position) {
+            app.state::<PreferencesState>()
+                .track_pet_position(position)?;
         }
+        Ok(tracked)
+    };
+    if compact {
+        on_main_thread(app, apply).await?
+    } else {
+        apply(app)
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -345,7 +396,15 @@ pub(crate) fn set_visible(app: &AppHandle, visible: bool) -> Result<(), String> 
             window.hide().map_err(|err| err.to_string())?;
         }
     }
-    publish_visibility(app, visible)
+    let result = publish_visibility(app, visible);
+    publish_window_reset(app, visible);
+    result
+}
+
+fn publish_window_reset(app: &AppHandle, visible: bool) {
+    if let Err(error) = conversation_desktop::publish_window_reset(app, visible) {
+        eprintln!("could not notify the pet of the new window position: {error}");
+    }
 }
 
 fn publish_visibility(app: &AppHandle, visible: bool) -> Result<(), String> {
@@ -384,6 +443,7 @@ pub(crate) fn relocate(app: &AppHandle) -> Result<(), String> {
         window.show().map_err(|err| err.to_string())?;
     }
     publish_visibility(app, true)?;
+    publish_window_reset(app, true);
     app.emit("deskmon-settings-changed", ())
         .map_err(|error| error.to_string())
 }
@@ -408,6 +468,7 @@ pub(crate) fn create_window(app: &tauri::App) -> Result<(), String> {
         .visible_on_all_workspaces(true)
         .shadow(false)
         .focused(false)
+        .focusable(false)
         .accept_first_mouse(true)
         .build()
         .map_err(|err| err.to_string())?;

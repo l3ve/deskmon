@@ -1,6 +1,6 @@
 use super::{inspect_directory, SkillEntry, SkillRegistry};
 use crate::{
-    assistant::desktop::{require_window, WINDOW},
+    assistant::desktop::{require_active_conversation_window, require_window, WINDOW},
     platform::dialogs::pick_folder,
     settings::{window::WINDOW as SETTINGS_WINDOW, PreferencesState},
 };
@@ -19,8 +19,8 @@ pub(in crate::assistant) fn registry(app: &AppHandle) -> Result<SkillRegistry, S
 pub(crate) async fn assistant_list_skills(
     window: WebviewWindow,
 ) -> Result<Vec<SkillEntry>, String> {
-    if window.label() != SETTINGS_WINDOW {
-        require_window(&window, WINDOW)?;
+    if !matches!(window.label(), SETTINGS_WINDOW | WINDOW) {
+        require_active_conversation_window(&window)?;
     }
     let entries = registry(window.app_handle())?;
     tauri::async_runtime::spawn_blocking(move || entries.list())

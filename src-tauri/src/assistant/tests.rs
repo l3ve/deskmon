@@ -211,6 +211,7 @@ async fn an_unknown_window_provider_can_reject_and_restore_the_original_structur
     let rejected = state.rejected_draft.as_ref().unwrap();
     assert_eq!(rejected.id, turn_id);
     assert!(rejected.parts == parts);
+    assert!(state.snapshot().draft.parts == parts);
     assert_eq!(state.messages.len(), 2);
     assert_eq!(state.history_messages().count(), 2);
     server.join().unwrap();
@@ -3038,4 +3039,179 @@ async fn skill_catalog_and_latest_selected_bodies_follow_the_model_turn_boundary
         snapshot["messages"][1]["usedSkills"],
         json!(["report", "style"])
     );
+}
+
+#[tokio::test]
+async fn changing_views_keeps_one_submitted_turn_and_the_next_structured_draft() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, body) = recv_request(&listener);
+        assert_eq!(body["messages"][1]["content"], "第一问");
+        reply(socket, json!({"content":"第一答"}), "stop");
+    });
+
+    let mut state = Session::default();
+    state.set_presentation(Presentation::Pet, None);
+    let pet_epoch = state.presentation_revision();
+    let original = vec![DraftPart::Text {
+        text: "第一问".into(),
+    }];
+    let saved = state
+        .save_draft(
+            Presentation::Pet,
+            0,
+            pet_epoch,
+            0,
+            original,
+            DraftSelection { start: 2, end: 3 },
+        )
+        .unwrap();
+    let submission = state
+        .reserve_submission(Presentation::Pet, 0, pet_epoch, saved.revision)
+        .unwrap();
+    assert!(state
+        .reserve_submission(Presentation::Pet, 0, pet_epoch, saved.revision)
+        .is_err());
+
+    state.set_presentation(Presentation::Full, None);
+    let full_epoch = state.presentation_revision();
+    let next = vec![
+        DraftPart::Text {
+            text: "追问🎨".into(),
+        },
+        DraftPart::Skill {
+            id: "example-skill".into(),
+        },
+    ];
+    state
+        .save_draft(
+            Presentation::Full,
+            0,
+            full_epoch,
+            saved.revision,
+            next.clone(),
+            DraftSelection { start: 2, end: 5 },
+        )
+        .unwrap();
+    assert!(state
+        .save_draft(
+            Presentation::Pet,
+            0,
+            pet_epoch,
+            saved.revision,
+            Vec::new(),
+            DraftSelection { start: 0, end: 0 }
+        )
+        .is_err());
+
+    let turn = state
+        .start_submission(
+            submission.id,
+            "第一问".into(),
+            "提示".into(),
+            submission.parts,
+        )
+        .unwrap();
+    state.set_presentation(Presentation::Closed, None);
+    let turn_id = turn.id;
+    let result = complete_turn(&client, "sk-test", turn, |text| {
+        state.append_reply(turn_id, text).unwrap()
+    })
+    .await;
+    state.finish_reply(turn_id, result).unwrap();
+    server.join().unwrap();
+    state.set_presentation(Presentation::Pet, None);
+
+    let snapshot = state.snapshot();
+    assert_eq!(snapshot.messages.len(), 2);
+    assert_eq!(snapshot.messages[1].text, "第一答");
+    assert!(snapshot.draft.parts == next);
+    assert_eq!(
+        snapshot.draft.selection,
+        DraftSelection { start: 2, end: 5 }
+    );
+    assert!(state
+        .reserve_submission(Presentation::Pet, 0, pet_epoch, snapshot.draft.revision)
+        .is_err());
+}
+
+#[test]
+fn a_failed_attachment_read_preserves_other_draft_content_after_both_views_close() {
+    for sent in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("notes.txt");
+        std::fs::write(&path, "file body").unwrap();
+        let mut session = Session::default();
+        let item = session
+            .attachments
+            .add(vec![path.clone()], true)
+            .attachments
+            .remove(0);
+        if sent {
+            session.attachments.mark_sent(std::slice::from_ref(&item));
+        }
+        session.set_presentation(Presentation::Pet, None);
+        let epoch = session.presentation_revision();
+        let reference = DraftPart::Attachment { id: item.id };
+        let saved = session
+            .save_draft(
+                Presentation::Pet,
+                0,
+                epoch,
+                0,
+                vec![reference.clone()],
+                DraftSelection { start: 1, end: 1 },
+            )
+            .unwrap();
+        let submission = session
+            .reserve_submission(Presentation::Pet, 0, epoch, saved.revision)
+            .unwrap();
+        let pending = session.attachments.resolve(submission.parts).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let Err(failure) = pending.load(true, 64_000) else {
+            panic!("the deleted attachment must fail before the model request");
+        };
+        let next_text = DraftPart::Text {
+            text: "之后".into(),
+        };
+        session
+            .save_draft(
+                Presentation::Pet,
+                0,
+                epoch,
+                saved.revision,
+                vec![reference.clone(), next_text.clone()],
+                DraftSelection { start: 1, end: 3 },
+            )
+            .unwrap();
+        session.set_presentation(Presentation::Closed, None);
+        session
+            .record_attachment_failure(submission.id, &failure)
+            .unwrap();
+        session.abandon_submission(submission.id).unwrap();
+
+        let snapshot = serde_json::to_value(session.snapshot()).unwrap();
+        assert!(snapshot["error"].as_str().unwrap().contains("notes.txt"));
+        if sent {
+            assert_eq!(snapshot["draft"]["parts"], json!([reference, next_text]));
+            assert_eq!(
+                snapshot["draft"]["selection"],
+                json!({"start": 1, "end": 3})
+            );
+            assert_eq!(snapshot["attachments"][0]["unavailable"], true);
+        } else {
+            assert_eq!(snapshot["draft"]["parts"], json!([next_text]));
+            assert_eq!(
+                snapshot["draft"]["selection"],
+                json!({"start": 0, "end": 2})
+            );
+            assert_eq!(snapshot["attachments"], json!([]));
+        }
+    }
 }

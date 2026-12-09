@@ -19,7 +19,7 @@ pub fn run_cli_if_requested() -> Option<i32> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
@@ -69,6 +69,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             assistant::desktop::assistant_snapshot,
+            assistant::desktop::assistant_set_presentation,
+            assistant::desktop::assistant_complete_presentation_handoff,
+            assistant::desktop::assistant_save_draft,
             assistant::desktop::assistant_set_document_collection_enabled,
             assistant::document_collection::desktop::document_collection_chat_state,
             assistant::document_collection::desktop::document_collection_status,
@@ -93,6 +96,7 @@ pub fn run() {
             assistant::skills::desktop::assistant_set_skill_enabled,
             assistant::skills::desktop::assistant_remove_skill,
             assistant::skills::desktop::assistant_open_skill_folder,
+            assistant::desktop::assistant_choose_attachments,
             assistant::desktop::assistant_add_attachments,
             assistant::desktop::assistant_remove_attachment,
             assistant::desktop::assistant_check_draft,
@@ -115,6 +119,7 @@ pub fn run() {
             pet::get_bootstrap,
             app_preferences::get_desktop_snapshot,
             pet::get_pet_window_frame,
+            pet::conversation_desktop::get_pet_conversation_frame,
             pet::move_pet_window,
             pet::set_pet_temporary_presentation,
             pet::persist_pet_position,
@@ -142,6 +147,13 @@ pub fn run() {
             remember::desktop::remember_use_chain,
             remember::desktop::remember_chain_values
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+    if let Err(error) = notifications::init_pending_request_notifications(
+        app.handle(),
+        assistant::desktop::open_notification_request,
+    ) {
+        eprintln!("无法初始化待处理请求的系统通知: {error}");
+    }
+    app.run(|_, _| {});
 }

@@ -1,0 +1,57 @@
+.pet-conversation-references {
+  pointer-events: auto;
+  min-width: 0;
+  padding: 4px;
+  border: 1px solid var(--assistant-border);
+  border-radius: 8px;
+  background: var(--assistant-panel);
+  box-shadow: 0 3px 9px #4e3c7625;
+}
+
+.pet-conversation-references input {
+  width: 100%;
+  margin-bottom: 3px;
+  padding: 5px 7px;
+  border: 1px solid var(--assistant-border);
+  border-radius: 5px;
+  color: var(--assistant-text);
+  background: var(--assistant-panel);
+  font: inherit;
+}
+
+.pet-conversation-references .assistant-mention-menu {
+  position: static;
+  max-height: 140px;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+}
+
+.pet-conversation-bar.is-dropping {
+  border-color: var(--assistant-accent);
+  background: var(--assistant-tint);
+}
+
+.pet-conversation-collection[aria-pressed="true"]::before {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border: 1px solid var(--assistant-panel);
+  border-radius: 50%;
+  background: var(--assistant-accent);
+  content: "";
+}
+
+.pet-conversation[data-popovers="above"] .pet-conversation-reply {
+  order: -2;
+}
+
+.pet-conversation[data-popovers="above"] .pet-conversation-popover {
+  order: -1;
+}
+
+.pet-conversation-feedback {
+  white-space: pre-line;
+}
