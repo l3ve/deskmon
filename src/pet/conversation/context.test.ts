@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Attachment } from "../../assistant/attachments";
 import type { ConversationSnapshot, SharedDraft } from "../../assistant/conversation";
 import { createPetConversation } from ".";
@@ -12,6 +12,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ onDragDropEvent: nativeDrop }) }));
 
 const ipc = vi.mocked(invoke);
+let cleanup: (() => Promise<void>) | undefined;
 
 async function mount() {
   const listeners = new Map<string, (payload: unknown) => void>();
@@ -53,8 +54,8 @@ async function mount() {
       case "assistant_save_draft":
         snapshot = { ...snapshot, draft: { ...args as unknown as SharedDraft, revision: snapshot.draft.revision + 1 } };
         return snapshot.draft;
-      case "get_pet_window_frame":
-        return { windowFocused: true };
+      case "get_pet_conversation_frame":
+        return { position: { x: 200, y: 200 }, cursor: { x: 200, y: 200 }, windowFocused: true };
       case "assistant_list_skills":
         return [];
     }
@@ -64,16 +65,16 @@ async function mount() {
   const input = root.querySelector<HTMLElement>('[role="textbox"]')!;
   input.setAttribute("contenteditable", "true");
   await conversation.anchorChanged({
-    petPosition: { x: 200, y: 200 },
     petDimensions: { width: 104, height: 104 },
-    petWindowDimensions: { width: 104, height: 104 },
-    monitors: [],
-    fallbackArea: { x: 0, y: 0, width: 1200, height: 800 },
     alwaysOnTop: true,
     visible: true,
   });
   await conversation.start();
   await conversation.toggle();
+  cleanup = async () => {
+    if (conversation.isOpen) await conversation.toggle();
+    await vi.waitFor(() => expect(conversation.isOpen).toBe(false));
+  };
   return { canvas, conversation, handle, input, listeners, publish, root };
 }
 
@@ -86,6 +87,11 @@ describe("桌宠对话的输入上下文", () => {
     document.body.replaceChildren();
     ipc.mockReset();
     nativeDrop.mockReset();
+  });
+
+  afterEach(async () => {
+    await cleanup?.();
+    cleanup = undefined;
   });
 
   it("opens the plus menu on activation and returns focus to the input when dismissed", async () => {
@@ -120,7 +126,7 @@ describe("桌宠对话的输入上下文", () => {
     let otherApplicationActive = false;
     ipc.mockImplementation(async (command, args) => {
       if (command === "assistant_choose_attachments") return await picker as never;
-      if (command === "get_pet_window_frame") return { windowFocused: !otherApplicationActive, otherApplicationActive } as never;
+      if (command === "get_pet_conversation_frame") return { windowFocused: !otherApplicationActive, otherApplicationActive } as never;
       if (command === "assistant_add_attachments") {
         publish({ attachments: [manual] });
         return { attachments: [manual], errors: [] } as never;
@@ -196,12 +202,20 @@ describe("桌宠对话的输入上下文", () => {
   });
 
   it("adds a dropped file through the shared preflight and sends it with the session collection enabled", async () => {
-    const { handle, input, listeners, publish, root } = await mount();
+    const { conversation, handle, input, listeners, publish, root } = await mount();
     const item: Attachment = {
       id: 9, name: "补充.txt", path: "/tmp/补充.txt", kind: "text", sent: false, unavailable: false,
     };
     let collectionEnabled = false;
+    let draggingFromFinder = false;
     ipc.mockImplementation(async (command, args) => {
+      if (command === "get_pet_conversation_frame") {
+        return {
+          windowFocused: !draggingFromFinder,
+          otherApplicationActive: draggingFromFinder,
+          leftButtonDown: draggingFromFinder,
+        } as never;
+      }
       if (command === "document_collection_chat_state") {
         return { revision: 1, configured: true, availability: "updating" } as never;
       }
@@ -236,6 +250,20 @@ describe("桌宠对话的输入上下文", () => {
     shortcut.click();
     await vi.waitFor(() => expect(shortcut.getAttribute("aria-pressed")).toBe("true"));
 
+    const sampled = () => ipc.mock.calls.filter(([command, args]) =>
+      command === "get_pet_conversation_frame" && Boolean((args as { hitRegions?: object })?.hitRegions)).length;
+    await vi.waitFor(() => {
+      conversation.sampleCursor(100);
+      expect(sampled()).toBe(1);
+    });
+    draggingFromFinder = true;
+    await vi.waitFor(() => {
+      conversation.sampleCursor(200);
+      expect(sampled()).toBe(2);
+    });
+    expect(conversation.isOpen).toBe(true);
+    expect(ipc).not.toHaveBeenCalledWith("assistant_set_presentation", expect.objectContaining({ presentation: "closed" }));
+
     const bar = input.parentElement!.parentElement!;
     vi.spyOn(bar, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 10, 80, 30));
     const drop = nativeDrop.mock.calls[0][0];
@@ -243,6 +271,9 @@ describe("桌宠对话的输入上下文", () => {
     expect(ipc).not.toHaveBeenCalledWith("assistant_add_attachments", expect.anything());
     drop({ payload: { type: "drop", paths: [item.path, "/tmp/忽略.txt"], position: { x: 20, y: 20 } } });
     await vi.waitFor(() => expect(input.textContent).toContain(item.name));
+    const focusRequests = ipc.mock.calls.filter(([command, args]) =>
+      command === "set_pet_temporary_presentation" && (args as { focus?: boolean })?.focus);
+    expect(focusRequests).toHaveLength(2);
     expect(root.textContent).toContain("忽略.txt 无法添加");
     key(input, "Enter");
     await vi.waitFor(() => expect(ipc).toHaveBeenCalledWith("assistant_send", expect.objectContaining({ scopeId: 1 })));

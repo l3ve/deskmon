@@ -17,6 +17,7 @@ interface ContextOptions {
   refreshSnapshot(): Promise<void>;
   isInteractive(): boolean;
   flushDraft(): Promise<unknown>;
+  focusConversation(): void;
   feedback(message: string): void;
   changed(): void;
 }
@@ -110,6 +111,9 @@ export class PetConversationContext {
 
   get hasOwnedDialog(): boolean { return this.choosingFiles; }
   get attachmentBusy(): boolean { return this.choosingFiles || this.pendingAttachments > 0; }
+  get protectsAutoCollapse(): boolean {
+    return this.attachmentBusy || this.bar.classList.contains("is-dropping");
+  }
   get addingAttachments(): boolean { return this.pendingAttachments > 0; }
   get collectionBusy(): boolean { return this.changingCollection; }
 
@@ -276,7 +280,8 @@ export class PetConversationContext {
     const overBar = this.options.isInteractive() && !this.choosingFiles && payload.type !== "leave"
       && this.containsDropPosition(payload.position);
     this.bar.classList.toggle("is-dropping", overBar && payload.type !== "drop");
-    if (snapshot && overBar && payload.type === "drop") {
+    if (snapshot && overBar && payload.type === "drop" && payload.paths.length > 0) {
+      this.options.focusConversation();
       this.addAttachments(payload.paths, snapshot, this.editor.dropTarget());
     }
   }

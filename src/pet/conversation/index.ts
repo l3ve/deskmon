@@ -135,6 +135,10 @@ class PetConversation {
       refreshSnapshot: async () => this.accept(await invoke<ConversationSnapshot>("assistant_snapshot", { loadKey: false })),
       isInteractive: () => this.isOpen && !this.screenshotActive && this.handoffEpoch === null,
       flushDraft: () => this.draft.flush(),
+      focusConversation: () => {
+        this.focusPending = true;
+        void this.project().catch(error => this.report(String(error)));
+      },
       feedback: message => this.report(message),
       changed: () => this.render(),
     });
@@ -249,7 +253,7 @@ class PetConversation {
     this.lastCursorSample = time;
     this.cursorSampleInFlight = true;
     const presentationRevision = this.snapshot?.presentationRevision;
-    const dialogWasOpen = this.context.hasOwnedDialog;
+    const focusWasProtected = this.context.protectsAutoCollapse;
     const hitRegions = [this.options.canvas, ...this.panel.querySelectorAll<HTMLElement>("[data-pet-hit-region]")]
       .filter(element => !element.hidden)
       .map(element => {
@@ -260,7 +264,8 @@ class PetConversation {
       .then(frame => {
         if (this.snapshot?.presentationRevision !== presentationRevision || !this.isOpen || this.screenshotActive) return;
         if (frame.windowFocused) this.nativeFocused = true;
-        if (this.nativeFocused && frame.otherApplicationActive && !this.dragging && !dialogWasOpen && !this.context.hasOwnedDialog) {
+        if (this.nativeFocused && frame.otherApplicationActive && !this.dragging && !frame.leftButtonDown
+          && !focusWasProtected && !this.context.protectsAutoCollapse) {
           void this.switchTo("closed");
         }
       })

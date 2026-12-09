@@ -68,6 +68,8 @@ function mockConversation(
       case "assistant_send":
         publish({ replyRunning: true, draft: { parts: [], selection: { start: 0, end: 0 }, revision: snapshot.draft.revision + 1 } });
         return null as never;
+      case "assistant_list_skills":
+        return [] as never;
       case "assistant_stop_reply":
         publish({ replyRunning: false });
         break;
