@@ -1,44 +1,50 @@
-import type { Dimensions, Point, Rect } from "../../geometry";
-import { centerOf, clamp } from "../geometry";
-import type { MonitorPayload } from "../types";
+import type { Dimensions, Rect } from "../../geometry";
+import { centerOf, clamp, distance } from "../geometry";
 
-export interface ConversationEnvironment {
-  petPosition: Point;
-  petDimensions: Dimensions;
-  petWindowDimensions: Dimensions;
-  monitors: MonitorPayload[];
-  fallbackArea: Rect;
-  alwaysOnTop: boolean;
-  visible: boolean;
+export interface ConversationMonitor {
+  frame: Rect;
+  workArea: Rect;
 }
 
 export type ConversationPlacement = "right" | "left" | "below";
 
-export function conversationWorkspace(environment: ConversationEnvironment) {
-  const center = centerOf(environment.petPosition, environment.petWindowDimensions);
-  const monitor = environment.monitors.find(({ position, size }) =>
-    center.x >= position.x && center.x < position.x + size.width &&
-    center.y >= position.y && center.y < position.y + size.height);
-  return {
-    area: monitor?.workArea ?? environment.fallbackArea,
-    scale: monitor?.scaleFactor ?? Math.max(1, environment.petWindowDimensions.width / environment.petDimensions.width),
-  };
+const fallbackWorkArea: Rect = { x: 0, y: 0, width: 1200, height: 800 };
+const gutter = 8;
+
+export function conversationWorkspace(pet: Rect, monitors: ConversationMonitor[]): Rect {
+  const center = centerOf(pet, pet);
+  const containing = monitors.find(({ frame }) =>
+    center.x >= frame.x && center.x < frame.x + frame.width &&
+    center.y >= frame.y && center.y < frame.y + frame.height);
+  if (containing) return containing.workArea;
+
+  // A pointer can be in the gap between staggered displays when a drag ends.
+  const distanceToFrame = (frame: Rect) => distance(center, {
+    x: clamp(center.x, frame.x, frame.x + frame.width),
+    y: clamp(center.y, frame.y, frame.y + frame.height),
+  });
+  return monitors.reduce<ConversationMonitor | null>((nearest, monitor) =>
+    !nearest || distanceToFrame(monitor.frame) < distanceToFrame(nearest.frame) ? monitor : nearest,
+  null)?.workArea ?? fallbackWorkArea;
 }
 
 export function conversationLayout(
-  environment: ConversationEnvironment,
-  measured: Dimensions,
+  pet: Rect,
+  area: Rect,
+  { width, height }: Dimensions,
   composerCenter: number,
-  locked?: ConversationPlacement,
+  previous?: ReturnType<typeof arrangement>,
 ) {
-  const { area, scale } = conversationWorkspace(environment);
-  const pet = { ...environment.petPosition, width: environment.petDimensions.width * scale,
-    height: environment.petDimensions.height * scale };
+  if (previous) {
+    return arrangement(pet, {
+      x: pet.x + previous.panelOffset.x - previous.petOffset.x,
+      y: pet.y + previous.panelOffset.y - previous.petOffset.y,
+      width, height,
+    }, previous.placement);
+  }
+
   const { x: centerX, y: centerY } = centerOf(pet, pet);
-  const width = measured.width * scale;
-  const height = measured.height * scale;
-  const gap = 8 * scale;
-  const gutter = 8 * scale;
+  const gap = 8;
   const left = area.x + gutter;
   const right = area.x + area.width - gutter;
   const top = area.y + gutter;
@@ -46,25 +52,28 @@ export function conversationLayout(
   const rightX = pet.x + pet.width + gap;
   const leftEdge = pet.x - gap;
   const belowY = pet.y + pet.height + gap;
-  let placement = locked;
-  if (!placement) {
-    if (rightX + width <= right) placement = "right";
-    else if (leftEdge - width >= left) placement = "left";
-    else if (belowY + height <= bottom) placement = "below";
-    else placement = right - rightX >= leftEdge - left ? "right" : "left";
-  }
+  let placement: ConversationPlacement;
+  if (rightX + width <= right) placement = "right";
+  else if (leftEdge - width >= left) placement = "left";
+  else if (belowY + height <= bottom) placement = "below";
+  else placement = right - rightX >= leftEdge - left ? "right" : "left";
+
   const sideSpace = placement === "left" ? leftEdge - left : right - rightX;
-  const panelWidth = locked || placement === "below" ? width : Math.min(width, Math.max(scale, sideSpace));
-  const belowX = locked ? centerX - panelWidth / 2 : clamp(centerX - panelWidth / 2, left, right - panelWidth);
-  const panelX = placement === "right" ? rightX : placement === "left" ? leftEdge - panelWidth : belowX;
-  const sideY = centerY - composerCenter * scale;
-  const panelY = placement === "below" ? belowY : locked ? sideY : clamp(sideY, top, bottom - height);
-  const origin = { x: Math.min(pet.x, panelX) - gutter, y: Math.min(pet.y, panelY) - gutter };
-  const petOffset = { x: (pet.x - origin.x) / scale, y: (pet.y - origin.y) / scale };
-  const panelOffset = { x: (panelX - origin.x) / scale, y: (panelY - origin.y) / scale };
+  const panelWidth = placement === "below" ? width : Math.min(width, Math.max(1, sideSpace));
+  const belowX = clamp(centerX - panelWidth / 2, left, right - panelWidth);
+  const x = placement === "right" ? rightX : placement === "left" ? leftEdge - panelWidth : belowX;
+  const y = placement === "below" ? belowY : clamp(centerY - composerCenter, top, Math.max(top, bottom - height));
+  return arrangement(pet, { x, y, width: panelWidth, height }, placement);
+}
+
+function arrangement(pet: Rect, panel: Rect, placement: ConversationPlacement) {
+  const origin = { x: Math.min(pet.x, panel.x) - gutter, y: Math.min(pet.y, panel.y) - gutter };
   return {
-    origin, placement, petOffset, panelOffset, panelWidth: panelWidth / scale,
-    width: (Math.max(pet.x + pet.width, panelX + panelWidth) - origin.x + gutter) / scale,
-    height: (Math.max(pet.y + pet.height, panelY + height) - origin.y + gutter) / scale,
+    origin, placement,
+    petOffset: { x: pet.x - origin.x, y: pet.y - origin.y },
+    panelOffset: { x: panel.x - origin.x, y: panel.y - origin.y },
+    panelWidth: panel.width,
+    width: Math.max(pet.x + pet.width, panel.x + panel.width) - origin.x + gutter,
+    height: Math.max(pet.y + pet.height, panel.y + panel.height) - origin.y + gutter,
   };
 }

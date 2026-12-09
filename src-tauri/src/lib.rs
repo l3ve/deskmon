@@ -118,6 +118,7 @@ pub fn run() {
             pet::get_bootstrap,
             app_preferences::get_desktop_snapshot,
             pet::get_pet_window_frame,
+            pet::conversation_desktop::get_pet_conversation_frame,
             pet::move_pet_window,
             pet::set_pet_temporary_presentation,
             pet::persist_pet_position,

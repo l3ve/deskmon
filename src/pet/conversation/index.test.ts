@@ -13,7 +13,10 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 const invokeMock = vi.mocked(invoke);
 const listenMock = vi.mocked(listen);
 
-function mockConversation(position = { x: 200, y: 200 }) {
+function mockConversation(
+  position = { x: 200, y: 200 },
+  desktop?: (args: Record<string, unknown> | undefined) => unknown,
+) {
   const listeners = new Map<string, (payload: unknown) => void>();
   listenMock.mockImplementation(async (event, handler) => {
     listeners.set(event, payload => handler({ payload, id: 0, event } as never));
@@ -67,6 +70,10 @@ function mockConversation(position = { x: 200, y: 200 }) {
         break;
       case "get_pet_window_frame":
         return { windowFocused: true } as never;
+      case "get_pet_conversation_frame":
+        return (desktop?.(args as Record<string, unknown> | undefined) ?? {
+          position, cursor: position, windowFocused: true,
+        }) as never;
     }
   });
   return { listeners, publish };
@@ -83,11 +90,7 @@ async function mountConversation(position = { x: 200, y: 200 }) {
   // jsdom makes contenteditable focusable from the attribute but does not reflect the property.
   input.setAttribute("contenteditable", "true");
   await conversation.anchorChanged({
-    petPosition: position,
     petDimensions: { width: 104, height: 104 },
-    petWindowDimensions: { width: 104, height: 104 },
-    monitors: [],
-    fallbackArea: { x: 0, y: 0, width: 1200, height: 800 },
     alwaysOnTop: true,
     visible: true,
   });
@@ -108,7 +111,7 @@ describe("桌宠对话", () => {
 
     expect(document.activeElement).toBe(input);
     expect(invokeMock).toHaveBeenCalledWith("set_pet_temporary_presentation", expect.objectContaining({
-      anchor: position, focus: true,
+      x: position.x - 8, y: position.y - 8, focus: true, logicalPosition: true,
     }));
     expect(canvas.style.left).toBe("8px");
     expect(root.querySelector('[aria-label="发送"]')).toBeTruthy();
@@ -156,6 +159,51 @@ describe("桌宠对话", () => {
     await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("assistant_complete_presentation_handoff", {
       id: 1, presentationRevision: 1, ready: true,
     }));
+  });
+
+  it("moves the pet and input together from a Retina display to a 1× display, then reflows inside its Dock", async () => {
+    const monitors = [
+      { frame: { x: 0, y: 0, width: 800, height: 600 }, workArea: { x: 0, y: 24, width: 800, height: 576 } },
+      { frame: { x: 800, y: 0, width: 600, height: 600 }, workArea: { x: 800, y: 24, width: 585, height: 576 } },
+    ];
+    let cursor = { x: 280, y: 34 };
+    const { publish } = mockConversation({ x: 500, y: 20 }, () => ({
+      position: { x: 250, y: 10 }, cursor, monitors, windowFocused: true,
+    }));
+    const root = document.body.appendChild(document.createElement("div"));
+    root.setPointerCapture = vi.fn();
+    root.releasePointerCapture = vi.fn();
+    const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(0);
+    try {
+      mountPet(root);
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("assistant_snapshot", { loadKey: false }));
+      publish({ presentation: "pet", presentationRevision: 1 });
+      const panel = root.querySelector<HTMLElement>('[aria-label="桌宠对话"]')!;
+      const canvas = root.querySelector("canvas")!;
+      const fire = (target: Element, event: string) => target.dispatchEvent(new PointerEvent(event, {
+        bubbles: true, pointerId: 1, screenX: cursor.x, screenY: cursor.y, clientX: 38, clientY: 32,
+      }));
+      await vi.waitFor(() => expect(panel.dataset.placement).toBe("right"));
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(8, 8, 104, 104));
+      const panelTop = panel.style.top;
+      fire(canvas, "pointerdown");
+      cursor = { x: 950, y: 170 };
+      fire(root, "pointermove");
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_pet_temporary_presentation",
+        expect.objectContaining({ x: 912, y: 138, width: 488, logicalPosition: true })));
+      expect(panel.dataset.placement).toBe("right");
+      expect(panel.style.top).toBe(panelTop);
+
+      cursor = { x: 1374, y: 60 };
+      fire(root, "pointerup");
+      await vi.waitFor(() => expect(panel.dataset.placement).toBe("left"));
+      expect(invokeMock).toHaveBeenCalledWith("set_pet_temporary_presentation", expect.objectContaining({
+        anchor: { x: 1281, y: 36 }, x: 905, y: 28, width: 488, logicalPosition: true,
+      }));
+      expect(invokeMock).toHaveBeenCalledWith("persist_pet_position");
+    } finally {
+      frame.mockRestore();
+    }
   });
 
   it("shows one inline countdown hint while typing and resumes the ordinary reminder", async () => {
