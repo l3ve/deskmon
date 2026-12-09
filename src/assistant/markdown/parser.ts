@@ -1,34 +1,8 @@
 import type { Root, RootContent } from "mdast";
 import { common, createLowlight } from "lowlight";
-import remarkGfm from "remark-gfm";
-import remarkParse from "remark-parse";
-import { unified, type Processor } from "unified";
-import { CHART_LANGUAGE } from "./charts/data";
+import { parseMarkdownTree } from "./syntax";
 
-const parser = unified().use(remarkParse).use(remarkGfm).use(markClosedCharts).freeze();
 const highlighter = createLowlight(common);
-
-declare module "mdast" {
-  interface CodeData {
-    closedReplyChart?: true;
-  }
-}
-
-function markClosedCharts(this: Processor): void {
-  const extensions = this.data("fromMarkdownExtensions") ?? [];
-  extensions.push({
-    enter: {
-      codeFencedFence() {
-        const node = this.stack.find(node => node.type === "code");
-        // The parser has read the language when it enters a matching closing fence.
-        if (node?.type === "code" && node.lang === CHART_LANGUAGE) {
-          node.data = { ...node.data, closedReplyChart: true };
-        }
-      },
-    },
-  });
-  this.data("fromMarkdownExtensions", extensions);
-}
 
 export type HighlightedCode = ReturnType<typeof highlighter.highlight>;
 
@@ -46,7 +20,7 @@ interface CodeHighlight {
 let lastHighlights = new Map<number, CodeHighlight>();
 
 export function parseMarkdown(source: string): ParsedMarkdown {
-  const tree = parser.parse(source);
+  const tree = parseMarkdownTree(source);
   const current = new Map<number, CodeHighlight>();
   const highlights = new Map<number, HighlightedCode>();
   const visit = (node: RootContent) => {
