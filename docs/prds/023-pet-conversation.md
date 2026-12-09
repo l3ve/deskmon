@@ -1,8 +1,8 @@
 # PRD 023 · 桌宠对话
 
-- **状态** 交互已确认，待实现。
+- **状态** 实现已集成到 `codex/pet-conversation`，Apple Development 签名包已覆盖安装，部分 macOS 实机验收已完成。
 - **创建日期** 2026-12-08。
-- **规格 Issue** [Deskmon #56](https://github.com/l3ve/deskmon/issues/56)，包含拆分后的六项任务和验收方式。
+- **规格 Issue** [Deskmon #56](https://github.com/l3ve/deskmon/issues/56)，包含拆分后的六项任务和验收方式。实现见 [PR #57](https://github.com/l3ve/deskmon/pull/57)。
 - **覆盖关系** 左键点击桌宠切换对话，替代 PRD 001 的左键无操作规则。桌宠对话可见时的统一提醒排队和倒计时结束提示按本文处理。 [PRD 001](001-tauri-mac-desktop-pet.md) · [PRD 011](011-unified-pet-dialog-notifications.md)
 - **关联需求** 附件、Skill、个性记忆、上下文、富文本、工具授权和资料集沿用各自的现有需求。 [PRD 013](013-ai-file-tool-permissions.md) · [PRD 015](015-ai-conversation-attachments.md) · [PRD 016](016-ai-skills-and-bash.md) · [PRD 017](017-ai-assistant-memory.md) · [PRD 018](018-ai-context-compaction.md) · [PRD 019](019-ai-conversation-streaming-markdown.md) · [PRD 020](020-ai-web-search.md) · [PRD 021](021-ai-document-collection.md)
 
@@ -73,6 +73,11 @@
 - 区域截图和标注期间保留已显示的回复气泡和输入条，可随桌面画面被框选。由截图层独占操作，退出截图后桌宠对话保持可见，键盘焦点由下一次主动操作取得。 [PRD 008](008-screenshot-annotation-editor.md)
 
 ## 验收
+
+2026-12-09 使用 Apple Development 签名版对照以下场景验收。
+
+- **已实机验证** 点击桌宠打开输入并获得焦点，长草稿在桌宠和完整窗口之间保留，关闭完整窗口后重新打开桌宠仍可继续编辑。系统文件选择器添加的附件可从草稿移除，资料集可停用再启用。桌宠对话可见时收到的本地 CLI 提醒会在按 `Esc` 收起后呈现。
+- **仍待实机验收** 真实模型发送、流式回答及停止，附件和资料集共同参与回答，macOS 授权通知点按定位，Finder 文件拖入，混合缩放多屏，切换应用和中文输入法选词，以及倒计时结束与区域截图的现场交互。相关状态和布局逻辑已有自动化覆盖。
 
 | 场景 | 预期结果 |
 | --- | --- |
