@@ -192,4 +192,46 @@ describe("桌宠对话", () => {
       frame.mockRestore();
     }
   });
+
+  it("shows the approval type and opens its card without deciding", async () => {
+    const { root, publish } = await mountConversation();
+    publish({
+      replyRunning: true,
+      approval: {
+        id: 7, kind: "webSearch", toolName: "web_search", path: "private query",
+        oldText: null, newText: null, requiredLevel: null, directories: [],
+      },
+    });
+    const row = root.querySelector<HTMLElement>(".pet-conversation-request")!;
+    expect(row.hidden).toBe(false);
+    expect(row.textContent).toContain("网页搜索授权");
+    expect(row.textContent).not.toContain("private query");
+    expect(root.querySelector<HTMLButtonElement>(".pet-conversation-request-dot")!.hidden).toBe(true);
+
+    row.querySelector("button")!.click();
+    expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
+      presentation: "full", presentationRevision: 1, target: { kind: "approval", id: 7 },
+    });
+    expect(invokeMock.mock.calls.some(([command]) => command === "assistant_resolve_approval")).toBe(false);
+  });
+
+  it("keeps the status dot only while both views are closed and a request is pending", async () => {
+    const { root, publish } = await mountConversation();
+    const indicator = root.querySelector<HTMLButtonElement>(".pet-conversation-request-dot")!;
+    publish({ attachmentConflict: { id: 3, path: "private path", canForce: true }, replyRunning: true });
+    expect(indicator.hidden).toBe(true);
+
+    publish({ presentation: "full", presentationRevision: 2 });
+    expect(indicator.hidden).toBe(true);
+    publish({ presentation: "closed", presentationRevision: 3 });
+    expect(indicator.hidden).toBe(false);
+    indicator.click();
+    expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
+      presentation: "full", presentationRevision: 3, target: { kind: "conflict", id: 3 },
+    });
+    expect(invokeMock.mock.calls.some(([command]) => command === "assistant_resolve_attachment_conflict")).toBe(false);
+
+    publish({ attachmentConflict: null, replyRunning: false });
+    expect(indicator.hidden).toBe(true);
+  });
 });

@@ -15,6 +15,7 @@ import type { WindowFramePayload } from "../types";
 import {
   conversationLayout, conversationWorkspace, type ConversationEnvironment, type ConversationPlacement,
 } from "./layout";
+import { createPendingRequestView } from "./requests";
 
 interface PetConversationOptions {
   root: HTMLElement;
@@ -33,6 +34,7 @@ class PetConversation {
   private readonly panel = document.createElement("section");
   private readonly reply = document.createElement("section");
   private readonly replyText = document.createElement("p");
+  private readonly requests: ReturnType<typeof createPendingRequestView>;
   private readonly composerBar = document.createElement("div");
   private readonly send = document.createElement("button");
   private readonly feedback = document.createElement("div");
@@ -74,7 +76,8 @@ class PetConversation {
     this.reply.dataset.petHitRegion = "";
     this.reply.hidden = true;
     this.replyText.className = "pet-conversation-reply-text";
-    this.reply.append(this.replyText);
+    this.requests = createPendingRequestView(options.root, options.canvas, target => void this.switchTo("full", target));
+    this.reply.append(this.replyText, this.requests.row);
     this.composerBar.className = "pet-conversation-bar";
     this.composerBar.dataset.petHitRegion = "";
     this.send.type = "button";
@@ -134,6 +137,7 @@ class PetConversation {
 
   anchorChanged(environment: ConversationEnvironment): Promise<void> {
     this.environment = environment;
+    this.requests.update(this.snapshot, environment.visible);
     if (!environment.visible && this.isOpen) void this.switchTo("closed");
     return this.project();
   }
@@ -190,6 +194,7 @@ class PetConversation {
     if (current && snapshot.revision <= current.revision) return;
     if (this.handoffEpoch !== snapshot.presentationRevision) this.handoffEpoch = null;
     this.snapshot = snapshot;
+    this.requests.update(snapshot, this.environment?.visible === true);
     const attachmentKey = JSON.stringify(snapshot.attachments);
     if (attachmentKey !== this.attachmentKey) {
       this.attachmentKey = attachmentKey;
@@ -391,9 +396,10 @@ class PetConversation {
     if (!snapshot) return;
     const latest = snapshot.messages[snapshot.messages.length - 1];
     const reply = latest?.role === "assistant" ? latest : null;
-    this.reply.hidden = !reply?.text && !snapshot.replyRunning;
-    this.replyText.textContent = reply?.text || (snapshot.replyRunning ? "正在等待回复…" : "");
-    this.reply.setAttribute("aria-busy", String(snapshot.replyRunning));
+    this.reply.hidden = !reply?.text && !snapshot.replyRunning && !this.requests.hasPending;
+    const waiting = snapshot.replyRunning && !this.requests.hasPending;
+    this.replyText.textContent = reply?.text || (waiting ? "正在等待回复…" : "");
+    this.reply.setAttribute("aria-busy", String(waiting));
     const running = snapshot.replyRunning;
     const label = running ? "停止回复" : "发送";
     if (this.send.getAttribute("aria-label") !== label) {

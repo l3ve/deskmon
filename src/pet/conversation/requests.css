@@ -1,0 +1,48 @@
+.pet-conversation-request {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--assistant-text);
+  font-size: 12px;
+}
+
+.pet-conversation-request button {
+  flex: 0 0 auto;
+  padding: 4px 5px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--assistant-accent);
+  background: transparent;
+  cursor: pointer;
+}
+
+.pet-conversation-request button:is(:hover, :focus-visible) {
+  background: var(--assistant-tint);
+}
+
+.pet-conversation-request-dot {
+  position: absolute;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.pet-conversation-request-dot::before {
+  width: 9px;
+  height: 9px;
+  border: 2px solid #fbf9ff;
+  border-radius: 50%;
+  background: #7953bd;
+  box-shadow: 0 0 0 1px #58467e;
+  content: "";
+}
+
+.pet-conversation-request-dot[hidden] {
+  display: none;
+}
