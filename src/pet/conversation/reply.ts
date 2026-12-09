@@ -60,7 +60,7 @@ export class CompactReply {
     this.root.append(this.body, this.actions);
   }
 
-  update(reply: Message | null, running: boolean): void {
+  update(reply: Message | null, running: boolean, hasPendingRequest: boolean): void {
     const raw = reply?.text ?? "";
     const source = raw.slice(0, previewSourceLimit);
     if (source !== this.source) {
@@ -70,11 +70,12 @@ export class CompactReply {
     this.replyId = reply?.replyId;
     const citationCount = reply?.documentCitations?.length ?? 0;
     this.hasMore = raw.length > source.length || this.preview.rich || Boolean(reply?.webSearches?.length);
-    const body = this.preview.text || (running && !this.hasMore && !citationCount ? "正在等待回复…" : "");
+    const waiting = running && !hasPendingRequest;
+    const body = this.preview.text || (waiting && !this.hasMore && !citationCount ? "正在等待回复…" : "");
     if (this.body.textContent !== body) this.body.textContent = body;
     this.body.hidden = !body;
-    this.root.hidden = !body && !this.hasMore && !citationCount;
-    this.root.setAttribute("aria-busy", String(running));
+    this.root.hidden = !body && !this.hasMore && !citationCount && !hasPendingRequest;
+    this.root.setAttribute("aria-busy", String(waiting));
     this.citations.hidden = this.replyId === undefined || citationCount === 0;
     if (citationCount) this.citations.textContent = `资料引用 · ${citationCount}`;
     this.measureOverflow();

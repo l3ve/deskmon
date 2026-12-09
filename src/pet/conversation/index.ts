@@ -16,6 +16,7 @@ import {
   conversationLayout, conversationWorkspace, type ConversationEnvironment, type ConversationPlacement,
 } from "./layout";
 import { CompactReply } from "./reply";
+import { createPendingRequestView } from "./requests";
 
 interface PetConversationOptions {
   root: HTMLElement;
@@ -33,6 +34,7 @@ export function createPetConversation(options: PetConversationOptions): PetConve
 class PetConversation {
   private readonly panel = document.createElement("section");
   private readonly reply = new CompactReply(target => void this.switchTo("full", target));
+  private readonly requests: ReturnType<typeof createPendingRequestView>;
   private readonly composerBar = document.createElement("div");
   private readonly expandDraft = document.createElement("button");
   private readonly send = document.createElement("button");
@@ -72,6 +74,8 @@ class PetConversation {
     this.panel.className = "pet-conversation";
     this.panel.setAttribute("aria-label", "桌宠对话");
     this.panel.hidden = true;
+    this.requests = createPendingRequestView(options.root, options.canvas, target => void this.switchTo("full", target));
+    this.reply.root.append(this.requests.row);
     this.composerBar.className = "pet-conversation-bar";
     this.composerBar.dataset.petHitRegion = "";
     this.send.type = "button";
@@ -137,6 +141,7 @@ class PetConversation {
 
   anchorChanged(environment: ConversationEnvironment): Promise<void> {
     this.environment = environment;
+    this.requests.update(this.snapshot, environment.visible);
     if (!environment.visible && this.isOpen) void this.switchTo("closed");
     return this.project();
   }
@@ -193,6 +198,7 @@ class PetConversation {
     if (current && snapshot.revision <= current.revision) return;
     if (this.handoffEpoch !== snapshot.presentationRevision) this.handoffEpoch = null;
     this.snapshot = snapshot;
+    this.requests.update(snapshot, this.environment?.visible === true);
     const attachmentKey = JSON.stringify(snapshot.attachments);
     if (attachmentKey !== this.attachmentKey) {
       this.attachmentKey = attachmentKey;
@@ -405,7 +411,7 @@ class PetConversation {
     if (!snapshot) return;
     const latest = snapshot.messages[snapshot.messages.length - 1];
     const reply = latest?.role === "assistant" ? latest : null;
-    this.reply.update(reply, snapshot.replyRunning);
+    this.reply.update(reply, snapshot.replyRunning, this.requests.hasPending);
     const running = snapshot.replyRunning;
     const label = running ? "停止回复" : "发送";
     if (this.send.getAttribute("aria-label") !== label) {

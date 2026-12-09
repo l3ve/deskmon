@@ -50,6 +50,10 @@ interface DragState {
   fromPet: boolean;
 }
 
+interface PetNotificationPayload extends ReminderPayload {
+  source?: "countdownFinished";
+}
+
 const clickThreshold = 7;
 const spriteCanvasSize = 32;
 
@@ -175,7 +179,11 @@ class PetController {
         this.settings.movementPaused = event.payload;
       }
     });
-    void listen<ReminderPayload>("deskmon-pet-notification", (event) => {
+    void listen<PetNotificationPayload>("deskmon-pet-notification", (event) => {
+      if (event.payload.source === "countdownFinished" && this.conversation.isOpen) {
+        this.conversation.showCountdownFinished();
+        return;
+      }
       this.reminderPresentation.receive(event.payload);
     });
     void listen<CountdownSnapshot>("deskmon-countdown-changed", (event) => {

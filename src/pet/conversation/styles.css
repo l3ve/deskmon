@@ -38,6 +38,7 @@
   display: flex;
   flex-direction: column;
   align-self: start;
+  gap: 4px;
   min-width: 0;
   min-height: 0;
   max-width: 100%;
@@ -92,10 +93,6 @@
   flex: 0 0 auto;
   flex-wrap: wrap;
   gap: 2px 8px;
-}
-
-.pet-conversation-reply-text:not([hidden]) + .pet-conversation-reply-actions {
-  margin-top: 4px;
 }
 
 .pet-conversation-reply-actions button {
