@@ -32,6 +32,7 @@ async function mount() {
     error: null, attachments: [], documentCollectionEnabled: false, attachmentConflict: null, contextRevision: 0,
     canCompact: false, compacting: false, contextLimit: null, rejectedDraft: null,
   };
+  let handoffTarget: ConversationSnapshot["presentation"] = "closed";
   const publish = (changes: Partial<ConversationSnapshot>) => {
     snapshot = { ...snapshot, ...changes, revision: snapshot.revision + 1 };
     listeners.get("deskmon-assistant-state")?.(snapshot);
@@ -41,13 +42,16 @@ async function mount() {
       case "assistant_set_presentation": {
         const { presentation } = args as { presentation: ConversationSnapshot["presentation"] };
         if (presentation === "pet") publish({ presentation, presentationRevision: snapshot.presentationRevision + 1 });
-        else listeners.get("deskmon-assistant-presentation-request")?.({
-          id: 1, presentation, presentationRevision: snapshot.presentationRevision,
-        });
+        else {
+          handoffTarget = presentation;
+          listeners.get("deskmon-assistant-presentation-request")?.({
+            id: 1, presentation, presentationRevision: snapshot.presentationRevision,
+          });
+        }
         return;
       }
       case "assistant_complete_presentation_handoff":
-        publish({ presentation: "closed", presentationRevision: snapshot.presentationRevision + 1 });
+        if (args?.ready) publish({ presentation: handoffTarget, presentationRevision: snapshot.presentationRevision + 1 });
         return;
       case "assistant_snapshot":
         return snapshot;
@@ -92,6 +96,7 @@ describe("桌宠对话的输入上下文", () => {
   afterEach(async () => {
     await cleanup?.();
     cleanup = undefined;
+    vi.unstubAllGlobals();
   });
 
   it("opens the plus menu on activation and returns focus to the input when dismissed", async () => {
@@ -161,6 +166,89 @@ describe("桌宠对话的输入上下文", () => {
     expect(input.textContent).toBe("前后");
   });
 
+  it("hands off the draft and caret after an open file picker adds its attachment", async () => {
+    const { conversation, handle, input, publish, root } = await mount();
+    const item: Attachment = {
+      id: 7, name: "手册.txt", path: "/tmp/手册.txt", kind: "text", sent: false, unavailable: false,
+    };
+    let finishPicking!: (paths: string[]) => void;
+    const picker = new Promise<string[]>(resolve => { finishPicking = resolve; });
+    ipc.mockImplementation(async (command, args) => {
+      if (command === "assistant_choose_attachments") return await picker as never;
+      if (command === "assistant_add_attachments") {
+        publish({ attachments: [item] });
+        return { attachments: [item], errors: [] } as never;
+      }
+      return handle(command, args as Record<string, unknown>) as never;
+    });
+    input.textContent = "前后";
+    window.getSelection()!.collapse(input.firstChild, 1);
+    input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    const plus = root.querySelector<HTMLButtonElement>('[aria-label="更多输入选项"]')!;
+    plus.click();
+    (document.activeElement as HTMLButtonElement).click();
+
+    await conversation.toggle();
+    try {
+      expect(conversation.isOpen).toBe(true);
+      expect(ipc).not.toHaveBeenCalledWith("assistant_complete_presentation_handoff", expect.anything());
+      plus.click();
+      expect(plus.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      finishPicking([item.path]);
+    }
+
+    await vi.waitFor(() => expect(conversation.isOpen).toBe(false));
+    await conversation.toggle();
+    expect(input.querySelector('[aria-label="删除引用 手册.txt"]')).toBeTruthy();
+    expect(window.getSelection()?.anchorNode).toBe(input.lastChild);
+    expect(window.getSelection()?.anchorOffset).toBe(0);
+    expect(ipc).toHaveBeenCalledWith("assistant_save_draft", expect.objectContaining({
+      parts: [{ type: "text", text: "前" }, { type: "attachment", id: 7 }, { type: "text", text: "后" }],
+      selection: { start: 2, end: 2 },
+    }));
+  });
+
+  it("hands off to the full conversation after an accepted drop and ignores new drops during the switch", async () => {
+    const { conversation, handle, input, publish, root } = await mount();
+    const item: Attachment = {
+      id: 9, name: "笔记.txt", path: "/tmp/笔记.txt", kind: "text", sent: false, unavailable: false,
+    };
+    let finishAdding!: () => void;
+    const adding = new Promise<void>(resolve => { finishAdding = resolve; });
+    ipc.mockImplementation(async (command, args) => {
+      if (command === "assistant_add_attachments") {
+        await adding;
+        publish({ attachments: [item] });
+        return { attachments: [item], errors: [] } as never;
+      }
+      return handle(command, args as Record<string, unknown>) as never;
+    });
+    const bar = input.parentElement!.parentElement!;
+    vi.spyOn(bar, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 10, 80, 30));
+    const drop = (path: string) => nativeDrop.mock.calls[0][0]({
+      payload: { type: "drop", paths: [path], position: { x: 20, y: 20 } },
+    });
+    drop(item.path);
+    await vi.waitFor(() => expect(ipc).toHaveBeenCalledWith("assistant_add_attachments", { paths: [item.path] }));
+    publish({ messages: [{ role: "assistant", replyId: 1, text: "```sh\nls\n```" }] });
+    const expand = [...root.querySelectorAll("button")].find(button => button.textContent === "展开全文")!;
+    expect(expand.hidden).toBe(false);
+    expand.click();
+    drop("/tmp/too-late.txt");
+    finishAdding();
+
+    await vi.waitFor(() => expect(ipc).toHaveBeenCalledWith("assistant_complete_presentation_handoff", {
+      id: 1, presentationRevision: 1, ready: true,
+    }));
+    expect(conversation.isOpen).toBe(false);
+    expect(handle("assistant_snapshot")).toMatchObject({
+      presentation: "full",
+      draft: { parts: [{ type: "attachment", id: item.id }], selection: { start: 1, end: 1 } },
+    });
+    expect(ipc).not.toHaveBeenCalledWith("assistant_add_attachments", { paths: ["/tmp/too-late.txt"] });
+  });
+
   it("searches available references from the plus menu and from @ without sending the draft", async () => {
     const { handle, input, listeners, publish, root } = await mount();
     publish({ attachments: [
@@ -203,6 +291,7 @@ describe("桌宠对话的输入上下文", () => {
 
   it("adds a dropped file through the shared preflight and sends it with the session collection enabled", async () => {
     const { conversation, handle, input, listeners, publish, root } = await mount();
+    vi.stubGlobal("devicePixelRatio", 2);
     const item: Attachment = {
       id: 9, name: "补充.txt", path: "/tmp/补充.txt", kind: "text", sent: false, unavailable: false,
     };
@@ -267,9 +356,10 @@ describe("桌宠对话的输入上下文", () => {
     const bar = input.parentElement!.parentElement!;
     vi.spyOn(bar, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 10, 80, 30));
     const drop = nativeDrop.mock.calls[0][0];
-    drop({ payload: { type: "drop", paths: ["/tmp/ignored.txt"], position: { x: 6, y: 20 } } });
+    drop({ payload: { type: "drop", paths: ["/tmp/ignored.txt"], position: { x: 100, y: 20 } } });
+    await Promise.resolve();
     expect(ipc).not.toHaveBeenCalledWith("assistant_add_attachments", expect.anything());
-    drop({ payload: { type: "drop", paths: [item.path, "/tmp/忽略.txt"], position: { x: 20, y: 20 } } });
+    drop({ payload: { type: "drop", paths: [item.path, "/tmp/忽略.txt"], position: { x: 15, y: 20 } } });
     await vi.waitFor(() => expect(input.textContent).toContain(item.name));
     const focusRequests = ipc.mock.calls.filter(([command, args]) =>
       command === "set_pet_temporary_presentation" && (args as { focus?: boolean })?.focus);

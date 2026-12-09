@@ -3140,3 +3140,78 @@ async fn changing_views_keeps_one_submitted_turn_and_the_next_structured_draft()
         .reserve_submission(Presentation::Pet, 0, pet_epoch, snapshot.draft.revision)
         .is_err());
 }
+
+#[test]
+fn a_failed_attachment_read_preserves_other_draft_content_after_both_views_close() {
+    for sent in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("notes.txt");
+        std::fs::write(&path, "file body").unwrap();
+        let mut session = Session::default();
+        let item = session
+            .attachments
+            .add(vec![path.clone()], true)
+            .attachments
+            .remove(0);
+        if sent {
+            session.attachments.mark_sent(std::slice::from_ref(&item));
+        }
+        session.set_presentation(Presentation::Pet, None);
+        let epoch = session.presentation_revision();
+        let reference = DraftPart::Attachment { id: item.id };
+        let saved = session
+            .save_draft(
+                Presentation::Pet,
+                0,
+                epoch,
+                0,
+                vec![reference.clone()],
+                DraftSelection { start: 1, end: 1 },
+            )
+            .unwrap();
+        let submission = session
+            .reserve_submission(Presentation::Pet, 0, epoch, saved.revision)
+            .unwrap();
+        let pending = session.attachments.resolve(submission.parts).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let Err(failure) = pending.load(true, 64_000) else {
+            panic!("the deleted attachment must fail before the model request");
+        };
+        let next_text = DraftPart::Text {
+            text: "之后".into(),
+        };
+        session
+            .save_draft(
+                Presentation::Pet,
+                0,
+                epoch,
+                saved.revision,
+                vec![reference.clone(), next_text.clone()],
+                DraftSelection { start: 1, end: 3 },
+            )
+            .unwrap();
+        session.set_presentation(Presentation::Closed, None);
+        session
+            .record_attachment_failure(submission.id, &failure)
+            .unwrap();
+        session.abandon_submission(submission.id).unwrap();
+
+        let snapshot = serde_json::to_value(session.snapshot()).unwrap();
+        assert!(snapshot["error"].as_str().unwrap().contains("notes.txt"));
+        if sent {
+            assert_eq!(snapshot["draft"]["parts"], json!([reference, next_text]));
+            assert_eq!(
+                snapshot["draft"]["selection"],
+                json!({"start": 1, "end": 3})
+            );
+            assert_eq!(snapshot["attachments"][0]["unavailable"], true);
+        } else {
+            assert_eq!(snapshot["draft"]["parts"], json!([next_text]));
+            assert_eq!(
+                snapshot["draft"]["selection"],
+                json!({"start": 0, "end": 2})
+            );
+            assert_eq!(snapshot["attachments"], json!([]));
+        }
+    }
+}

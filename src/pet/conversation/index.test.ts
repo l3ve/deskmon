@@ -85,7 +85,7 @@ function mockConversation(
 }
 
 async function mountConversation(position = { x: 200, y: 200 }) {
-  const { publish } = mockConversation(position);
+  const { listeners, publish } = mockConversation(position);
   const root = document.createElement("div");
   const canvas = document.createElement("canvas");
   document.body.append(root);
@@ -102,7 +102,7 @@ async function mountConversation(position = { x: 200, y: 200 }) {
   await conversation.anchorChanged(environment);
   await conversation.start();
   await conversation.toggle();
-  return { root, canvas, input, publish, conversation, position, environment };
+  return { root, canvas, input, listeners, publish, conversation, position, environment };
 }
 
 describe("桌宠对话", () => {
@@ -121,6 +121,25 @@ describe("桌宠对话", () => {
     }));
     expect(canvas.style.left).toBe("8px");
     expect(root.querySelector('[aria-label="发送"]')).toBeTruthy();
+  });
+
+  it("rebuilds the open conversation at the relocated pet and folds there", async () => {
+    const { conversation, input, listeners, root } = await mountConversation();
+    const anchor = { x: 1020, y: 620 };
+    const panel = root.querySelector<HTMLElement>('[aria-label="桌宠对话"]')!;
+    expect(panel.dataset.placement).toBe("right");
+    listeners.get("deskmon-pet-window-reset")?.({ position: anchor, monitors: [], visible: true });
+
+    await vi.waitFor(() => expect(panel.dataset.placement).toBe("left"));
+    expect(conversation.isOpen).toBe(true);
+    expect(document.activeElement).toBe(input);
+    expect(invokeMock).toHaveBeenCalledWith("set_pet_temporary_presentation", expect.objectContaining({
+      x: anchor.x - 376, width: 488, focus: false,
+    }));
+
+    await conversation.toggle();
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("set_pet_temporary_presentation",
+      expect.objectContaining({ ...anchor, anchor, focusable: false })));
   });
 
   it("leaves the IME Enter to composition, then sends and preserves the partial reply when stopped", async () => {
@@ -146,6 +165,24 @@ describe("桌宠对话", () => {
     expect(invokeMock).toHaveBeenCalledWith("assistant_stop_reply");
     expect(root.textContent).toContain("你好，我可以");
     expect(root.querySelector('button[aria-label="发送"]')).toBeTruthy();
+  });
+
+  it("does not restore a sent draft when its last cursor move is still pending", async () => {
+    const { input, publish } = await mountConversation();
+    publish({
+      submitting: true,
+      draft: { parts: [{ type: "text", text: "已发送" }], selection: { start: 3, end: 3 }, revision: 1 },
+    });
+    window.getSelection()!.collapse(input.firstChild, 1);
+    document.dispatchEvent(new Event("selectionchange"));
+    publish({
+      submitting: false,
+      replyRunning: true,
+      draft: { parts: [], selection: { start: 0, end: 0 }, revision: 2 },
+    });
+
+    await vi.waitFor(() => expect(input.textContent).toBe(""));
+    expect(invokeMock).not.toHaveBeenCalledWith("assistant_save_draft", expect.anything());
   });
 
   it.each([

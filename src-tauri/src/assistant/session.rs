@@ -1,7 +1,7 @@
 use super::{
     approval::{ApprovalCard, ApprovalPreview, ApprovalPreviews},
     attachment_edit::{ConflictCard, ConflictDecision, Conflicts},
-    attachments::{Attachment, DraftPart, Shelf},
+    attachments::{Attachment, DraftFailure, DraftPart, Shelf},
     context::{self, Compaction, LimitReason, Summary},
     document_collection::{self, Citation},
     execution,
@@ -321,6 +321,7 @@ impl Session {
         selection: DraftSelection,
     ) -> Result<SharedDraft, String> {
         self.require_draft_owner(owner, scope, epoch, revision)?;
+        let (parts, selection) = self.with_registered_attachments(parts, selection);
         // Editor ranges count UTF-16 code units and treat a reference as one unit.
         let length = parts.iter().map(draft_part_length).sum();
         let end = selection.end.min(length);
@@ -358,23 +359,35 @@ impl Session {
             return;
         }
         self.attachments.remove(id, only_unsent);
-        if only_unsent || !self.draft.parts.iter().any(references_id) {
-            return;
+        if !only_unsent && self.draft.parts.iter().any(references_id) {
+            self.remove_missing_draft_attachments();
         }
+    }
 
-        let mut parts = Vec::new();
-        let mut selection = self.draft.selection;
+    fn remove_missing_draft_attachments(&mut self) {
+        let (parts, selection) =
+            self.with_registered_attachments(self.draft.parts.clone(), self.draft.selection);
+        self.update_draft(parts, selection);
+    }
+
+    fn with_registered_attachments(
+        &self,
+        mut parts: Vec<DraftPart>,
+        selection: DraftSelection,
+    ) -> (Vec<DraftPart>, DraftSelection) {
+        let mut remaining = selection;
         let mut offset = 0;
-        for part in &self.draft.parts {
-            if references_id(part) {
-                selection.start -= usize::from(offset < self.draft.selection.start);
-                selection.end -= usize::from(offset < self.draft.selection.end);
-            } else {
-                parts.push(part.clone());
+        parts.retain(|part| {
+            let removed =
+                matches!(part, DraftPart::Attachment { id } if !self.attachments.contains_id(*id));
+            if removed {
+                remaining.start -= usize::from(offset < selection.start);
+                remaining.end -= usize::from(offset < selection.end);
             }
             offset += draft_part_length(part);
-        }
-        self.update_draft(parts, selection);
+            !removed
+        });
+        (parts, remaining)
     }
 
     pub(super) fn reserve_submission(
@@ -404,6 +417,7 @@ impl Session {
             return Err("请输入消息".into());
         }
 
+        self.error = None;
         self.next_id += 1;
         self.pending_submission = Some((self.next_id, self.draft_content_revision));
         Ok(Submission {
@@ -417,6 +431,19 @@ impl Session {
             .filter(|(pending, _)| *pending == id)
             .map(|(_, content_revision)| content_revision)
             .ok_or_else(|| "发送已取消".into())
+    }
+
+    pub(super) fn record_attachment_failure(
+        &mut self,
+        submission: u64,
+        failure: &DraftFailure,
+    ) -> Result<(), String> {
+        self.require_submission(submission)?;
+        if self.attachments.failure(failure) {
+            self.remove_missing_draft_attachments();
+        }
+        self.error = Some(failure.message.clone());
+        Ok(())
     }
 
     pub(super) fn abandon_submission(&mut self, id: u64) -> Result<(), String> {

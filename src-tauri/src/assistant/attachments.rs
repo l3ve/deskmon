@@ -136,16 +136,22 @@ impl Shelf {
             .retain(|item| item.id != id || (only_unsent && item.sent));
     }
 
-    pub(super) fn failure(&mut self, error: &DraftFailure) {
-        let Some(id) = error.id else { return };
+    pub(super) fn contains_id(&self, id: u64) -> bool {
+        self.attachments.iter().any(|item| item.id == id)
+    }
+
+    pub(super) fn failure(&mut self, error: &DraftFailure) -> bool {
+        let Some(id) = error.id else { return false };
         let Some(item) = self.attachments.iter_mut().find(|item| item.id == id) else {
-            return;
+            return false;
         };
         if error.unavailable && item.sent {
             item.unavailable = true;
         } else if error.remove_unsent && !item.sent {
             self.remove(id, true);
+            return true;
         }
+        false
     }
 
     pub(super) fn mark_sent(&mut self, items: &[Attachment]) {

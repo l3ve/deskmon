@@ -31,7 +31,7 @@ export class PetConversationContext {
   private readonly collectionShortcut = document.createElement("button");
   private collection: DocumentCollectionChatState | null = null;
   private changingCollection = false;
-  private choosingFiles = false;
+  private filePicker: Promise<void> | null = null;
   private pendingAttachments = 0;
   private addQueue = Promise.resolve();
   private skillListRequest = 0;
@@ -89,8 +89,9 @@ export class PetConversationContext {
       this.showMenu(event.key === "ArrowUp");
     });
     this.menu.addEventListener("keydown", event => this.onMenuKey(event));
-    this.addFile.addEventListener("click", () => void this.chooseAttachments());
+    this.addFile.addEventListener("click", () => this.chooseAttachments());
     this.reference.addEventListener("click", () => {
+      if (!this.options.isInteractive()) return;
       this.dismiss(false);
       this.editor.openReferencePicker();
     });
@@ -109,8 +110,8 @@ export class PetConversationContext {
     });
   }
 
-  get hasOwnedDialog(): boolean { return this.choosingFiles; }
-  get attachmentBusy(): boolean { return this.choosingFiles || this.pendingAttachments > 0; }
+  get hasOwnedDialog(): boolean { return this.filePicker !== null; }
+  get attachmentBusy(): boolean { return this.hasOwnedDialog || this.pendingAttachments > 0; }
   get protectsAutoCollapse(): boolean {
     return this.attachmentBusy || this.bar.classList.contains("is-dropping");
   }
@@ -128,6 +129,12 @@ export class PetConversationContext {
   open(): void {
     void this.refreshSkills();
     void this.refreshCollection();
+  }
+
+  async settleAttachments(): Promise<void> {
+    this.dismiss(false);
+    await this.filePicker;
+    await this.addQueue;
   }
 
   close(): void {
@@ -255,29 +262,30 @@ export class PetConversationContext {
     }
   }
 
-  private async chooseAttachments(): Promise<void> {
-    if (!this.options.isInteractive() || this.choosingFiles) return;
+  private chooseAttachments(): void {
+    if (!this.options.isInteractive() || this.filePicker) return;
     const snapshot = this.options.snapshot();
     if (!snapshot) return;
     const target = this.editor.dropTarget();
-    this.choosingFiles = true;
+    this.filePicker = invoke<string[]>("assistant_choose_attachments")
+      .then(paths => {
+        if (this.owns(snapshot)) this.addAttachments(paths, snapshot, target);
+      })
+      .catch(error => {
+        if (this.owns(snapshot)) this.options.feedback(String(error));
+      })
+      .finally(() => {
+        this.filePicker = null;
+        this.options.changed();
+        if (this.options.isInteractive() && this.owns(snapshot)) this.editor.focus();
+      });
     this.dismiss(false);
     this.options.changed();
-    try {
-      const paths = await invoke<string[]>("assistant_choose_attachments");
-      if (this.owns(snapshot)) this.addAttachments(paths, snapshot, target);
-    } catch (error) {
-      if (this.owns(snapshot)) this.options.feedback(String(error));
-    } finally {
-      this.choosingFiles = false;
-      this.options.changed();
-      if (this.owns(snapshot)) this.editor.focus();
-    }
   }
 
   private onDragDrop(payload: DragDropEvent): void {
     const snapshot = this.options.snapshot();
-    const overBar = this.options.isInteractive() && !this.choosingFiles && payload.type !== "leave"
+    const overBar = this.options.isInteractive() && !this.hasOwnedDialog && payload.type !== "leave"
       && this.containsDropPosition(payload.position);
     this.bar.classList.toggle("is-dropping", overBar && payload.type !== "drop");
     if (snapshot && overBar && payload.type === "drop" && payload.paths.length > 0) {
@@ -288,9 +296,8 @@ export class PetConversationContext {
 
   private containsDropPosition(point: { x: number; y: number }): boolean {
     const rect = this.bar.getBoundingClientRect();
-    const scale = window.devicePixelRatio || 1;
-    const x = point.x / scale;
-    const y = point.y / scale;
+    // On macOS, Wry reports positions in WebView points, the same units as the DOM bounds.
+    const { x, y } = point;
     return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
   }
 
@@ -331,11 +338,12 @@ export class PetConversationContext {
 
   private owns(origin: ConversationSnapshot): boolean {
     const current = this.options.snapshot();
-    return this.options.isInteractive() && current?.scopeId === origin.scopeId
+    return current?.presentation === "pet" && current.scopeId === origin.scopeId
       && current.presentationRevision === origin.presentationRevision;
   }
 
   private showMenu(last = false): void {
+    if (!this.options.isInteractive()) return;
     this.menu.hidden = false;
     this.plus.setAttribute("aria-expanded", "true");
     const items = this.menuItems();

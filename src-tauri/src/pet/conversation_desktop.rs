@@ -4,15 +4,42 @@ use super::{
 };
 use crate::platform::on_main_thread;
 use serde::Serialize;
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Monitor {
     frame: Rect,
     work_area: Rect,
     #[serde(skip)]
     scale_factor: f64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowReset {
+    position: Point,
+    monitors: Vec<Monitor>,
+    visible: bool,
+}
+
+pub(super) fn publish_window_reset(app: &AppHandle, visible: bool) -> Result<(), String> {
+    let Some(window) = app.get_webview_window(WINDOW) else {
+        return Ok(());
+    };
+    // Read the actual content origin immediately after the native window moves.
+    let sample = native::sample(&window, true, None)?;
+    window
+        .emit_to(
+            WINDOW,
+            "deskmon-pet-window-reset",
+            WindowReset {
+                position: sample.position,
+                monitors: sample.monitors.unwrap_or_default(),
+                visible,
+            },
+        )
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Serialize)]

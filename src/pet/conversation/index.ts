@@ -40,6 +40,12 @@ interface TrackedPetPosition {
   scaleFactor: number;
 }
 
+interface PetWindowReset {
+  position: Point;
+  monitors: ConversationMonitor[];
+  visible: boolean;
+}
+
 interface PetConversationOptions {
   root: HTMLElement;
   canvas: HTMLCanvasElement;
@@ -66,7 +72,7 @@ class PetConversation {
   private readonly editor = new DraftComposer(
     previous => this.onDraftChanged(previous),
     () => void this.submit(),
-    () => this.draft.changed(),
+    () => this.draft.selectionChanged(),
     this.referencePopup,
   );
   private readonly context: PetConversationContext;
@@ -77,7 +83,7 @@ class PetConversation {
   private initialSnapshotLoaded = false;
   private opening: Promise<void> | null = null;
   private switching = false;
-  private handoffEpoch: number | null = null;
+  private pendingHandoff: PresentationHandoff | null = null;
   private sending = false;
   private stopping = false;
   private screenshotActive = false;
@@ -87,6 +93,7 @@ class PetConversation {
   private petPosition: Point | null = null;
   private settledPosition: Point | null = null;
   private anchorToPersist: Point | null = null;
+  private anchorVersion = 0;
   private layout: ReturnType<typeof conversationLayout> | undefined;
   private focusPending = false;
   private projectionPending = false;
@@ -133,7 +140,7 @@ class PetConversation {
     this.context = new PetConversationContext(this.panel, this.composerBar, popovers, this.editor, {
       snapshot: () => this.snapshot,
       refreshSnapshot: async () => this.accept(await invoke<ConversationSnapshot>("assistant_snapshot", { loadKey: false })),
-      isInteractive: () => this.isOpen && !this.screenshotActive && this.handoffEpoch === null,
+      isInteractive: () => this.isOpen && !this.screenshotActive && this.pendingHandoff === null,
       flushDraft: () => this.draft.flush(),
       focusConversation: () => {
         this.focusPending = true;
@@ -171,10 +178,12 @@ class PetConversation {
     await Promise.all([
       this.context.start(),
       listen<ConversationSnapshot>(CONVERSATION_STATE_EVENT, ({ payload }) => this.accept(payload)),
+      listen<PetWindowReset>("deskmon-pet-window-reset", ({ payload }) => this.resetAnchor(payload)),
       listen<PresentationHandoff>(PRESENTATION_HANDOFF_EVENT, ({ payload }) => void this.handoff(payload)),
       listen<number>(PRESENTATION_RESUME_EVENT, ({ payload }) => {
         if (this.snapshot?.presentation === "pet" && this.snapshot.presentationRevision === payload) {
-          this.handoffEpoch = null;
+          this.pendingHandoff = null;
+          this.panel.inert = false;
           this.draft.resume(payload);
           if (!this.isOpen && this.environment?.visible) void this.open().catch(error => this.report(String(error)));
         }
@@ -192,6 +201,21 @@ class PetConversation {
     this.requests.update(this.snapshot, environment.visible);
     if (!environment.visible && this.isOpen) void this.switchTo("closed");
     return this.project();
+  }
+
+  private resetAnchor({ position, monitors, visible }: PetWindowReset): void {
+    if (!this.isOpen) return;
+    this.anchorVersion += 1;
+    this.dragRequest += 1;
+    this.dragging = false;
+    this.anchorToPersist = null;
+    this.petPosition = position;
+    this.settledPosition = position;
+    this.monitors = monitors;
+    this.layout = undefined;
+    this.projectionKey = "";
+    this.nativeReady = visible;
+    if (visible) void this.project().catch(error => this.report(String(error)));
   }
 
   setDragging(dragging: boolean): void {
@@ -276,7 +300,10 @@ class PetConversation {
   private accept(snapshot: ConversationSnapshot): void {
     const current = this.snapshot;
     if (current && snapshot.revision <= current.revision) return;
-    if (this.handoffEpoch !== snapshot.presentationRevision) this.handoffEpoch = null;
+    if (this.pendingHandoff?.presentationRevision !== snapshot.presentationRevision) {
+      this.pendingHandoff = null;
+      this.panel.inert = false;
+    }
     this.snapshot = snapshot;
     this.requests.update(snapshot, this.environment?.visible === true);
     const attachmentKey = JSON.stringify(snapshot.attachments);
@@ -286,7 +313,7 @@ class PetConversation {
     }
     this.draft.accept(snapshot);
     if (snapshot.presentation === "pet" && this.environment?.visible) {
-      if (!this.isOpen && this.handoffEpoch === null) {
+      if (!this.isOpen && this.pendingHandoff === null) {
         this.opening = this.open();
         void this.opening.catch(error => {
           this.report(String(error));
@@ -312,7 +339,8 @@ class PetConversation {
   }
 
   private async switchTo(presentation: ConversationPresentation, target?: ConversationTarget): Promise<void> {
-    if (this.switching || this.screenshotActive || (presentation === "pet" && this.environment?.visible !== true)) return;
+    if (this.switching || this.pendingHandoff || this.screenshotActive ||
+      (presentation === "pet" && this.environment?.visible !== true)) return;
     this.switching = true;
     this.localFeedback = "";
     try {
@@ -336,11 +364,13 @@ class PetConversation {
     this.render();
     await visibility;
     if (!this.isOpen) return;
+    const anchorVersion = this.anchorVersion;
+    if (this.nativeReady) return this.project();
     const frame = await invoke<ConversationDesktopFrame>("get_pet_conversation_frame", {
       includeMonitors: true,
       legacyAnchor: this.environment?.legacyAnchor,
     });
-    if (!this.isOpen) return;
+    if (!this.isOpen || anchorVersion !== this.anchorVersion) return;
     this.monitors = frame.monitors ?? [];
     this.petPosition = frame.position;
     this.settledPosition = frame.position;
@@ -380,21 +410,23 @@ class PetConversation {
   }
 
   private async handoff(request: PresentationHandoff): Promise<void> {
-    if (this.handoffEpoch !== null || this.snapshot?.presentation !== "pet" ||
+    if (this.pendingHandoff || this.snapshot?.presentation !== "pet" ||
       this.snapshot.presentationRevision !== request.presentationRevision) return;
-    this.handoffEpoch = request.presentationRevision;
+    this.pendingHandoff = request;
+    this.panel.inert = true;
     let ready = false;
     try {
+      await this.context.settleAttachments();
+      if (this.pendingHandoff !== request) return;
       await this.draft.release(request.presentationRevision);
+      if (this.pendingHandoff !== request) return;
       if (this.isOpen) await this.hide();
       ready = true;
     } catch (error) {
-      this.report(String(error));
+      if (this.pendingHandoff === request) this.report(String(error));
     } finally {
-      try {
-        await completePresentationHandoff(request, ready);
-      } catch (error) {
-        this.report(String(error));
+      if (this.pendingHandoff === request) {
+        await completePresentationHandoff(request, ready).catch(error => this.report(String(error)));
       }
     }
   }
@@ -412,8 +444,9 @@ class PetConversation {
   }
 
   private async flushProjection(): Promise<void> {
-    while (this.projectionPending && this.isOpen && this.environment?.visible && this.petPosition) {
+    while (this.projectionPending && this.isOpen && this.nativeReady && this.environment?.visible && this.petPosition) {
       this.projectionPending = false;
+      const anchorVersion = this.anchorVersion;
       const environment = this.environment;
       const pet = { ...this.petPosition, ...environment.petDimensions };
       const area = conversationWorkspace(pet, this.monitors);
@@ -456,8 +489,10 @@ class PetConversation {
       const key = JSON.stringify(projection);
       if (key !== this.projectionKey || focus || anchor) {
         await invoke("set_pet_temporary_presentation", { ...projection, anchor });
+        if (anchorVersion !== this.anchorVersion) continue;
         if (anchor) {
           await invoke("persist_pet_position");
+          if (anchorVersion !== this.anchorVersion) continue;
           if (anchor === this.anchorToPersist) this.anchorToPersist = null;
         }
         this.projectionKey = JSON.stringify({ ...projection, focus: false });
@@ -484,7 +519,7 @@ class PetConversation {
   }
 
   private async submit(): Promise<void> {
-    if (!this.isOpen || this.handoffEpoch !== null || this.sending || this.editor.isComposing || this.send.disabled ||
+    if (!this.isOpen || this.pendingHandoff || this.sending || this.editor.isComposing || this.send.disabled ||
       this.snapshot?.replyRunning) return;
     this.sending = true;
     this.localFeedback = "";
@@ -502,7 +537,7 @@ class PetConversation {
   }
 
   private async stop(): Promise<void> {
-    if (this.stopping) return;
+    if (this.pendingHandoff || this.stopping) return;
     this.stopping = true;
     this.render();
     try {

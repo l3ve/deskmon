@@ -155,6 +155,7 @@ pub(crate) fn apply_preferences(
             .set_always_on_top(preferences.always_on_top)
             .map_err(|error| error.to_string())?;
         resize_and_place_pet_window(app, layout.pet_position, layout.pet_dimensions)?;
+        publish_window_reset(app, preferences.pet_visible);
     }
     Ok(())
 }
@@ -395,7 +396,15 @@ pub(crate) fn set_visible(app: &AppHandle, visible: bool) -> Result<(), String> 
             window.hide().map_err(|err| err.to_string())?;
         }
     }
-    publish_visibility(app, visible)
+    let result = publish_visibility(app, visible);
+    publish_window_reset(app, visible);
+    result
+}
+
+fn publish_window_reset(app: &AppHandle, visible: bool) {
+    if let Err(error) = conversation_desktop::publish_window_reset(app, visible) {
+        eprintln!("could not notify the pet of the new window position: {error}");
+    }
 }
 
 fn publish_visibility(app: &AppHandle, visible: bool) -> Result<(), String> {
@@ -434,6 +443,7 @@ pub(crate) fn relocate(app: &AppHandle) -> Result<(), String> {
         window.show().map_err(|err| err.to_string())?;
     }
     publish_visibility(app, true)?;
+    publish_window_reset(app, true);
     app.emit("deskmon-settings-changed", ())
         .map_err(|error| error.to_string())
 }

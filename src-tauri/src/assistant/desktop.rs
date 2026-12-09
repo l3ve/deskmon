@@ -858,11 +858,15 @@ fn require_scope(state: &Session, scope: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn attachment_failure(app: &AppHandle, scope: u64, failure: DraftFailure) -> String {
+fn attachment_failure(
+    app: &AppHandle,
+    scope: u64,
+    submission: u64,
+    failure: DraftFailure,
+) -> String {
     let _ = update(app, |state| {
         require_scope(state, scope)?;
-        state.attachments.failure(&failure);
-        Ok(())
+        state.record_attachment_failure(submission, &failure)
     });
     failure.message
 }
@@ -1112,13 +1116,13 @@ async fn send_reserved_draft(
     })
     .await
     .map_err(|_| "暂时无法读取附件")?
-    .map_err(|failure| attachment_failure(app, draft_context.scope, failure))?;
+    .map_err(|failure| attachment_failure(app, draft_context.scope, id, failure))?;
     if skills.has_loaded() && loaded.prompt.len() > attachment_budget {
         return Err("Skill 和消息超过本轮可用上下文，请减少引用或缩短对话".into());
     }
     let images = attachments::encode_images(&client, loaded.images)
         .await
-        .map_err(|failure| attachment_failure(app, draft_context.scope, failure))?;
+        .map_err(|failure| attachment_failure(app, draft_context.scope, id, failure))?;
     let content_bytes = loaded.prompt.len();
     let user = if images.is_empty() {
         ChatMessage::User(loaded.prompt)
