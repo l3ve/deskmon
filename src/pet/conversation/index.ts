@@ -9,8 +9,9 @@ import {
   type ConversationSnapshot, type ConversationTarget,
   type ConversationPresentation, type PresentationHandoff,
 } from "../../assistant/conversation";
-import { prepareDraft } from "../../assistant/draft";
+import type { DraftPart } from "../../assistant/draft";
 import type { Point } from "../../geometry";
+import { PetConversationContext } from "./context";
 import type { WindowFramePayload } from "../types";
 import {
   conversationLayout, conversationWorkspace, type ConversationEnvironment, type ConversationPlacement,
@@ -37,11 +38,14 @@ class PetConversation {
   private readonly send = document.createElement("button");
   private readonly feedback = document.createElement("div");
   private readonly countdownHint = document.createElement("div");
+  private readonly referencePopup = document.createElement("div");
   private readonly editor = new DraftComposer(
-    () => this.onDraftChanged(),
+    previous => this.onDraftChanged(previous),
     () => void this.submit(),
     () => this.draft.changed(),
+    this.referencePopup,
   );
+  private readonly context: PetConversationContext;
   private readonly draft = new ConversationDraft("pet", this.editor, message => this.report(message));
   private environment: ConversationEnvironment | null = null;
   private snapshot: ConversationSnapshot | null = null;
@@ -88,20 +92,33 @@ class PetConversation {
     input?.setAttribute("aria-placeholder", "问点什么…");
     if (input instanceof HTMLElement) input.dataset.placeholder = "问点什么…";
     this.composerBar.append(this.editor.root, this.send);
+    const popovers = document.createElement("div");
+    popovers.className = "pet-conversation-popovers";
+    this.referencePopup.className = "pet-conversation-references pet-conversation-popover";
+    this.referencePopup.dataset.petHitRegion = "";
+    popovers.append(this.referencePopup);
+    this.context = new PetConversationContext(this.panel, this.composerBar, popovers, this.editor, {
+      snapshot: () => this.snapshot,
+      refreshSnapshot: async () => this.accept(await invoke<ConversationSnapshot>("assistant_snapshot", { loadKey: false })),
+      isInteractive: () => this.isOpen && !this.screenshotActive && this.handoffEpoch === null,
+      flushDraft: () => this.draft.flush(),
+      feedback: message => this.report(message),
+      changed: () => this.render(),
+    });
     this.feedback.className = "pet-conversation-feedback";
     this.feedback.dataset.petHitRegion = "";
     this.feedback.setAttribute("role", "status");
     this.countdownHint.className = "pet-conversation-countdown-hint";
     this.countdownHint.setAttribute("role", "status");
     this.countdownHint.hidden = true;
-    this.panel.append(this.reply, this.composerBar, this.feedback, this.countdownHint);
+    this.panel.append(this.reply, this.composerBar, popovers, this.feedback, this.countdownHint);
     options.root.append(this.panel);
     if (typeof ResizeObserver === "function") {
       new ResizeObserver(() => void this.project()).observe(this.panel);
     }
     options.root.addEventListener("keydown", event => {
       if (
-        !this.isOpen || this.screenshotActive || event.key !== "Escape" || event.defaultPrevented ||
+        !this.isOpen || this.screenshotActive || this.context.hasOwnedDialog || event.key !== "Escape" || event.defaultPrevented ||
         event.isComposing || event.keyCode === 229 || this.editor.isComposing
       ) return;
       event.preventDefault();
@@ -115,6 +132,7 @@ class PetConversation {
 
   async start(): Promise<void> {
     await Promise.all([
+      this.context.start(),
       listen<ConversationSnapshot>(CONVERSATION_STATE_EVENT, ({ payload }) => this.accept(payload)),
       listen<PresentationHandoff>(PRESENTATION_HANDOFF_EVENT, ({ payload }) => void this.handoff(payload)),
       listen<number>(PRESENTATION_RESUME_EVENT, ({ payload }) => {
@@ -167,6 +185,7 @@ class PetConversation {
     this.lastCursorSample = time;
     this.cursorSampleInFlight = true;
     const presentationRevision = this.snapshot?.presentationRevision;
+    const dialogWasOpen = this.context.hasOwnedDialog;
     const hitRegions = [this.options.canvas, ...this.panel.querySelectorAll<HTMLElement>("[data-pet-hit-region]")]
       .filter(element => !element.hidden)
       .map(element => {
@@ -177,7 +196,7 @@ class PetConversation {
       .then(frame => {
         if (this.snapshot?.presentationRevision !== presentationRevision || !this.isOpen || this.screenshotActive) return;
         if (frame.windowFocused) this.nativeFocused = true;
-        if (this.nativeFocused && frame.otherApplicationActive && !this.screenshotActive && !this.dragging) {
+        if (this.nativeFocused && frame.otherApplicationActive && !this.dragging && !dialogWasOpen && !this.context.hasOwnedDialog) {
           void this.switchTo("closed");
         }
       })
@@ -243,6 +262,7 @@ class PetConversation {
     this.focusPending = true;
     const visibility = this.options.onVisibilityChanged(true);
     this.panel.hidden = false;
+    this.context.open();
     this.render();
     await visibility;
     this.nativeReady = true;
@@ -251,6 +271,7 @@ class PetConversation {
 
   private async hide(): Promise<void> {
     this.panel.hidden = true;
+    this.context.close();
     this.clearCountdownHint();
     this.nativeReady = false;
     this.focusPending = false;
@@ -303,6 +324,10 @@ class PetConversation {
       this.projectionPending = false;
       const environment = this.environment;
       const { area, scale } = conversationWorkspace(environment);
+      if (!this.dragging) {
+        const petCenterY = environment.petPosition.y + environment.petWindowDimensions.height / 2;
+        this.panel.dataset.popovers = petCenterY - area.y > area.height / 2 ? "above" : "below";
+      }
       const unlockedWidth = Math.max(1, Math.min(panelWidth, area.width / scale - 16));
       const width = this.dragging ? this.panel.offsetWidth || unlockedWidth : unlockedWidth;
       this.panel.style.width = `${width}px`;
@@ -344,8 +369,10 @@ class PetConversation {
     element.style.top = `${point.y}px`;
   }
 
-  private onDraftChanged(): void {
+  private onDraftChanged(previous: readonly DraftPart[]): void {
+    if (this.localFeedback.includes("上下文容量")) this.localFeedback = "";
     this.draft.changed();
+    this.context.draftChanged(previous);
     if (this.isOpen) this.render();
   }
 
@@ -401,13 +428,16 @@ class PetConversation {
       this.send.dataset.tooltip = label;
       this.send.replaceChildren(createLucideElement(running ? Square : ArrowUp, { width: 19, height: 19 }));
     }
+    this.context.renderCollection(this.sending);
+    const validation = this.context.validateDraft(snapshot, this.sending);
     this.send.disabled = running ? this.stopping : !snapshot.keyConfigured || snapshot.compacting ||
-      snapshot.submitting || this.sending || !prepareDraft(this.editor.draft).length;
+      snapshot.submitting || this.sending || this.context.attachmentBusy || this.context.collectionBusy
+      || validation.blocked || !validation.parts.length;
     this.feedback.replaceChildren();
-    const error = this.localFeedback || snapshot.error;
+    const error = this.localFeedback || snapshot.error || validation.message;
     if (error) {
       this.feedback.append(document.createTextNode(error));
-      if (this.localFeedback.includes("上下文容量") || snapshot.contextLimit) {
+      if (this.localFeedback.includes("上下文容量") || validation.blocked) {
         const full = document.createElement("button");
         full.type = "button";
         full.textContent = "打开完整对话";
@@ -415,6 +445,7 @@ class PetConversation {
         this.feedback.append(full);
       }
     }
+    if (!error && this.context.addingAttachments) this.feedback.append("正在添加附件…");
     if (!snapshot.keyConfigured && this.initialSnapshotLoaded) {
       this.feedback.append(document.createTextNode("配置模型服务后即可开始对话。"));
       const settings = document.createElement("button");

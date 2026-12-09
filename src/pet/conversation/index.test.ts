@@ -7,6 +7,9 @@ import { createPetConversation } from ".";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }),
+}));
 
 const invokeMock = vi.mocked(invoke);
 const listenMock = vi.mocked(listen);

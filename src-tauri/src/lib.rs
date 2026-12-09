@@ -96,6 +96,7 @@ pub fn run() {
             assistant::skills::desktop::assistant_set_skill_enabled,
             assistant::skills::desktop::assistant_remove_skill,
             assistant::skills::desktop::assistant_open_skill_folder,
+            assistant::desktop::assistant_choose_attachments,
             assistant::desktop::assistant_add_attachments,
             assistant::desktop::assistant_remove_attachment,
             assistant::desktop::assistant_check_draft,

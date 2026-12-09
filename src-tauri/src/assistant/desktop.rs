@@ -19,7 +19,7 @@ use crate::{
     pet,
     platform::{
         clipboard,
-        dialogs::{confirm_dialog, pick_folder},
+        dialogs::{confirm_dialog, pick_files, pick_folder},
         on_main_thread, show_window_in_front,
     },
     settings::{
@@ -733,6 +733,16 @@ pub(crate) fn assistant_compact(
         let _ = update(&app, |state| state.finish_compaction(job.id, result));
     });
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_choose_attachments(
+    window: WebviewWindow,
+) -> Result<Vec<PathBuf>, String> {
+    require_active_conversation_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || pick_files(&window, "选择附件"))
+        .await
+        .map_err(|_| "暂时无法打开文件选择器")?
 }
 
 #[tauri::command]
