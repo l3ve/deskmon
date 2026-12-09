@@ -457,16 +457,25 @@ pub(crate) async fn assistant_choose_permission_directory(
 }
 
 #[tauri::command]
-pub(crate) fn assistant_resolve_approval(
+pub(crate) async fn assistant_resolve_approval(
     window: WebviewWindow,
     approval_id: u64,
+    presentation_revision: u64,
     decision: ApprovalDecision,
     directory: Option<PathBuf>,
 ) -> Result<(), String> {
-    require_window(&window, WINDOW)?;
-    update(window.app_handle(), |state| {
-        state.require_presentation(Presentation::Full)?;
-        state.resolve_approval(approval_id, decision, directory.as_deref())
+    let owner = window_presentation(window.label())?;
+    let app = window.app_handle();
+    let assistant = app.state::<Assistant>();
+    let _guard = assistant.presentation_access.lock().await;
+    update(app, |state| {
+        state.resolve_approval_from(
+            owner,
+            presentation_revision,
+            approval_id,
+            decision,
+            directory.as_deref(),
+        )
     })
 }
 

@@ -16,7 +16,9 @@ test("handoff waits for the committed composition and restores its range", async
   source.focus();
   const input = source.root.querySelector<HTMLElement>('[role="textbox"]')!;
 
+  expect(input.dataset.empty).toBe("true");
   input.dispatchEvent(new CompositionEvent("compositionstart"));
+  expect(input.dataset.empty).toBe("false");
   input.textContent = "ni";
   input.dispatchEvent(new InputEvent("input", { isComposing: true }));
   input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true }));
@@ -27,12 +29,36 @@ test("handoff waits for the committed composition and restores its range", async
   input.textContent = "你好";
   input.dispatchEvent(new CompositionEvent("compositionend"));
   input.dispatchEvent(new InputEvent("input"));
+  input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+  expect(submit).not.toHaveBeenCalled();
   await handoff;
+  expect(input.dataset.empty).toBe("false");
   expect(source.draft).toEqual([{ type: "text", text: "你好" }]);
 
   destination.restoreDraft([...source.draft], { start: 1, end: 2 });
   destination.focus();
   expect(window.getSelection()?.toString()).toBe("好");
+});
+
+test("canceling composition in an empty editor restores the placeholder", async () => {
+  const changed = vi.fn();
+  const editor = new DraftComposer(changed, () => {});
+  document.body.replaceChildren(editor.root);
+  const input = editor.root.querySelector<HTMLElement>('[role="textbox"]')!;
+
+  input.dispatchEvent(new CompositionEvent("compositionstart"));
+  input.textContent = "ni";
+  input.dispatchEvent(new InputEvent("input", { isComposing: true }));
+  expect(input.dataset.empty).toBe("false");
+
+  const canceled = editor.finishComposition();
+  input.textContent = "";
+  input.dispatchEvent(new CompositionEvent("compositionend"));
+  await canceled;
+
+  expect(input.dataset.empty).toBe("true");
+  expect(editor.draft).toEqual([]);
+  expect(changed).not.toHaveBeenCalled();
 });
 
 test("a cursor move queued before submit clears the draft does not restore sent text", async () => {

@@ -2,55 +2,107 @@ use super::*;
 
 #[tokio::test]
 async fn official_dialogue_supports_proactive_search_and_local_only_instructions() {
-    const CURRENT: &str = "Tauri 现在是什么版本？";
-    const LOCAL_ONLY: &str = "只用本地资料，整理 Tauri 笔记。";
+    use crate::assistant::document_collection::{CollectionRoot, Snapshot};
+
+    const CURRENT: &str = "杭州明天天气咋样";
+    const LOCAL_ONLY: &str = "只用本地资料，杭州明天天气咋样？";
+    const EVIDENCE: &str = "测试用简历：常住城市为杭州，从事软件工程。";
+    const QUERY: &str = "杭州 明天 天气预报";
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("materials");
+    std::fs::create_dir(&root).unwrap();
+    let collection_root = CollectionRoot::select(&root).unwrap();
+    let empty = Snapshot::build(
+        collection_root.clone(),
+        &directory.path().join("empty"),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    std::fs::write(root.join("resume.md"), EVIDENCE).unwrap();
+    let collection = Snapshot::build(
+        collection_root,
+        &directory.path().join("populated"),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+
     let (listener, client) = web_search_fixture();
     let server = thread::spawn(move || {
-        let (socket, request) = recv_request(&listener);
-        assert_search_directions(&request, CURRENT);
-        reply(
-            socket,
-            web_search_calls(["Tauri latest release"]),
-            "tool_calls",
-        );
+        for expected_evidence in [None, Some(EVIDENCE)] {
+            let (socket, request) = recv_request(&listener);
+            assert_search_directions(&request, CURRENT, expected_evidence);
+            reply(socket, web_search_calls([QUERY]), "tool_calls");
+
+            let (socket, request) = recv_request(&listener);
+            assert_eq!(request, json!({"query":QUERY,"count":5}));
+            reply_json(socket, "200 OK", json!({"results":[]}));
+
+            let (socket, request) = recv_request(&listener);
+            assert_eq!(last_tool_results(&request)[0]["results"], json!([]));
+            reply(socket, json!({"content":"缺少足够的公开信息。"}), "stop");
+        }
 
         let (socket, request) = recv_request(&listener);
-        assert_eq!(request, json!({"query":"Tauri latest release","count":5}));
-        reply_json(socket, "200 OK", json!({"results":[]}));
-
-        let (socket, request) = recv_request(&listener);
-        assert_eq!(last_tool_results(&request)[0]["results"], json!([]));
-        reply(socket, json!({"content":"缺少足够的公开信息。"}), "stop");
-
-        let (socket, request) = recv_request(&listener);
-        assert_search_directions(&request, LOCAL_ONLY);
-        reply(socket, json!({"content":"我会用本地资料。"}), "stop");
+        assert_search_directions(&request, LOCAL_ONLY, Some(EVIDENCE));
+        reply(socket, json!({"content":"本地资料未提供天气。"}), "stop");
     });
 
     let session = Mutex::new(Session::default());
     let (requested, mut approvals) = tokio::sync::mpsc::unbounded_channel();
-    for question in [CURRENT, LOCAL_ONLY] {
-        run_search_for(&session, &client, 3, requested.clone(), question)
-            .await
-            .unwrap();
+    for (question, collection) in [
+        (CURRENT, empty),
+        (CURRENT, collection.clone()),
+        (LOCAL_ONLY, collection),
+    ] {
+        run_search_for(
+            &session,
+            &client,
+            3,
+            requested.clone(),
+            question,
+            Some(collection),
+        )
+        .await
+        .unwrap();
     }
     server.join().unwrap();
     assert!(approvals.try_recv().is_err());
     let snapshot = serde_json::to_value(session.lock().unwrap().snapshot()).unwrap();
-    assert_eq!(
-        snapshot["messages"][1]["webSearches"][0]["query"],
-        "Tauri latest release"
-    );
-    assert!(snapshot["messages"][3]["webSearches"].is_null());
+    for index in [1, 3] {
+        assert_eq!(
+            snapshot["messages"][index]["webSearches"][0]["query"],
+            QUERY
+        );
+    }
+    assert!(snapshot["messages"][5]["webSearches"].is_null());
 }
 
-fn assert_search_directions(request: &Value, question: &str) {
+fn assert_search_directions(request: &Value, question: &str, expected_evidence: Option<&str>) {
     assert!(offers_web_search(request));
+    assert!(offers_tool(request, "search_document_collection"));
     let prompt = request["messages"][0]["content"].as_str().unwrap();
-    assert!(prompt.contains("问题涉及时效信息时，可调用 web_search"));
-    assert!(prompt.contains("用户要求只用本地资料时不要调用"));
-    let recent_message = request["messages"].as_array().unwrap().last().unwrap();
-    assert_eq!(recent_message["content"], question);
+    assert!(prompt.contains("先主动调用 web_search，再依据结果回答"));
+    assert!(prompt.contains("用户要求只用本地资料或不要联网时，按指定范围回答"));
+    assert!(prompt.contains("资料片段缺少相关证据且所缺的是可公开核实的事实时"));
+    let messages = request["messages"].as_array().unwrap();
+    let user = messages
+        .iter()
+        .rposition(|message| message["role"] == "user")
+        .unwrap();
+    assert_eq!(messages[user]["content"], question);
+    let evidence = messages[user + 1..]
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
+        .find_map(|payload| {
+            payload["evidence"]
+                .as_array()?
+                .first()?
+                .get("excerpt")?
+                .as_str()
+                .map(str::to_owned)
+        });
+    assert_eq!(evidence.as_deref(), expected_evidence);
 }
 
 #[tokio::test]
@@ -321,6 +373,7 @@ async fn run_web_search_dialogue(
         level,
         requested,
         "上网核对 Tauri 的发布公告",
+        None,
     )
     .await
 }
@@ -331,6 +384,7 @@ async fn run_search_for(
     level: u8,
     requested: tokio::sync::mpsc::UnboundedSender<Value>,
     question: &str,
+    document_collection: Option<crate::assistant::document_collection::Snapshot>,
 ) -> Result<(), String> {
     const KEY: &str = "test-search-key";
     let settings: ToolPermissions = serde_json::from_value(json!({"defaultLevel":level})).unwrap();
@@ -339,6 +393,7 @@ async fn run_search_for(
         .unwrap()
         .begin_reply(question.into(), default_system_prompt())
         .unwrap();
+    context.document_collection = document_collection;
     let id = context.id;
     let settings = &settings;
     context.web_search = tools::web_search::Turn::new(client, KEY);

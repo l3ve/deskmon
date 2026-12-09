@@ -2,6 +2,7 @@ import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowUp, createElement as createLucideElement, Maximize2, Square } from "lucide";
+import { ApprovalView, type ApprovalResponse } from "../../assistant/approval";
 import { DraftComposer } from "../../assistant/composer";
 import {
   completePresentationHandoff, CONVERSATION_STATE_EVENT, ConversationDraft,
@@ -63,6 +64,7 @@ class PetConversation {
   private readonly panel = document.createElement("section");
   private readonly reply = new CompactReply(target => void this.switchTo("full", target));
   private readonly requests: ReturnType<typeof createPendingRequestView>;
+  private readonly approval = new ApprovalView(response => void this.resolveApproval(response), true);
   private readonly composerBar = document.createElement("div");
   private readonly expandDraft = document.createElement("button");
   private readonly send = document.createElement("button");
@@ -86,6 +88,7 @@ class PetConversation {
   private pendingHandoff: PresentationHandoff | null = null;
   private sending = false;
   private stopping = false;
+  private resolvingApproval = false;
   private screenshotActive = false;
   private dragging = false;
   private dragRequest = 0;
@@ -95,7 +98,7 @@ class PetConversation {
   private anchorToPersist: Point | null = null;
   private anchorVersion = 0;
   private layout: ReturnType<typeof conversationLayout> | undefined;
-  private focusPending = false;
+  private focusPending: "editor" | number | null = null;
   private projectionPending = false;
   private projection: Promise<void> | null = null;
   private projectionKey = "";
@@ -111,7 +114,11 @@ class PetConversation {
     this.panel.className = "pet-conversation";
     this.panel.setAttribute("aria-label", "桌宠对话");
     this.panel.hidden = true;
-    this.requests = createPendingRequestView(options.root, options.canvas, target => void this.switchTo("full", target));
+    this.requests = createPendingRequestView(options.root, options.canvas, target => {
+      void this.switchTo(target.kind === "approval" ? "pet" : "full", target);
+    });
+    this.approval.root.classList.add("pet-conversation-approval");
+    this.approval.root.dataset.petHitRegion = "";
     this.reply.root.append(this.requests.row);
     this.composerBar.className = "pet-conversation-bar";
     this.composerBar.dataset.petHitRegion = "";
@@ -140,7 +147,7 @@ class PetConversation {
       isInteractive: () => this.isOpen && !this.screenshotActive && this.pendingHandoff === null,
       flushDraft: () => this.draft.flush(),
       focusConversation: () => {
-        this.focusPending = true;
+        this.focusPending = "editor";
         void this.project().catch(error => this.report(String(error)));
       },
       feedback: message => this.report(message),
@@ -153,7 +160,7 @@ class PetConversation {
     this.countdownHint.className = "pet-conversation-countdown-hint";
     this.countdownHint.setAttribute("role", "status");
     this.countdownHint.hidden = true;
-    this.panel.append(this.reply.root, this.composerBar, this.referencePopup, this.feedback, this.countdownHint);
+    this.panel.append(this.reply.root, this.approval.root, this.composerBar, this.referencePopup, this.feedback, this.countdownHint);
     options.root.append(this.panel);
     if (typeof ResizeObserver === "function") {
       new ResizeObserver(() => void this.project()).observe(this.panel);
@@ -311,6 +318,13 @@ class PetConversation {
     }
     this.draft.accept(snapshot);
     if (snapshot.presentation === "pet" && this.environment?.visible) {
+      if (snapshot.targetRevision !== current?.targetRevision && snapshot.target?.kind === "approval") {
+        if (snapshot.target.id != null && snapshot.target.id === snapshot.approval?.id) {
+          this.focusPending = snapshot.target.id;
+        } else {
+          this.localFeedback = "该请求已结束。";
+        }
+      }
       if (!this.isOpen && this.pendingHandoff === null) {
         this.opening = this.open();
         void this.opening.catch(error => {
@@ -355,7 +369,7 @@ class PetConversation {
 
   private async open(): Promise<void> {
     this.nativeFocused = false;
-    this.focusPending = true;
+    this.focusPending ??= "editor";
     const visibility = this.options.onVisibilityChanged(true);
     this.panel.hidden = false;
     this.context.open();
@@ -381,7 +395,7 @@ class PetConversation {
     this.context.close();
     this.clearCountdownHint();
     this.nativeReady = false;
-    this.focusPending = false;
+    this.focusPending = null;
     this.dragging = false;
     this.dragRequest += 1;
     this.projectionPending = false;
@@ -471,8 +485,9 @@ class PetConversation {
         this.panel.style.width = `${layout.panelWidth}px`;
         layout = conversationLayout(pet, area, measure(layout.panelWidth), composerCenter());
       }
-      const focus = this.focusPending && !this.screenshotActive;
-      this.focusPending = false;
+      const focusTarget = this.screenshotActive ? null : this.focusPending;
+      const focus = focusTarget !== null;
+      this.focusPending = null;
       const projection = {
         ...layout.origin,
         width: Math.ceil(layout.width),
@@ -500,7 +515,13 @@ class PetConversation {
       this.positionElement(this.panel, layout.panelOffset);
       this.positionElement(this.options.canvas, layout.petOffset);
       this.panel.dataset.placement = layout.placement;
-      if (focus && !this.screenshotActive) this.editor.focus();
+      if (focus && !this.screenshotActive) {
+        if (typeof focusTarget === "number" && this.snapshot?.approval?.id === focusTarget) {
+          this.approval.root.focus({ preventScroll: true });
+        } else {
+          this.editor.focus();
+        }
+      }
     }
   }
 
@@ -534,6 +555,30 @@ class PetConversation {
     }
   }
 
+  private async resolveApproval(response: ApprovalResponse): Promise<void> {
+    const snapshot = this.snapshot;
+    if (!this.isOpen || this.screenshotActive || this.switching || this.pendingHandoff ||
+      this.resolvingApproval || this.stopping ||
+      snapshot?.presentation !== "pet" || snapshot.approval?.id !== response.approvalId) return;
+    this.resolvingApproval = true;
+    if (this.approval.root.contains(document.activeElement)) this.approval.root.focus({ preventScroll: true });
+    this.report("");
+    const stillOpen = () => this.isOpen && this.snapshot?.presentation === "pet"
+      && this.snapshot.presentationRevision === snapshot.presentationRevision
+      && this.snapshot.scopeId === snapshot.scopeId;
+    try {
+      await invoke("assistant_resolve_approval", { ...response, presentationRevision: snapshot.presentationRevision });
+      if (stillOpen() && this.snapshot?.approval?.id === response.approvalId) {
+        this.accept(await invoke<ConversationSnapshot>("assistant_snapshot", { loadKey: false }));
+      }
+    } catch (error) {
+      if (stillOpen()) this.report(String(error));
+    } finally {
+      this.resolvingApproval = false;
+      this.render();
+    }
+  }
+
   private async stop(): Promise<void> {
     if (this.pendingHandoff || this.stopping) return;
     this.stopping = true;
@@ -558,7 +603,12 @@ class PetConversation {
     if (!snapshot) return;
     const latest = snapshot.messages[snapshot.messages.length - 1];
     const reply = latest?.role === "assistant" ? latest : null;
-    this.reply.update(reply, snapshot.replyRunning, this.requests.hasPending);
+    const approval = snapshot.presentation === "pet" ? snapshot.approval ?? null : null;
+    const approvalHadFocus = this.approval.root.contains(document.activeElement);
+    this.approval.update(approval, snapshot.providerName ?? "模型服务");
+    this.approval.setDisabled(this.resolvingApproval || this.stopping);
+    if (approvalHadFocus && !approval && this.isOpen && snapshot.presentation === "pet") this.editor.focus();
+    this.reply.update(reply, snapshot.replyRunning && !approval, !this.requests.row.hidden);
     const running = snapshot.replyRunning;
     const label = running ? "停止回复" : "发送";
     if (this.send.getAttribute("aria-label") !== label) {

@@ -6,15 +6,17 @@ import {
   DOCUMENT_COLLECTION_CHANGED, getDocumentCollectionChatState,
   type DocumentCollectionChatState,
 } from "../documentCollectionClient";
+import { ApprovalView, type ApprovalResponse } from "./approval";
 import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
 import { DraftComposer } from "./composer";
 import {
   CONVERSATION_STATE_EVENT, PRESENTATION_HANDOFF_EVENT, PRESENTATION_RESUME_EVENT,
   ConversationDraft, completePresentationHandoff,
-  type ApprovalCard, type BashApproval, type ContextUsage, type ConversationSnapshot,
+  type ContextUsage, type ConversationSnapshot,
   type ConversationTarget, type DraftCheck, type Message, type PresentationHandoff,
 } from "./conversation";
 import { renderDocumentCitations } from "./document-collection";
+import { action, element } from "./dom";
 import { attachmentIds, prepareDraft, sameDraft, type DraftPart } from "./draft";
 import { AssistantMemory } from "./memory";
 import { MarkdownReplies } from "./markdown";
@@ -32,7 +34,6 @@ class AssistantController {
   private snapshot: ConversationSnapshot | null = null;
   private operation: string | null = null;
   private feedback: string | null = null;
-  private approvalId: number | null = null;
   private grantsKey = "";
   private attachments: Attachment[] = [];
   private attachmentKey = "";
@@ -77,7 +78,7 @@ class AssistantController {
     if (!this.revealTarget() && followingReply) this.scrollToReply();
   });
   private readonly memory = new AssistantMemory(this.messages, () => this.snapshot);
-  private readonly approval = element("section", "assistant-approval");
+  private readonly approval = new ApprovalView(response => this.resolveApproval(response));
   private readonly conflict = element("section", "assistant-approval");
   private readonly emptyState = element("p", "assistant-empty");
   private readonly replyStatus = element("p", "assistant-reply-status");
@@ -124,16 +125,13 @@ class AssistantController {
 
     this.messages.setAttribute("aria-label", "对话记录");
     this.replyStatus.setAttribute("role", "status");
-    this.approval.tabIndex = -1;
     this.conflict.tabIndex = -1;
     this.stream.setAttribute("role", "region");
     this.stream.setAttribute("aria-label", "对话内容");
     this.stream.tabIndex = 0;
-    this.approval.hidden = true;
-    this.approval.setAttribute("aria-label", "工具操作授权");
     this.conflict.hidden = true;
     this.conflict.setAttribute("aria-label", "附件修改冲突");
-    this.stream.append(this.emptyState, this.messages, this.memory.manualFeedback, this.approval, this.conflict, this.replyStatus);
+    this.stream.append(this.emptyState, this.messages, this.memory.manualFeedback, this.approval.root, this.conflict, this.replyStatus);
     const workspace = element("section", "assistant-workspace");
     this.sessionPermissions.append(this.sessionSummary, this.sessionList);
     this.collectionStatus.setAttribute("role", "status");
@@ -512,7 +510,7 @@ class AssistantController {
     setText(this.replyStatus, snapshot?.replyRunning ? reply : "");
     this.replyStatus.classList.toggle("is-responding", Boolean(snapshot?.replyRunning));
     this.renderMessages(snapshot?.messages ?? []);
-    this.renderApproval(snapshot?.approval ?? null);
+    this.approval.update(snapshot?.approval ?? null, this.providerName());
     this.renderAttachmentConflict(snapshot?.attachmentConflict ?? null);
     this.renderSessionPermissions(snapshot?.sessionGrants ?? []);
     this.renderControls();
@@ -547,123 +545,10 @@ class AssistantController {
     );
   }
 
-  private renderApproval(card: ApprovalCard | null): void {
-    this.approval.hidden = !card;
-    if (!card) {
-      this.approvalId = null;
-      this.approval.replaceChildren();
-      return;
-    }
-    if (this.approvalId === card.id) return;
-    this.approvalId = card.id;
-    if (card.kind === "bash") {
-      this.renderBashApproval(card.id, card.bash);
-      return;
-    }
-    if (card.kind === "webSearch") {
-      this.renderWebSearchApproval(card.id, card.webSearch);
-      return;
-    }
-    const editing = card.kind === "fileEdit";
-    const directoryRead = card.kind === "directoryRead";
-    const title = directoryRead ? "目录读取授权" : editing ? "文件修改授权" : "文件读取授权";
-    this.approval.replaceChildren(
-      element("h2", "", title),
-      element("p", "assistant-approval-tool", card.toolName),
-      element("p", "assistant-approval-path", card.path),
-    );
-    if (editing) {
-      const diff = element("div", "assistant-approval-diff");
-      diff.append(
-        element("p", "", "修改前"), element("pre", "assistant-diff-before", card.oldText ?? ""),
-        element("p", "", "修改后"), element("pre", "assistant-diff-after", card.newText ?? ""),
-      );
-      this.approval.append(diff);
-    } else {
-      this.approval.append(element("p", "", `读取结果会发送给 ${this.providerName()}。`));
-    }
-    const capability = card.requiredLevel === 2 ? "读写" : "读取";
-    this.approval.append(element("p", "assistant-approval-tool",
-      `本会话授权为 ${card.requiredLevel} 级，覆盖匹配范围的持久设置。${card.requiredLevel === 2 ? "读写包含覆盖、清空内容及删除文件。" : "读取包含搜索文件和列出目录。"}`));
-    const actions = element("div", "assistant-actions");
-    const decisions = [["deny", "拒绝"], ["once", "允许本次"]];
-    if (!directoryRead) decisions.push(["sessionFile", `本会话允许${capability}此文件`]);
-    for (const [decision, label] of decisions) {
-      const button = action(label);
-      button.addEventListener("click", () => void this.run(
-        "assistant_resolve_approval", { approvalId: card.id, decision },
-      ));
-      actions.append(button);
-    }
-    this.approval.append(actions);
-    if (card.directories.length) {
-      const directoryRow = element("div", "assistant-directory-approval");
-      const label = element("label", "", "目录授权范围（包含子目录）");
-      const directory = element("select", "assistant-permission-select");
-      directory.id = "approval-directory-scope";
-      label.htmlFor = directory.id;
-      for (const path of card.directories) {
-        const option = element("option", "", path);
-        option.value = path;
-        directory.append(option);
-      }
-      const allow = action(`本会话允许${capability}所选目录`);
-      allow.addEventListener("click", () => void this.run("assistant_resolve_approval", {
-        approvalId: card.id, decision: "sessionDirectory", directory: directory.value,
-      }));
-      directoryRow.append(label, directory, allow);
-      this.approval.append(directoryRow);
-    }
-  }
-
-  private renderBashApproval(id: number, command?: BashApproval): void {
-    this.approval.replaceChildren(element("h2", "", "Bash 命令授权"));
-    const actions = element("div", "assistant-actions");
-    const addAction = (decision: string, label: string) => {
-      const button = action(label);
-      button.addEventListener("click", () => void this.run("assistant_resolve_approval", { approvalId: id, decision }));
-      actions.append(button);
-    };
-    addAction("deny", "拒绝");
-    if (command) {
-      this.approval.append(
-        element("p", "assistant-approval-path", `工作目录 ${command.cwd}`),
-        element("pre", "assistant-bash-command", command.command),
-      );
-      const directoryList = element("ul", "assistant-bash-scopes");
-      for (const directory of command.directories) {
-        directoryList.append(element("li", "assistant-approval-path",
-          `${directory.access === 2 ? "读写" : "只读"} · ${directory.path}`));
-      }
-      if (directoryList.childElementCount) this.approval.append(directoryList);
-      this.approval.append(element("p", "", command.network ? "本次命令申请联网。" : "本次命令在断网沙箱中运行。"));
-      addAction("once", "允许本次");
-      if (command.directories.length) addAction("sessionBash", "允许本次并保存会话目录授权");
-    } else {
-      this.approval.append(element("p", "", "无法显示命令详情，请拒绝后重新发起。"));
-    }
-    this.approval.append(actions);
-  }
-
-  private renderWebSearchApproval(id: number, search: ApprovalCard["webSearch"]): void {
-    this.approval.replaceChildren(element("h2", "", "网页搜索授权"));
-    const actions = element("div", "assistant-actions");
-    const decisions = [["deny", "拒绝"]];
-    if (search) {
-      this.approval.append(
-        element("p", "", `本次查询词将发送给 ${search.provider}。`),
-        element("p", "assistant-approval-path", search.query),
-      );
-      decisions.push(["once", "允许本次"]);
-    } else {
-      this.approval.append(element("p", "", "无法显示查询详情，请拒绝后重新发起。"));
-    }
-    for (const [decision, label] of decisions) {
-      const button = action(label);
-      button.addEventListener("click", () => void this.run("assistant_resolve_approval", { approvalId: id, decision }));
-      actions.append(button);
-    }
-    this.approval.append(actions);
+  private resolveApproval(response: ApprovalResponse): void {
+    const snapshot = this.snapshot;
+    if (snapshot?.presentation !== "full" || snapshot.approval?.id !== response.approvalId) return;
+    void this.run("assistant_resolve_approval", { ...response, presentationRevision: snapshot.presentationRevision });
   }
 
   private renderSessionPermissions(grants: SessionPermissionGrant[]): void {
@@ -754,7 +639,7 @@ class AssistantController {
           this.feedback = "该请求已结束。";
           this.renderError();
         } else {
-          this.focusTarget(approval ? this.approval : this.conflict);
+          this.focusTarget(approval ? this.approval.root : this.conflict);
         }
         break;
       }
@@ -791,7 +676,7 @@ class AssistantController {
   }
 
   private scrollToReply(): void {
-    const next = this.snapshot?.attachmentConflict ? this.conflict : this.snapshot?.approval ? this.approval : this.replyStatus;
+    const next = this.snapshot?.attachmentConflict ? this.conflict : this.snapshot?.approval ? this.approval.root : this.replyStatus;
     next.scrollIntoView({ block: "nearest" });
   }
 
@@ -842,27 +727,10 @@ class AssistantController {
     this.stopReply.disabled = busy;
     this.reset.disabled = !snapshot || busy;
     this.openSettings.disabled = busy;
-    this.approval.querySelectorAll("button, select").forEach(control => { (control as HTMLButtonElement | HTMLSelectElement).disabled = busy; });
+    this.approval.setDisabled(busy || snapshot?.presentation !== "full");
     this.conflict.querySelectorAll("button").forEach(button => { button.disabled = busy; });
     this.sessionPermissions.querySelectorAll("button").forEach(button => { button.disabled = busy; });
   }
-}
-
-function element<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
-function action(label: string, className = ""): HTMLButtonElement {
-  const button = element("button", `ghost-button ${className}`, label);
-  button.type = "button";
-  return button;
 }
 
 function setText(node: Element, text: string): void {

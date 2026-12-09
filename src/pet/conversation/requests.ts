@@ -1,13 +1,5 @@
 import "./requests.css";
-import type { ApprovalCard, ConversationSnapshot, ConversationTarget } from "../../assistant/conversation";
-
-const approvalLabels: Record<ApprovalCard["kind"], string> = {
-  fileRead: "读取文件授权",
-  fileEdit: "修改文件授权",
-  directoryRead: "读取目录授权",
-  bash: "Bash 命令授权",
-  webSearch: "网页搜索授权",
-};
+import type { ConversationSnapshot, ConversationTarget } from "../../assistant/conversation";
 
 export function createPendingRequestView(
   root: HTMLElement,
@@ -18,6 +10,7 @@ export function createPendingRequestView(
   row.className = "pet-conversation-request";
   row.hidden = true;
   const label = document.createElement("span");
+  label.textContent = "附件修改冲突";
   const review = document.createElement("button");
   review.type = "button";
   review.textContent = "查看请求";
@@ -45,15 +38,12 @@ export function createPendingRequestView(
 
   return {
     row,
-    get hasPending(): boolean { return target !== null; },
     update(snapshot: ConversationSnapshot | null, petVisible: boolean): void {
       const conflict = snapshot?.attachmentConflict;
       const approval = snapshot?.approval;
-      const requestLabel = conflict ? "附件修改冲突" : approval ? approvalLabels[approval.kind] : "";
       target = conflict ? { kind: "conflict", id: conflict.id }
         : approval ? { kind: "approval", id: approval.id } : null;
-      if (label.textContent !== requestLabel) label.textContent = requestLabel;
-      row.hidden = !target;
+      row.hidden = !conflict;
       indicator.hidden = !target || !petVisible || snapshot?.presentation !== "closed";
       positionIndicator();
     },

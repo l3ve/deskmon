@@ -885,7 +885,22 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn resolve_approval(
+    pub(super) fn resolve_approval_from(
+        &mut self,
+        owner: Presentation,
+        presentation_revision: u64,
+        approval_id: u64,
+        decision: ApprovalDecision,
+        directory: Option<&Path>,
+    ) -> Result<(), String> {
+        self.require_presentation(owner)?;
+        if self.presentation_revision != presentation_revision {
+            return Err("对话界面已切换，请在当前卡片重新操作".into());
+        }
+        self.resolve_approval(approval_id, decision, directory)
+    }
+
+    fn resolve_approval(
         &mut self,
         approval_id: u64,
         decision: ApprovalDecision,

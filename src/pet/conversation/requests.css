@@ -48,3 +48,61 @@
 .pet-conversation-request-dot[hidden] {
   display: none;
 }
+
+.pet-conversation .pet-conversation-approval:not([hidden]) {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  pointer-events: auto;
+  overflow-wrap: anywhere;
+}
+
+.pet-conversation .pet-conversation-approval h2 {
+  font-size: 14px;
+}
+
+.pet-conversation-approval .assistant-approval-details {
+  max-height: min(12rem, max(3.5rem, calc(var(--pet-conversation-available-height, 480px) - 320px)));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 12px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.pet-conversation-approval .assistant-approval-details > p:first-child {
+  margin-top: 0;
+}
+
+.pet-conversation-approval .assistant-approval-details > p:last-child {
+  margin-bottom: 0;
+}
+
+.pet-conversation-approval .assistant-approval-details pre {
+  max-height: none;
+  overflow: visible;
+}
+
+.pet-conversation-approval .ghost-button {
+  min-height: 28px;
+  max-width: 100%;
+  height: auto;
+  color: var(--assistant-text);
+  border-color: var(--assistant-border);
+  background: var(--assistant-panel);
+  font-size: 12px;
+  white-space: normal;
+}
+
+.pet-conversation-approval .ghost-button:hover:not(:disabled) {
+  background: var(--assistant-tint);
+}
+
+.pet-conversation-approval:focus-visible,
+.pet-conversation-approval :is(button, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--assistant-accent);
+  outline-offset: -2px;
+}

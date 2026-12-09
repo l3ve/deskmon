@@ -104,6 +104,7 @@ export class DraftComposer {
     this.input.addEventListener("compositionstart", () => {
       this.compositionSequence += 1;
       this.composing = true;
+      this.input.dataset.empty = "false";
       this.closeMenu();
     });
     this.input.addEventListener("compositionend", () => {
@@ -396,11 +397,12 @@ export class DraftComposer {
   }
 
   private setDraft(parts: DraftPart[]): void {
+    // A canceled composition can finish without changing the draft.
+    this.input.dataset.empty = String(parts.length === 0 && !this.composing);
     if (sameDraft(this.parts, parts)) return;
     const previous = this.parts;
     this.parts = parts;
     this.revision += 1;
-    this.input.dataset.empty = String(parts.length === 0);
     this.onChange(previous);
   }
 

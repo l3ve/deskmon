@@ -948,6 +948,84 @@ fn cancel_clears_pending_authorization_and_its_preview() {
     assert!(state.approval_previews.is_empty());
 }
 
+#[tokio::test]
+async fn only_the_current_presentation_revision_can_resolve_an_approval() {
+    let mut state = Session::default();
+    let turn = state
+        .begin_reply("read".into(), "prompt".into())
+        .unwrap()
+        .id;
+    let waiting = state.permissions.request(
+        turn,
+        PermissionRequest {
+            invocation_id: "call_read".into(),
+            tool_name: "read_file".into(),
+            requirement: permissions::PermissionRequirement::File {
+                path: "/project/notes.txt".into(),
+                access: permissions::FileAccess::Read,
+            },
+        },
+    );
+    let request = state.snapshot().approval.unwrap().id;
+
+    state.set_presentation(Presentation::Pet, None);
+    let original_pet_revision = state.presentation_revision();
+    state.set_presentation(Presentation::Full, None);
+    let full_revision = state.presentation_revision();
+    assert!(state
+        .resolve_approval_from(
+            Presentation::Pet,
+            original_pet_revision,
+            request,
+            ApprovalDecision::Once,
+            None
+        )
+        .is_err());
+
+    state.set_presentation(Presentation::Pet, None);
+    let current_pet_revision = state.presentation_revision();
+    assert!(state
+        .resolve_approval_from(
+            Presentation::Full,
+            full_revision,
+            request,
+            ApprovalDecision::Once,
+            None
+        )
+        .is_err());
+    assert!(state
+        .resolve_approval_from(
+            Presentation::Pet,
+            original_pet_revision,
+            request,
+            ApprovalDecision::Once,
+            None
+        )
+        .is_err());
+    assert_eq!(state.snapshot().approval.unwrap().id, request);
+
+    state
+        .resolve_approval_from(
+            Presentation::Pet,
+            current_pet_revision,
+            request,
+            ApprovalDecision::Once,
+            None,
+        )
+        .unwrap();
+    assert!(waiting.await.unwrap());
+    assert!(state.snapshot().approval.is_none());
+    assert!(state
+        .resolve_approval_from(
+            Presentation::Pet,
+            current_pet_revision,
+            request,
+            ApprovalDecision::Once,
+            None
+        )
+        .is_err());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unified_gate_denies_every_tool_before_opening_or_reading_the_file() {

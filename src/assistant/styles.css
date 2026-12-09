@@ -365,6 +365,10 @@
   background: var(--assistant-panel);
 }
 
+.assistant-root .assistant-approval:focus-visible {
+  outline-offset: -2px;
+}
+
 .assistant-approval h2 {
   margin: 0;
   font-size: 16px;

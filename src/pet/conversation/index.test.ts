@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConversationSnapshot, SharedDraft } from "../../assistant/conversation";
+import type { ApprovalCard, ConversationSnapshot, SharedDraft } from "../../assistant/conversation";
 import { mountPet } from "..";
 import type { PetBootstrapPayload } from "../types";
 import { createPetConversation } from ".";
@@ -50,8 +50,13 @@ function mockConversation(
         return bootstrap as never;
       }
       case "assistant_set_presentation": {
-        const { presentation } = args as { presentation: "pet" | "closed" };
-        if (presentation === "pet") publish({ presentation, presentationRevision: snapshot.presentationRevision + 1 });
+        const { presentation, target } = args as {
+          presentation: "pet" | "closed"; target?: ConversationSnapshot["target"];
+        };
+        if (presentation === "pet") publish({
+          presentation, presentationRevision: snapshot.presentationRevision + 1,
+          target: target ?? null, targetRevision: snapshot.targetRevision + 1,
+        });
         else listeners.get("deskmon-assistant-presentation-request")?.({
           id: 1, presentation, presentationRevision: snapshot.presentationRevision,
         });
@@ -70,6 +75,9 @@ function mockConversation(
         return null as never;
       case "assistant_list_skills":
         return [] as never;
+      case "assistant_resolve_approval":
+        publish({ approval: null });
+        break;
       case "assistant_stop_reply":
         publish({ replyRunning: false });
         break;
@@ -369,25 +377,68 @@ describe("桌宠对话", () => {
     }
   });
 
-  it("shows the approval type and opens its card without deciding", async () => {
+  const webApproval: ApprovalCard = {
+    id: 7, kind: "webSearch", toolName: "web_search", path: "",
+    oldText: null, newText: null, requiredLevel: null, directories: [],
+    webSearch: { query: "杭州 天气预报 10日", provider: "DeepSeek" },
+  };
+
+  it.each([["拒绝", "deny"], ["允许本次", "once"]])(
+    "shows the actual web search request beside the pet and handles %s in place",
+    async (label, decision) => {
+      const { root, publish } = await mountConversation();
+      publish({ replyRunning: true, approval: webApproval });
+      const card = root.querySelector<HTMLElement>('[aria-label="工具操作授权"]')!;
+      expect(card.hidden).toBe(false);
+      expect(card.textContent).toContain("网页搜索授权");
+      expect(card.textContent).toContain("DeepSeek");
+      expect(card.textContent).toContain(webApproval.webSearch!.query);
+      expect(invokeMock.mock.calls.some(([command]) => command === "assistant_resolve_approval")).toBe(false);
+
+      [...card.querySelectorAll("button")].find(button => button.textContent === label)!.click();
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("assistant_resolve_approval", {
+        approvalId: 7, decision, presentationRevision: 1,
+      }));
+      expect(invokeMock).not.toHaveBeenCalledWith("assistant_set_presentation", expect.objectContaining({
+        presentation: "full",
+      }));
+      await vi.waitFor(() => expect(card.hidden).toBe(true));
+    },
+  );
+
+  it("shows directory scope choices beside the pet and submits the selected path", async () => {
     const { root, publish } = await mountConversation();
     publish({
       replyRunning: true,
       approval: {
-        id: 7, kind: "webSearch", toolName: "web_search", path: "private query",
-        oldText: null, newText: null, requiredLevel: null, directories: [],
+        ...webApproval, kind: "directoryRead", toolName: "read_dir", path: "/samples/notes",
+        requiredLevel: 1, directories: ["/samples/notes", "/samples"],
       },
     });
-    const row = root.querySelector<HTMLElement>(".pet-conversation-request")!;
-    expect(row.hidden).toBe(false);
-    expect(row.textContent).toContain("网页搜索授权");
-    expect(row.textContent).not.toContain("private query");
-    expect(root.querySelector<HTMLButtonElement>(".pet-conversation-request-dot")!.hidden).toBe(true);
+    const card = root.querySelector<HTMLElement>('[aria-label="工具操作授权"]')!;
+    const directory = card.querySelector("select")!;
+    expect([...directory.options].map(option => option.value)).toEqual(["/samples/notes", "/samples"]);
+    directory.value = "/samples";
+    publish({ replyRunning: true });
+    expect(card.querySelector("select")?.value).toBe("/samples");
+    [...card.querySelectorAll("button")].find(button => button.textContent === "本会话允许读取所选目录")!.click();
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("assistant_resolve_approval", {
+      approvalId: 7, decision: "sessionDirectory", directory: "/samples", presentationRevision: 1,
+    }));
+  });
 
-    row.querySelector("button")!.click();
+  it("opens the pet approval from the status dot without granting it", async () => {
+    const { root, publish } = await mountConversation();
+    const indicator = root.querySelector<HTMLButtonElement>(".pet-conversation-request-dot")!;
+    publish({ replyRunning: true, approval: webApproval, presentation: "closed", presentationRevision: 2 });
+    expect(indicator.hidden).toBe(false);
+    indicator.click();
     expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
-      presentation: "full", presentationRevision: 1, target: { kind: "approval", id: 7 },
+      presentation: "pet", presentationRevision: 2, target: { kind: "approval", id: 7 },
     });
+    const card = root.querySelector<HTMLElement>('[aria-label="工具操作授权"]')!;
+    await vi.waitFor(() => expect(document.activeElement).toBe(card));
+    expect(indicator.hidden).toBe(true);
     expect(invokeMock.mock.calls.some(([command]) => command === "assistant_resolve_approval")).toBe(false);
   });
 

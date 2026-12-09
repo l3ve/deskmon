@@ -15,6 +15,11 @@ function conversation(state: Record<string, unknown>) {
   let snapshot = {
     revision: 1,
     scopeId: 1,
+    presentation: "full",
+    presentationRevision: 1,
+    target: null,
+    targetRevision: 0,
+    draft: { parts: [], selection: { start: 0, end: 0 }, revision: 0 },
     keyConfigured: true,
     providerName: "DeepSeek",
     messages: [],
@@ -75,6 +80,7 @@ it.each([["拒绝", "deny"], ["允许本次", "once"]])(
     buttons.find(button => button.textContent === label)!.click();
     await vi.waitFor(() => expect(receive).toHaveBeenCalledWith("assistant_resolve_approval", {
       approvalId: 8,
+      presentationRevision: 1,
       decision,
     }));
   },
