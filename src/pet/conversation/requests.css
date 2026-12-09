@@ -1,9 +1,11 @@
 .pet-conversation-request {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 8px;
   color: var(--assistant-text);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .pet-conversation-request button {

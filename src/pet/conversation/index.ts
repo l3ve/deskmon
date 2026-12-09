@@ -1,7 +1,7 @@
 import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowUp, createElement as createLucideElement, Square } from "lucide";
+import { ArrowUp, createElement as createLucideElement, Maximize2, Square } from "lucide";
 import { DraftComposer } from "../../assistant/composer";
 import {
   completePresentationHandoff, CONVERSATION_STATE_EVENT, ConversationDraft,
@@ -15,6 +15,7 @@ import { clampPointToRect } from "../geometry";
 import {
   conversationLayout, conversationWorkspace, type ConversationMonitor,
 } from "./layout";
+import { CompactReply } from "./reply";
 import { createPendingRequestView } from "./requests";
 
 interface ConversationEnvironment {
@@ -53,10 +54,10 @@ export function createPetConversation(options: PetConversationOptions): PetConve
 
 class PetConversation {
   private readonly panel = document.createElement("section");
-  private readonly reply = document.createElement("section");
-  private readonly replyText = document.createElement("p");
+  private readonly reply = new CompactReply(target => void this.switchTo("full", target));
   private readonly requests: ReturnType<typeof createPendingRequestView>;
   private readonly composerBar = document.createElement("div");
+  private readonly expandDraft = document.createElement("button");
   private readonly send = document.createElement("button");
   private readonly feedback = document.createElement("div");
   private readonly countdownHint = document.createElement("div");
@@ -65,6 +66,7 @@ class PetConversation {
     () => void this.submit(),
     () => this.draft.changed(),
   );
+  private readonly input = this.editor.root.querySelector<HTMLElement>('[role="textbox"]')!;
   private readonly draft = new ConversationDraft("pet", this.editor, message => this.report(message));
   private environment: ConversationEnvironment | null = null;
   private snapshot: ConversationSnapshot | null = null;
@@ -98,12 +100,8 @@ class PetConversation {
     this.panel.className = "pet-conversation";
     this.panel.setAttribute("aria-label", "桌宠对话");
     this.panel.hidden = true;
-    this.reply.className = "pet-conversation-reply";
-    this.reply.dataset.petHitRegion = "";
-    this.reply.hidden = true;
-    this.replyText.className = "pet-conversation-reply-text";
     this.requests = createPendingRequestView(options.root, options.canvas, target => void this.switchTo("full", target));
-    this.reply.append(this.replyText, this.requests.row);
+    this.reply.root.append(this.requests.row);
     this.composerBar.className = "pet-conversation-bar";
     this.composerBar.dataset.petHitRegion = "";
     this.send.type = "button";
@@ -112,18 +110,24 @@ class PetConversation {
       if (this.snapshot?.replyRunning) void this.stop();
       else void this.submit();
     });
-    const input = this.editor.root.querySelector('[role="textbox"]');
-    input?.removeAttribute("aria-describedby");
-    input?.setAttribute("aria-placeholder", "问点什么…");
-    if (input instanceof HTMLElement) input.dataset.placeholder = "问点什么…";
-    this.composerBar.append(this.editor.root, this.send);
+    this.input.removeAttribute("aria-describedby");
+    this.input.setAttribute("aria-placeholder", "问点什么…");
+    this.input.dataset.placeholder = "问点什么…";
+    this.expandDraft.type = "button";
+    this.expandDraft.className = "pet-conversation-icon";
+    this.expandDraft.hidden = true;
+    this.expandDraft.setAttribute("aria-label", "展开编辑");
+    this.expandDraft.dataset.tooltip = "展开编辑";
+    this.expandDraft.append(createLucideElement(Maximize2, { width: 16, height: 16 }));
+    this.expandDraft.addEventListener("click", () => void this.switchTo("full", { kind: "editor" }));
+    this.composerBar.append(this.editor.root, this.expandDraft, this.send);
     this.feedback.className = "pet-conversation-feedback";
     this.feedback.dataset.petHitRegion = "";
     this.feedback.setAttribute("role", "status");
     this.countdownHint.className = "pet-conversation-countdown-hint";
     this.countdownHint.setAttribute("role", "status");
     this.countdownHint.hidden = true;
-    this.panel.append(this.reply, this.composerBar, this.feedback, this.countdownHint);
+    this.panel.append(this.reply.root, this.composerBar, this.feedback, this.countdownHint);
     options.root.append(this.panel);
     if (typeof ResizeObserver === "function") {
       new ResizeObserver(() => void this.project()).observe(this.panel);
@@ -373,7 +377,10 @@ class PetConversation {
     if (!this.isOpen || !this.nativeReady || !this.environment?.visible) return Promise.resolve();
     this.projectionPending = true;
     if (!this.projection) {
-      this.projection = this.flushProjection().finally(() => { this.projection = null; });
+      this.projection = Promise.resolve().then(() => this.flushProjection()).finally(() => {
+        this.projection = null;
+        if (this.projectionPending) return this.project();
+      });
     }
     return this.projection;
   }
@@ -388,12 +395,20 @@ class PetConversation {
       const previous = this.dragging ? this.layout : undefined;
       const width = previous?.panelWidth ?? unlockedWidth;
       this.panel.style.width = `${width}px`;
-      const measure = (measuredWidth: number) => ({ width: measuredWidth, height: this.panel.offsetHeight || 42 });
+      this.panel.style.setProperty("--pet-conversation-available-height", `${Math.max(1, Math.floor(area.height - 16))}px`);
+      const measure = (measuredWidth: number) => {
+        this.expandDraft.hidden = true;
+        this.expandDraft.hidden = this.input.scrollHeight <= this.input.clientHeight;
+        this.reply.measureOverflow();
+        const scrollable = this.panel.scrollHeight > this.panel.clientHeight;
+        this.panel.classList.toggle("pet-conversation-scrollable", scrollable);
+        return { width: measuredWidth, height: this.panel.offsetHeight || 42 };
+      };
       const composerCenter = () => this.composerBar.offsetTop + (this.composerBar.offsetHeight || 42) / 2;
       let layout = conversationLayout(pet, area, measure(width), composerCenter(), previous);
       if (layout.panelWidth !== width) {
         this.panel.style.width = `${layout.panelWidth}px`;
-        layout = conversationLayout(pet, area, measure(width), composerCenter());
+        layout = conversationLayout(pet, area, measure(layout.panelWidth), composerCenter());
       }
       const focus = this.focusPending && !this.screenshotActive;
       this.focusPending = false;
@@ -478,10 +493,7 @@ class PetConversation {
     if (!snapshot) return;
     const latest = snapshot.messages[snapshot.messages.length - 1];
     const reply = latest?.role === "assistant" ? latest : null;
-    this.reply.hidden = !reply?.text && !snapshot.replyRunning && !this.requests.hasPending;
-    const waiting = snapshot.replyRunning && !this.requests.hasPending;
-    this.replyText.textContent = reply?.text || (waiting ? "正在等待回复…" : "");
-    this.reply.setAttribute("aria-busy", String(waiting));
+    this.reply.update(reply, snapshot.replyRunning, this.requests.hasPending);
     const running = snapshot.replyRunning;
     const label = running ? "停止回复" : "发送";
     if (this.send.getAttribute("aria-label") !== label) {
@@ -512,5 +524,6 @@ class PetConversation {
       this.feedback.append(settings);
     }
     this.feedback.hidden = !this.feedback.childNodes.length;
+    void this.project();
   }
 }

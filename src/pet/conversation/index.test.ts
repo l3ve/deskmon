@@ -89,14 +89,15 @@ async function mountConversation(position = { x: 200, y: 200 }) {
   const input = root.querySelector<HTMLElement>('[role="textbox"]')!;
   // jsdom makes contenteditable focusable from the attribute but does not reflect the property.
   input.setAttribute("contenteditable", "true");
-  await conversation.anchorChanged({
+  const environment = {
     petDimensions: { width: 104, height: 104 },
     alwaysOnTop: true,
     visible: true,
-  });
+  };
+  await conversation.anchorChanged(environment);
   await conversation.start();
   await conversation.toggle();
-  return { root, canvas, input, publish, conversation, position };
+  return { root, canvas, input, publish, conversation, position, environment };
 }
 
 describe("桌宠对话", () => {
@@ -140,6 +141,91 @@ describe("桌宠对话", () => {
     expect(invokeMock).toHaveBeenCalledWith("assistant_stop_reply");
     expect(root.textContent).toContain("你好，我可以");
     expect(root.querySelector('button[aria-label="发送"]')).toBeTruthy();
+  });
+
+  it.each([
+    ["code", "```ts\nconst text = 'rich payload';\n```", []],
+    ["chart", '```deskmon-chart\n{"title":"rich payload"}\n```', []],
+    ["search details", "", [{ query: "江南", results: [{ title: "rich payload", url: "https://example.test" }] }]],
+  ] as const)("can open a reply containing only %s", async (_name, text, searches) => {
+    const { root, publish } = await mountConversation();
+    publish({ messages: [{ role: "assistant", replyId: 12, text, webSearches: searches.map(search => ({
+      ...search, results: [...search.results],
+    })) }] });
+
+    expect(root.textContent).not.toContain("rich payload");
+    const expand = [...root.querySelectorAll("button")].find(button => button.textContent === "展开全文");
+    expect(expand?.hidden).toBe(false);
+    expand?.click();
+
+    expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
+      presentation: "full", presentationRevision: 1, target: { kind: "reply", id: 12 },
+    });
+  });
+
+  it("opens the same streaming reply when its preview outgrows the available width", async () => {
+    const { root, publish, conversation, environment } = await mountConversation();
+    publish({ replyRunning: true, messages: [{
+      role: "assistant", replyId: 32, text: "**第一段**\n\n- 第二段\n- 第三段",
+    }] });
+    const body = [...root.querySelectorAll("p")].find(element => element.textContent?.startsWith("第一段"));
+    expect(body?.textContent).toBe("第一段\n• 第二段\n• 第三段");
+    const expand = [...root.querySelectorAll("button")].find(button => button.textContent === "展开全文");
+    expect(expand?.hidden).toBe(true);
+
+    // jsdom has no layout. Provide the wrapped text dimensions for the next projection.
+    Object.defineProperties(body!, { clientHeight: { value: 95 }, scrollHeight: { value: 114 } });
+    await conversation.anchorChanged(environment);
+
+    expect(expand?.hidden).toBe(false);
+    expand?.click();
+    expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
+      presentation: "full", presentationRevision: 1, target: { kind: "reply", id: 32 },
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith("assistant_stop_reply");
+  });
+
+  it("opens the cited reply's source section after the document collection is turned off", async () => {
+    const { root, publish } = await mountConversation();
+    publish({ documentCollectionEnabled: false, messages: [{
+      role: "assistant", replyId: 27, text: "资料结论",
+      documentCitations: [1, 2].map(id => ({
+        id, marker: `资料${id}`, relativePath: `笔记${id}.md`, excerpt: "源文件原文",
+        location: { kind: "lines", heading: null, startLine: 1, endLine: 2 },
+      })),
+    }] });
+
+    const citations = [...root.querySelectorAll("button")].find(button => button.textContent === "资料引用 · 2");
+    expect(citations?.hidden).toBe(false);
+    expect(root.textContent).not.toContain("源文件原文");
+    citations?.click();
+
+    expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
+      presentation: "full", presentationRevision: 1, target: { kind: "citations", id: 27 },
+    });
+  });
+
+  it("opens a draft that exceeds the compact input while keeping the draft and stop action available", async () => {
+    const { root, input, publish } = await mountConversation();
+    publish({ replyRunning: true });
+    const expand = () => root.querySelector<HTMLButtonElement>('button[aria-label="展开编辑"]');
+    expect(expand()?.hidden).toBe(true);
+
+    Object.defineProperties(input, { clientHeight: { value: 90 }, scrollHeight: { value: 110 } });
+    const text = "一\n二\n三\n四\n五";
+    input.textContent = text;
+    input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+
+    await vi.waitFor(() => expect(expand()?.hidden).toBe(false));
+    expect(root.querySelector('button[aria-label="停止回复"]')?.closest("[hidden]")).toBeNull();
+    expand()?.click();
+
+    expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
+      presentation: "full", presentationRevision: 1, target: { kind: "editor" },
+    });
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("assistant_save_draft", expect.objectContaining({
+      parts: [{ type: "text", text }],
+    })));
   });
 
   it("keeps the conversation visible during screenshot capture, then folds on Escape", async () => {
