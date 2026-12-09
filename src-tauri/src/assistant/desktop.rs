@@ -794,9 +794,13 @@ pub(crate) async fn assistant_choose_attachments(
     window: WebviewWindow,
 ) -> Result<Vec<PathBuf>, String> {
     require_active_conversation_window(&window)?;
-    tauri::async_runtime::spawn_blocking(move || pick_files(&window, "选择附件"))
-        .await
-        .map_err(|_| "暂时无法打开文件选择器")?
+    tauri::async_runtime::spawn_blocking(move || {
+        // A macOS sheet follows the pet's small window, which can sit at the screen edge.
+        let parent = (window.label() == WINDOW).then_some(&window);
+        pick_files(window.app_handle(), "选择附件", parent)
+    })
+    .await
+    .map_err(|_| "暂时无法打开文件选择器")?
 }
 
 #[tauri::command]

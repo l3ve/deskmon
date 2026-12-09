@@ -11,12 +11,16 @@ pub(crate) fn pick_folder(app: &AppHandle, title: &str) -> Result<Option<PathBuf
         .transpose()
 }
 
-pub(crate) fn pick_files(window: &WebviewWindow, title: &str) -> Result<Vec<PathBuf>, String> {
-    window
-        .dialog()
-        .file()
-        .set_title(title)
-        .set_parent(window)
+pub(crate) fn pick_files(
+    app: &AppHandle,
+    title: &str,
+    parent: Option<&WebviewWindow>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut dialog = app.dialog().file().set_title(title);
+    if let Some(parent) = parent {
+        dialog = dialog.set_parent(parent);
+    }
+    dialog
         .blocking_pick_files()
         .unwrap_or_default()
         .into_iter()

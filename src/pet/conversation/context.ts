@@ -6,7 +6,7 @@ import type { AddAttachmentsResult } from "../../assistant/attachments";
 import type { ConversationSnapshot, DraftCheck } from "../../assistant/conversation";
 import { attachmentIds, prepareDraft, sameDraft, type DraftPart } from "../../assistant/draft";
 import { listSkills, SKILLS_CHANGED_EVENT } from "../../assistant/skills";
-import { BookOpen, createElement as createLucideElement, Plus } from "lucide";
+import { AtSign, BookOpen, createElement as createLucideElement, Paperclip } from "lucide";
 import {
   DOCUMENT_COLLECTION_CHANGED, getDocumentCollectionChatState, type DocumentCollectionChatState,
 } from "../../documentCollectionClient";
@@ -23,11 +23,8 @@ interface ContextOptions {
 }
 
 export class PetConversationContext {
-  private readonly plus = document.createElement("button");
-  private readonly menu = document.createElement("div");
   private readonly addFile = document.createElement("button");
   private readonly reference = document.createElement("button");
-  private readonly collectionChoice = document.createElement("button");
   private readonly collectionShortcut = document.createElement("button");
   private collection: DocumentCollectionChatState | null = null;
   private changingCollection = false;
@@ -41,73 +38,29 @@ export class PetConversationContext {
   private validationError = "";
 
   constructor(
-    panel: HTMLElement,
     private readonly bar: HTMLElement,
-    popovers: HTMLElement,
     private readonly editor: DraftComposer,
     private readonly options: ContextOptions,
   ) {
-    this.plus.type = "button";
-    this.plus.className = "pet-conversation-icon pet-conversation-plus";
-    this.plus.setAttribute("aria-label", "更多输入选项");
-    this.plus.setAttribute("aria-controls", "pet-conversation-input-options");
-    this.plus.setAttribute("aria-haspopup", "menu");
-    this.plus.setAttribute("aria-expanded", "false");
-    this.plus.dataset.tooltip = "更多输入选项";
-    this.plus.append(createLucideElement(Plus, { width: 19, height: 19 }));
-    this.menu.className = "pet-conversation-options pet-conversation-popover";
-    this.menu.id = "pet-conversation-input-options";
-    this.menu.setAttribute("role", "menu");
-    this.menu.setAttribute("aria-label", "更多输入选项");
-    this.menu.dataset.petHitRegion = "";
-    this.menu.hidden = true;
-    for (const [item, label] of [
-      [this.addFile, "添加附件"], [this.reference, "引用附件或 Skill"], [this.collectionChoice, "使用资料集"],
+    for (const [button, label, icon] of [
+      [this.addFile, "添加附件", Paperclip],
+      [this.reference, "引用附件或 Skill", AtSign],
+      [this.collectionShortcut, "使用资料集", BookOpen],
     ] as const) {
-      item.type = "button";
-      item.tabIndex = -1;
-      item.textContent = label;
-      item.setAttribute("role", "menuitem");
+      button.type = "button";
+      button.className = "pet-conversation-icon";
+      button.setAttribute("aria-label", label);
+      button.dataset.tooltip = label;
+      button.append(createLucideElement(icon, { width: 18, height: 18 }));
     }
-    this.collectionChoice.setAttribute("role", "menuitemcheckbox");
-    this.collectionShortcut.type = "button";
-    this.collectionShortcut.className = "pet-conversation-icon pet-conversation-collection";
-    this.collectionShortcut.setAttribute("aria-label", "使用资料集");
-    this.collectionShortcut.append(createLucideElement(BookOpen, { width: 18, height: 18 }));
-    this.menu.append(this.addFile, this.reference, this.collectionChoice);
-    bar.prepend(this.plus);
-    editor.root.after(this.collectionShortcut);
+    this.collectionShortcut.classList.add("pet-conversation-collection");
+    bar.append(this.addFile, this.reference, this.collectionShortcut);
     this.renderCollection(false);
-    popovers.append(this.menu);
-    this.plus.addEventListener("click", () => {
-      if (this.menu.hidden) this.showMenu();
-      else this.dismiss();
-    });
-    this.plus.addEventListener("keydown", event => {
-      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-      event.preventDefault();
-      this.showMenu(event.key === "ArrowUp");
-    });
-    this.menu.addEventListener("keydown", event => this.onMenuKey(event));
     this.addFile.addEventListener("click", () => this.chooseAttachments());
     this.reference.addEventListener("click", () => {
-      if (!this.options.isInteractive()) return;
-      this.dismiss(false);
-      this.editor.openReferencePicker();
-    });
-    this.collectionChoice.addEventListener("click", () => {
-      this.dismiss();
-      void this.toggleCollection();
+      if (this.options.isInteractive()) this.editor.openReferencePicker();
     });
     this.collectionShortcut.addEventListener("click", () => void this.toggleCollection());
-    panel.addEventListener("focusout", event => {
-      if (!this.menu.hidden && event.relatedTarget instanceof Node
-        && event.relatedTarget !== this.plus && !this.menu.contains(event.relatedTarget)) this.dismiss(false);
-    });
-    document.addEventListener("pointerdown", event => {
-      if (!this.menu.hidden && event.target instanceof Node
-        && !this.plus.contains(event.target) && !this.menu.contains(event.target)) this.dismiss();
-    });
   }
 
   get hasOwnedDialog(): boolean { return this.filePicker !== null; }
@@ -132,13 +85,11 @@ export class PetConversationContext {
   }
 
   async settleAttachments(): Promise<void> {
-    this.dismiss(false);
     await this.filePicker;
     await this.addQueue;
   }
 
   close(): void {
-    this.dismiss(false);
     this.bar.classList.remove("is-dropping");
     window.clearTimeout(this.validationTimer);
     this.validationKey = "";
@@ -153,10 +104,6 @@ export class PetConversationContext {
     const state = this.collection?.availability === "updating" ? "资料集更新中"
       : this.collection?.availability === "unavailable" ? "资料集暂不可用" : "";
     const disabled = !configured || !snapshot || snapshot.submitting || sending || this.changingCollection;
-    this.collectionChoice.disabled = disabled;
-    this.collectionChoice.setAttribute("aria-checked", String(enabled));
-    this.collectionChoice.textContent = configured ? ["使用资料集", state].filter(Boolean).join(" · ")
-      : "使用资料集 · 未配置";
     this.collectionShortcut.hidden = !configured;
     this.collectionShortcut.disabled = disabled;
     this.collectionShortcut.setAttribute("aria-pressed", String(enabled));
@@ -243,13 +190,6 @@ export class PetConversationContext {
     if (removed.length) void this.removeUnusedAttachments(snapshot, removed);
   }
 
-  dismiss(restoreFocus = true): void {
-    if (this.menu.hidden) return;
-    this.menu.hidden = true;
-    this.plus.setAttribute("aria-expanded", "false");
-    if (restoreFocus) this.editor.focus();
-  }
-
   private async refreshSkills(): Promise<void> {
     const origin = this.options.snapshot();
     if (!origin || !this.options.isInteractive()) return;
@@ -279,7 +219,6 @@ export class PetConversationContext {
         this.options.changed();
         if (this.options.isInteractive() && this.owns(snapshot)) this.editor.focus();
       });
-    this.dismiss(false);
     this.options.changed();
   }
 
@@ -340,32 +279,5 @@ export class PetConversationContext {
     const current = this.options.snapshot();
     return current?.presentation === "pet" && current.scopeId === origin.scopeId
       && current.presentationRevision === origin.presentationRevision;
-  }
-
-  private showMenu(last = false): void {
-    if (!this.options.isInteractive()) return;
-    this.menu.hidden = false;
-    this.plus.setAttribute("aria-expanded", "true");
-    const items = this.menuItems();
-    items[last ? items.length - 1 : 0]?.focus();
-  }
-
-  private menuItems(): HTMLButtonElement[] {
-    return [this.addFile, this.reference, this.collectionChoice].filter(item => !item.hidden && !item.disabled);
-  }
-
-  private onMenuKey(event: KeyboardEvent): void {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      this.dismiss();
-      return;
-    }
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    event.preventDefault();
-    const items = this.menuItems();
-    const current = items.indexOf(document.activeElement as HTMLButtonElement);
-    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
-      : (current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
-    items[next]?.focus();
   }
 }

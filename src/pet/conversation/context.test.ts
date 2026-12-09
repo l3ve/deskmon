@@ -99,28 +99,6 @@ describe("桌宠对话的输入上下文", () => {
     vi.unstubAllGlobals();
   });
 
-  it("opens the plus menu on activation and returns focus to the input when dismissed", async () => {
-    const { canvas, conversation, input, root } = await mount();
-    const plus = root.querySelector<HTMLButtonElement>('[aria-label="更多输入选项"]')!;
-    const menu = root.querySelector<HTMLElement>('[role="menu"]')!;
-    expect(menu.hidden).toBe(true);
-
-    plus.click();
-    expect(plus.getAttribute("aria-expanded")).toBe("true");
-    expect(document.activeElement?.textContent).toBe("添加附件");
-    key(document.activeElement as HTMLElement, "ArrowDown");
-    expect(document.activeElement?.textContent).toBe("引用附件或 Skill");
-    key(document.activeElement as HTMLElement, "Escape");
-    expect(menu.hidden).toBe(true);
-    expect(document.activeElement).toBe(input);
-    expect(conversation.isOpen).toBe(true);
-
-    plus.click();
-    canvas.dispatchEvent(new Event("pointerdown", { bubbles: true }));
-    expect(menu.hidden).toBe(true);
-    expect(document.activeElement).toBe(input);
-  });
-
   it("keeps the input visible while the native picker is open and inserts its removable reference at the caret", async () => {
     const { conversation, handle, input, publish, root } = await mount();
     const manual: Attachment = {
@@ -145,8 +123,7 @@ describe("桌宠对话的输入上下文", () => {
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
-    root.querySelector<HTMLButtonElement>('[aria-label="更多输入选项"]')!.click();
-    (document.activeElement as HTMLButtonElement).click();
+    root.querySelector<HTMLButtonElement>('[aria-label="添加附件"]')!.click();
     expect(ipc).toHaveBeenCalledWith("assistant_choose_attachments");
     otherApplicationActive = true;
     conversation.sampleCursor(200);
@@ -184,16 +161,15 @@ describe("桌宠对话的输入上下文", () => {
     input.textContent = "前后";
     window.getSelection()!.collapse(input.firstChild, 1);
     input.dispatchEvent(new InputEvent("input", { bubbles: true }));
-    const plus = root.querySelector<HTMLButtonElement>('[aria-label="更多输入选项"]')!;
-    plus.click();
-    (document.activeElement as HTMLButtonElement).click();
+    const attach = root.querySelector<HTMLButtonElement>('[aria-label="添加附件"]')!;
+    attach.click();
 
     await conversation.toggle();
     try {
       expect(conversation.isOpen).toBe(true);
       expect(ipc).not.toHaveBeenCalledWith("assistant_complete_presentation_handoff", expect.anything());
-      plus.click();
-      expect(plus.getAttribute("aria-expanded")).toBe("false");
+      attach.click();
+      expect(ipc.mock.calls.filter(([command]) => command === "assistant_choose_attachments")).toHaveLength(1);
     } finally {
       finishPicking([item.path]);
     }
@@ -249,7 +225,7 @@ describe("桌宠对话的输入上下文", () => {
     expect(ipc).not.toHaveBeenCalledWith("assistant_add_attachments", { paths: ["/tmp/too-late.txt"] });
   });
 
-  it("searches available references from the plus menu and from @ without sending the draft", async () => {
+  it("searches available references from the @ button and by typing @ without sending the draft", async () => {
     const { handle, input, listeners, publish, root } = await mount();
     publish({ attachments: [
       { id: 7, name: "手册.txt", path: "/tmp/手册.txt", kind: "text", sent: true, unavailable: false },
@@ -265,9 +241,8 @@ describe("桌宠对话的输入上下文", () => {
     listeners.get("deskmon-assistant-skills")?.(undefined);
     await Promise.resolve();
 
-    root.querySelector<HTMLButtonElement>('[aria-label="更多输入选项"]')!.click();
-    key(document.activeElement as HTMLElement, "ArrowDown");
-    (document.activeElement as HTMLButtonElement).click();
+    expect(root.querySelector('[aria-label="更多输入选项"]')).toBeNull();
+    root.querySelector<HTMLButtonElement>('[aria-label="引用附件或 Skill"]')!.click();
     const search = root.querySelector<HTMLInputElement>('[aria-label="搜索 Skill 或附件"]')!;
     expect(document.activeElement).toBe(search);
     expect(root.querySelector('[role="listbox"]')?.textContent).not.toMatch(/不可用|已停用/);
@@ -328,12 +303,10 @@ describe("桌宠对话的输入上下文", () => {
     expect(shortcut.dataset.tooltip).toContain("更新中");
     shortcut.click();
     await vi.waitFor(() => expect(shortcut.getAttribute("aria-pressed")).toBe("true"));
-    root.querySelector<HTMLButtonElement>('[aria-label="更多输入选项"]')!.click();
-    const menuToggle = root.querySelector<HTMLButtonElement>('[role="menuitemcheckbox"]')!;
-    expect(menuToggle.getAttribute("aria-checked")).toBe("true");
-    expect(menuToggle.textContent).toContain("更新中");
-    await vi.waitFor(() => expect(menuToggle.disabled).toBe(false));
-    menuToggle.click();
+    expect(shortcut.dataset.tooltip).toBe("资料集已开启 · 资料集更新中");
+    expect(root.querySelectorAll('[aria-label="使用资料集"]')).toHaveLength(1);
+    await vi.waitFor(() => expect(shortcut.disabled).toBe(false));
+    shortcut.click();
     await vi.waitFor(() => expect(shortcut.getAttribute("aria-pressed")).toBe("false"));
     await vi.waitFor(() => expect(shortcut.disabled).toBe(false));
     shortcut.click();

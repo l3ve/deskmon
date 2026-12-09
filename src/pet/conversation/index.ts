@@ -131,13 +131,10 @@ class PetConversation {
     this.expandDraft.dataset.tooltip = "展开编辑";
     this.expandDraft.append(createLucideElement(Maximize2, { width: 16, height: 16 }));
     this.expandDraft.addEventListener("click", () => void this.switchTo("full", { kind: "editor" }));
-    this.composerBar.append(this.editor.root, this.expandDraft, this.send);
-    const popovers = document.createElement("div");
-    popovers.className = "pet-conversation-popovers";
+    this.composerBar.append(this.editor.root, this.expandDraft);
     this.referencePopup.className = "pet-conversation-references pet-conversation-popover";
     this.referencePopup.dataset.petHitRegion = "";
-    popovers.append(this.referencePopup);
-    this.context = new PetConversationContext(this.panel, this.composerBar, popovers, this.editor, {
+    this.context = new PetConversationContext(this.composerBar, this.editor, {
       snapshot: () => this.snapshot,
       refreshSnapshot: async () => this.accept(await invoke<ConversationSnapshot>("assistant_snapshot", { loadKey: false })),
       isInteractive: () => this.isOpen && !this.screenshotActive && this.pendingHandoff === null,
@@ -149,13 +146,14 @@ class PetConversation {
       feedback: message => this.report(message),
       changed: () => this.render(),
     });
+    this.composerBar.append(this.send);
     this.feedback.className = "pet-conversation-feedback";
     this.feedback.dataset.petHitRegion = "";
     this.feedback.setAttribute("role", "status");
     this.countdownHint.className = "pet-conversation-countdown-hint";
     this.countdownHint.setAttribute("role", "status");
     this.countdownHint.hidden = true;
-    this.panel.append(this.reply.root, this.composerBar, popovers, this.feedback, this.countdownHint);
+    this.panel.append(this.reply.root, this.composerBar, this.referencePopup, this.feedback, this.countdownHint);
     options.root.append(this.panel);
     if (typeof ResizeObserver === "function") {
       new ResizeObserver(() => void this.project()).observe(this.panel);
