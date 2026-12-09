@@ -35,7 +35,8 @@ struct DelegateState {
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "DeskmonRequestNotificationDelegate"]
-    #[ivars = DelegateState]
+    // objc2 cannot register inline ivars with the u128 launch token's 16-byte alignment.
+    #[ivars = Box<DelegateState>]
     struct RequestNotificationDelegate;
 
     unsafe impl NSObjectProtocol for RequestNotificationDelegate {}
@@ -114,11 +115,12 @@ pub(super) fn register(
 
     DELEGATE.with(|slot| {
         let delegate = slot.get_or_init(|| {
-            let delegate = RequestNotificationDelegate::alloc().set_ivars(DelegateState {
-                app: app.clone(),
-                launch: rand::random(),
-                open_request,
-            });
+            let delegate =
+                RequestNotificationDelegate::alloc().set_ivars(Box::new(DelegateState {
+                    app: app.clone(),
+                    launch: rand::random(),
+                    open_request,
+                }));
             // SAFETY: Initialize the NSObject subclass after setting its Rust ivars.
             unsafe { msg_send![super(delegate), init] }
         });
@@ -177,5 +179,17 @@ fn foreground_alert_options() -> UNNotificationPresentationOptions {
     } else {
         #[allow(deprecated)]
         UNNotificationPresentationOptions::Alert
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RequestNotificationDelegate;
+    use objc2::ClassType;
+
+    #[test]
+    fn registers_request_notification_delegate_class() {
+        let class = RequestNotificationDelegate::class();
+        assert_eq!(class.name(), c"DeskmonRequestNotificationDelegate");
     }
 }
