@@ -10,19 +10,40 @@ import {
   type ConversationPresentation, type PresentationHandoff,
 } from "../../assistant/conversation";
 import type { DraftPart } from "../../assistant/draft";
-import type { Point } from "../../geometry";
+import type { Dimensions, Point } from "../../geometry";
+import { clampPointToRect } from "../geometry";
 import { PetConversationContext } from "./context";
-import type { WindowFramePayload } from "../types";
 import {
-  conversationLayout, conversationWorkspace, type ConversationEnvironment, type ConversationPlacement,
+  conversationLayout, conversationWorkspace, type ConversationMonitor,
 } from "./layout";
 import { CompactReply } from "./reply";
 import { createPendingRequestView } from "./requests";
 
+interface ConversationEnvironment {
+  petDimensions: Dimensions;
+  alwaysOnTop: boolean;
+  visible: boolean;
+  legacyAnchor?: Point;
+}
+
+interface ConversationDesktopFrame {
+  position: Point;
+  cursor: Point;
+  monitors?: ConversationMonitor[];
+  windowFocused: boolean;
+  otherApplicationActive: boolean;
+  leftButtonDown: boolean;
+}
+
+interface TrackedPetPosition {
+  position: Point;
+  scaleFactor: number;
+}
+
 interface PetConversationOptions {
   root: HTMLElement;
   canvas: HTMLCanvasElement;
-  onVisibilityChanged(open: boolean): void | Promise<void>;
+  onVisibilityChanged(open: boolean, tracked?: TrackedPetPosition): void | Promise<void>;
 }
 
 const panelWidth = 360;
@@ -61,7 +82,12 @@ class PetConversation {
   private stopping = false;
   private screenshotActive = false;
   private dragging = false;
-  private placement: ConversationPlacement = "right";
+  private dragRequest = 0;
+  private monitors: ConversationMonitor[] = [];
+  private petPosition: Point | null = null;
+  private settledPosition: Point | null = null;
+  private anchorToPersist: Point | null = null;
+  private layout: ReturnType<typeof conversationLayout> | undefined;
   private focusPending = false;
   private projectionPending = false;
   private projection: Promise<void> | null = null;
@@ -135,7 +161,7 @@ class PetConversation {
 
   get isOpen(): boolean { return !this.panel.hidden; }
   get waiting(): boolean { return !!this.snapshot?.replyRunning; }
-  get facing(): "left" | "right" { return this.placement === "left" ? "left" : "right"; }
+  get facing(): "left" | "right" { return this.layout?.placement === "left" ? "left" : "right"; }
 
   async start(): Promise<void> {
     await Promise.all([
@@ -165,7 +191,37 @@ class PetConversation {
   }
 
   setDragging(dragging: boolean): void {
+    if (this.dragging === dragging) return;
     this.dragging = dragging;
+    if (!dragging) {
+      this.dragRequest += 1;
+      this.petPosition = this.settledPosition;
+      void this.project().catch(() => {});
+    }
+  }
+
+  async moveDrag(offset: Point, released: boolean): Promise<void> {
+    if (!this.dragging || !this.isOpen) return;
+    const request = ++this.dragRequest;
+    try {
+      const frame = await invoke<ConversationDesktopFrame>("get_pet_conversation_frame", { includeMonitors: released });
+      if (request !== this.dragRequest || !this.isOpen || !this.environment) return;
+      const position = { x: frame.cursor.x - offset.x, y: frame.cursor.y - offset.y };
+      if (released) {
+        this.dragging = false;
+        this.monitors = frame.monitors ?? this.monitors;
+        const dimensions = this.environment.petDimensions;
+        const area = conversationWorkspace({ ...position, ...dimensions }, this.monitors);
+        this.settledPosition = clampPointToRect(position, area, dimensions);
+        this.anchorToPersist = this.settledPosition;
+        this.petPosition = this.settledPosition;
+      } else {
+        this.petPosition = position;
+      }
+      await this.project();
+    } catch {
+      if (released && request === this.dragRequest) this.setDragging(false);
+    }
   }
 
   setScreenshotActive(active: boolean): void {
@@ -188,7 +244,7 @@ class PetConversation {
   }
 
   sampleCursor(time: number): void {
-    if (this.screenshotActive || !this.isOpen || !this.nativeReady || this.projection || this.cursorSampleInFlight ||
+    if (this.screenshotActive || this.dragging || !this.isOpen || !this.nativeReady || this.projection || this.cursorSampleInFlight ||
       time - this.lastCursorSample < nativeSampleInterval) return;
     this.lastCursorSample = time;
     this.cursorSampleInFlight = true;
@@ -200,7 +256,7 @@ class PetConversation {
         const { x, y, width, height } = element.getBoundingClientRect();
         return { x, y, width, height };
       });
-    void invoke<WindowFramePayload>("get_pet_window_frame", { hitRegions: this.dragging ? null : hitRegions })
+    void invoke<ConversationDesktopFrame>("get_pet_conversation_frame", { hitRegions })
       .then(frame => {
         if (this.snapshot?.presentationRevision !== presentationRevision || !this.isOpen || this.screenshotActive) return;
         if (frame.windowFocused) this.nativeFocused = true;
@@ -274,6 +330,15 @@ class PetConversation {
     this.context.open();
     this.render();
     await visibility;
+    if (!this.isOpen) return;
+    const frame = await invoke<ConversationDesktopFrame>("get_pet_conversation_frame", {
+      includeMonitors: true,
+      legacyAnchor: this.environment?.legacyAnchor,
+    });
+    if (!this.isOpen) return;
+    this.monitors = frame.monitors ?? [];
+    this.petPosition = frame.position;
+    this.settledPosition = frame.position;
     this.nativeReady = true;
     await this.project();
   }
@@ -284,19 +349,29 @@ class PetConversation {
     this.clearCountdownHint();
     this.nativeReady = false;
     this.focusPending = false;
+    this.dragging = false;
+    this.dragRequest += 1;
     this.projectionPending = false;
     this.projectionKey = "";
-    await this.projection;
+    this.layout = undefined;
+    await this.projection?.catch(() => {});
     const environment = this.environment;
-    if (environment) {
-      const { petPosition, petDimensions, alwaysOnTop, visible } = environment;
-      await invoke("set_pet_temporary_presentation", {
-        ...petPosition, ...petDimensions, alwaysOnTop, visible, ignoreCursorEvents: false, focusable: false,
-      });
+    const position = this.settledPosition;
+    this.petPosition = null;
+    this.settledPosition = null;
+    let tracked: TrackedPetPosition | undefined;
+    if (environment && position) {
+      const { petDimensions, alwaysOnTop, visible } = environment;
+      tracked = await invoke<TrackedPetPosition>("set_pet_temporary_presentation", {
+        ...position, ...petDimensions, alwaysOnTop, visible, logicalPosition: true,
+        ignoreCursorEvents: false, focusable: false, anchor: position,
+      }) ?? undefined;
+      if (this.anchorToPersist) await invoke("persist_pet_position");
       this.options.canvas.style.left = "0px";
       this.options.canvas.style.top = "0px";
     }
-    await this.options.onVisibilityChanged(false);
+    this.anchorToPersist = null;
+    await this.options.onVisibilityChanged(false, tracked);
   }
 
   private async handoff(request: PresentationHandoff): Promise<void> {
@@ -332,18 +407,20 @@ class PetConversation {
   }
 
   private async flushProjection(): Promise<void> {
-    while (this.projectionPending && this.isOpen && this.environment?.visible) {
+    while (this.projectionPending && this.isOpen && this.environment?.visible && this.petPosition) {
       this.projectionPending = false;
       const environment = this.environment;
-      const { area, scale } = conversationWorkspace(environment);
+      const pet = { ...this.petPosition, ...environment.petDimensions };
+      const area = conversationWorkspace(pet, this.monitors);
       if (!this.dragging) {
-        const petCenterY = environment.petPosition.y + environment.petWindowDimensions.height / 2;
+        const petCenterY = pet.y + pet.height / 2;
         this.panel.dataset.popovers = petCenterY - area.y > area.height / 2 ? "above" : "below";
       }
-      const unlockedWidth = Math.max(1, Math.min(panelWidth, area.width / scale - 16));
-      const width = this.dragging ? this.panel.offsetWidth || unlockedWidth : unlockedWidth;
+      const unlockedWidth = Math.max(1, Math.min(panelWidth, area.width - 16));
+      const previous = this.dragging ? this.layout : undefined;
+      const width = previous?.panelWidth ?? unlockedWidth;
       this.panel.style.width = `${width}px`;
-      this.panel.style.setProperty("--pet-conversation-available-height", `${Math.max(1, Math.floor(area.height / scale - 16))}px`);
+      this.panel.style.setProperty("--pet-conversation-available-height", `${Math.max(1, Math.floor(area.height - 16))}px`);
       const measure = (measuredWidth: number) => {
         this.expandDraft.hidden = true;
         this.expandDraft.hidden = this.input.scrollHeight <= this.input.clientHeight;
@@ -353,30 +430,35 @@ class PetConversation {
         return { width: measuredWidth, height: this.panel.offsetHeight || 42 };
       };
       const composerCenter = () => this.composerBar.offsetTop + (this.composerBar.offsetHeight || 42) / 2;
-      let layout = conversationLayout(environment, measure(width), composerCenter(), this.dragging ? this.placement : undefined);
+      let layout = conversationLayout(pet, area, measure(width), composerCenter(), previous);
       if (layout.panelWidth !== width) {
         this.panel.style.width = `${layout.panelWidth}px`;
-        layout = conversationLayout(environment, measure(layout.panelWidth), composerCenter());
+        layout = conversationLayout(pet, area, measure(layout.panelWidth), composerCenter());
       }
       const focus = this.focusPending && !this.screenshotActive;
       this.focusPending = false;
-      this.placement = layout.placement;
       const projection = {
         ...layout.origin,
         width: Math.ceil(layout.width),
         height: Math.ceil(layout.height),
-        anchor: environment.petPosition,
         alwaysOnTop: environment.alwaysOnTop,
         visible: true,
         focusable: true,
+        logicalPosition: true,
         focus,
       };
+      const anchor = this.anchorToPersist;
       const key = JSON.stringify(projection);
-      if (key !== this.projectionKey || focus) {
-        await invoke("set_pet_temporary_presentation", projection);
+      if (key !== this.projectionKey || focus || anchor) {
+        await invoke("set_pet_temporary_presentation", { ...projection, anchor });
+        if (anchor) {
+          await invoke("persist_pet_position");
+          if (anchor === this.anchorToPersist) this.anchorToPersist = null;
+        }
         this.projectionKey = JSON.stringify({ ...projection, focus: false });
       }
       if (!this.isOpen) continue;
+      this.layout = layout;
       this.positionElement(this.panel, layout.panelOffset);
       this.positionElement(this.options.canvas, layout.petOffset);
       this.panel.dataset.placement = layout.placement;

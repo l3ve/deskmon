@@ -48,6 +48,7 @@ interface DragState {
   offset: Point;
   active: boolean;
   fromPet: boolean;
+  compact: boolean;
 }
 
 interface PetNotificationPayload extends ReminderPayload {
@@ -93,7 +94,6 @@ class PetController {
   private position: Point = { x: 0, y: 0 };
   private reminderPresentation: ReminderPresentationSession;
   private conversation: ReturnType<typeof createPetConversation>;
-  private conversationDragRequest = 0;
   private canvasScale = 1;
   private reminderStatus: ReminderPresentationStatus = { active: false, tone: null };
   private restMood: RestMood = "idle";
@@ -129,13 +129,21 @@ class PetController {
     this.conversation = createPetConversation({
       root,
       canvas,
-      onVisibilityChanged: async (open) => {
+      onVisibilityChanged: async (open, tracked) => {
         this.invalidateCursorInteraction();
         if (open) {
           this.pendingMoveTarget = null;
           await Promise.all([this.reminderPresentation.suspendForConversation(), this.moveInFlight]);
           this.syncPresentationAnchor();
         } else {
+          if (tracked) {
+            this.position = tracked.position;
+            this.petWindowDimensions = {
+              width: this.petDimensions.width * tracked.scaleFactor,
+              height: this.petDimensions.height * tracked.scaleFactor,
+            };
+            void this.syncPresentationAnchor();
+          }
           this.reminderPresentation.resume("conversation");
           this.restUntil = performance.now() + petCadence.dragReleaseRestMs;
           this.pickTarget();
@@ -326,7 +334,12 @@ class PetController {
       visible: settings.petVisible,
     };
     this.reminderPresentation.anchorChanged(environment);
-    return this.conversation.anchorChanged(environment);
+    return this.conversation.anchorChanged({
+      petDimensions: environment.petDimensions,
+      alwaysOnTop: environment.alwaysOnTop,
+      visible: environment.visible,
+      legacyAnchor: this.reminderStatus.active ? this.position : undefined,
+    });
   }
 
   private coordinateScale(): number {
@@ -375,10 +388,6 @@ class PetController {
 
   private requestWindowMove(point: Point, persistAfterMove = false): void {
     if (this.conversation.isOpen) {
-      this.position = { ...point };
-      void this.syncPresentationAnchor().then(() => {
-        if (persistAfterMove) return invoke("persist_pet_position");
-      }).catch(() => {});
       return;
     }
     if (this.reminderStatus.active) {
@@ -589,18 +598,22 @@ class PetController {
     this.root.setPointerCapture(event.pointerId);
     const dpr = window.devicePixelRatio || 1;
     const fallbackCursor = { x: event.screenX * dpr, y: event.screenY * dpr };
+    const compact = this.conversation.isOpen;
+    const canvas = this.canvas.getBoundingClientRect();
     const drag: DragState = {
       pointerId: event.pointerId,
       active: false,
       startScreen: { x: event.screenX, y: event.screenY },
-      offset: {
+      offset: compact ? { x: event.clientX - canvas.x, y: event.clientY - canvas.y } : {
         x: fallbackCursor.x - this.position.x,
         y: fallbackCursor.y - this.position.y,
       },
       fromPet,
+      compact,
     };
     this.drag = drag;
     this.reminderPresentation.pause("drag");
+    if (compact) return;
     void invoke<WindowFramePayload>("get_pet_window_frame")
       .then((frame) => {
         if (this.drag !== drag || drag.active) {
@@ -625,11 +638,11 @@ class PetController {
     if (!this.drag.active && distance({ x: event.screenX, y: event.screenY }, this.drag.startScreen) > clickThreshold) {
       this.drag.active = true;
       this.mood = "dragged";
-      this.conversation.setDragging(true);
+      if (this.drag.compact) this.conversation.setDragging(true);
     }
     if (this.drag.active) {
-      if (this.conversation.isOpen) {
-        this.moveConversationDrag(this.drag, false);
+      if (this.drag.compact) {
+        void this.conversation.moveDrag(this.drag.offset, false);
         return;
       }
       const next = {
@@ -650,9 +663,9 @@ class PetController {
     const drag = this.drag;
     const { active, fromPet } = drag;
     const finalPosition = { ...this.position };
-    this.finishDrag();
+    this.finishDrag(active && drag.compact);
     if (active) {
-      if (this.conversation.isOpen) this.moveConversationDrag(drag, true);
+      if (drag.compact) void this.conversation.moveDrag(drag.offset, true);
       else this.requestWindowMove(finalPosition, true);
       this.restUntil = performance.now() + petCadence.dragReleaseRestMs;
       this.pickTarget();
@@ -661,7 +674,7 @@ class PetController {
     }
   }
 
-  private finishDrag(): void {
+  private finishDrag(releasingCompactDrag = false): void {
     if (this.drag) {
       try {
         this.root.releasePointerCapture(this.drag.pointerId);
@@ -670,18 +683,8 @@ class PetController {
       }
     }
     this.drag = null;
-    this.conversationDragRequest += 1;
-    this.conversation.setDragging(false);
+    if (!releasingCompactDrag) this.conversation.setDragging(false);
     this.reminderPresentation.resume("drag");
-  }
-
-  private moveConversationDrag(drag: DragState, persist: boolean): void {
-    const request = ++this.conversationDragRequest;
-    void invoke<WindowFramePayload>("get_pet_window_frame").then(({ cursor }) => {
-      if (request !== this.conversationDragRequest || !this.conversation.isOpen) return;
-      const position = { x: cursor.x - drag.offset.x, y: cursor.y - drag.offset.y };
-      this.requestWindowMove(position, persist);
-    }).catch(() => {});
   }
 
   private draw(time: number): void {
