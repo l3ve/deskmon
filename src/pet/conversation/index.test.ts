@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationSnapshot, SharedDraft } from "../../assistant/conversation";
+import { mountPet } from "..";
+import type { PetBootstrapPayload } from "../types";
 import { createPetConversation } from ".";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -14,16 +16,12 @@ vi.mock("@tauri-apps/api/webview", () => ({
 const invokeMock = vi.mocked(invoke);
 const listenMock = vi.mocked(listen);
 
-async function mountConversation(position = { x: 200, y: 200 }) {
+function mockConversation(position = { x: 200, y: 200 }) {
   const listeners = new Map<string, (payload: unknown) => void>();
   listenMock.mockImplementation(async (event, handler) => {
     listeners.set(event, payload => handler({ payload, id: 0, event } as never));
     return () => {};
   });
-  const root = document.createElement("div");
-  const canvas = document.createElement("canvas");
-  document.body.append(root);
-  root.append(canvas);
   let snapshot: ConversationSnapshot = {
     revision: 0, scopeId: 1, presentation: "closed", presentationRevision: 0, target: null, targetRevision: 0,
     draft: { parts: [], selection: { start: 0, end: 0 }, revision: 0 },
@@ -37,6 +35,17 @@ async function mountConversation(position = { x: 200, y: 200 }) {
   };
   invokeMock.mockImplementation(async (command, args) => {
     switch (command) {
+      case "get_bootstrap": {
+        const activityArea = { x: 0, y: 0, width: 1200, height: 800 };
+        const petDimensions = { width: 104, height: 104 };
+        const bootstrap: PetBootstrapPayload = {
+          activityArea, defaultActivityArea: activityArea, activityAreaMinimumDimensions: petDimensions,
+          petDimensions, petWindowDimensions: petDimensions, petPosition: position, monitors: [],
+          settings: { activityLevel: "standard", alwaysOnTop: true, petVisible: true, movementPaused: true },
+          countdown: { isRunning: false, minutes: null, durationSeconds: 0, remainingSeconds: 0, endsAtMs: null },
+        };
+        return bootstrap as never;
+      }
       case "assistant_set_presentation": {
         const { presentation } = args as { presentation: "pet" | "closed" };
         if (presentation === "pet") publish({ presentation, presentationRevision: snapshot.presentationRevision + 1 });
@@ -63,11 +72,20 @@ async function mountConversation(position = { x: 200, y: 200 }) {
         return { windowFocused: true } as never;
     }
   });
+  return { listeners, publish };
+}
+
+async function mountConversation(position = { x: 200, y: 200 }) {
+  const { publish } = mockConversation(position);
+  const root = document.createElement("div");
+  const canvas = document.createElement("canvas");
+  document.body.append(root);
+  root.append(canvas);
   const conversation = createPetConversation({ root, canvas, onVisibilityChanged() {} });
   const input = root.querySelector<HTMLElement>('[role="textbox"]')!;
   // jsdom makes contenteditable focusable from the attribute but does not reflect the property.
   input.setAttribute("contenteditable", "true");
-  await conversation.anchorChanged({
+  const environment = {
     petPosition: position,
     petDimensions: { width: 104, height: 104 },
     petWindowDimensions: { width: 104, height: 104 },
@@ -75,10 +93,11 @@ async function mountConversation(position = { x: 200, y: 200 }) {
     fallbackArea: { x: 0, y: 0, width: 1200, height: 800 },
     alwaysOnTop: true,
     visible: true,
-  });
+  };
+  await conversation.anchorChanged(environment);
   await conversation.start();
   await conversation.toggle();
-  return { root, canvas, input, publish, conversation, position };
+  return { root, canvas, input, publish, conversation, position, environment };
 }
 
 describe("桌宠对话", () => {
@@ -124,6 +143,91 @@ describe("桌宠对话", () => {
     expect(root.querySelector('button[aria-label="发送"]')).toBeTruthy();
   });
 
+  it.each([
+    ["code", "```ts\nconst text = 'rich payload';\n```", []],
+    ["chart", '```deskmon-chart\n{"title":"rich payload"}\n```', []],
+    ["search details", "", [{ query: "江南", results: [{ title: "rich payload", url: "https://example.test" }] }]],
+  ] as const)("can open a reply containing only %s", async (_name, text, searches) => {
+    const { root, publish } = await mountConversation();
+    publish({ messages: [{ role: "assistant", replyId: 12, text, webSearches: searches.map(search => ({
+      ...search, results: [...search.results],
+    })) }] });
+
+    expect(root.textContent).not.toContain("rich payload");
+    const expand = [...root.querySelectorAll("button")].find(button => button.textContent === "展开全文");
+    expect(expand?.hidden).toBe(false);
+    expand?.click();
+
+    expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
+      presentation: "full", presentationRevision: 1, target: { kind: "reply", id: 12 },
+    });
+  });
+
+  it("opens the same streaming reply when its preview outgrows the available width", async () => {
+    const { root, publish, conversation, environment } = await mountConversation();
+    publish({ replyRunning: true, messages: [{
+      role: "assistant", replyId: 32, text: "**第一段**\n\n- 第二段\n- 第三段",
+    }] });
+    const body = [...root.querySelectorAll("p")].find(element => element.textContent?.startsWith("第一段"));
+    expect(body?.textContent).toBe("第一段\n• 第二段\n• 第三段");
+    const expand = [...root.querySelectorAll("button")].find(button => button.textContent === "展开全文");
+    expect(expand?.hidden).toBe(true);
+
+    // jsdom has no layout. Simulate wrapped text exceeding its visible rectangle after the screen resizes.
+    Object.defineProperties(body!, { clientHeight: { value: 95 }, scrollHeight: { value: 114 } });
+    await conversation.anchorChanged({ ...environment, fallbackArea: { x: 0, y: 0, width: 430, height: 800 } });
+
+    expect(expand?.hidden).toBe(false);
+    expand?.click();
+    expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
+      presentation: "full", presentationRevision: 1, target: { kind: "reply", id: 32 },
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith("assistant_stop_reply");
+  });
+
+  it("opens the cited reply's source section after the document collection is turned off", async () => {
+    const { root, publish } = await mountConversation();
+    publish({ documentCollectionEnabled: false, messages: [{
+      role: "assistant", replyId: 27, text: "资料结论",
+      documentCitations: [1, 2].map(id => ({
+        id, marker: `资料${id}`, relativePath: `笔记${id}.md`, excerpt: "源文件原文",
+        location: { kind: "lines", heading: null, startLine: 1, endLine: 2 },
+      })),
+    }] });
+
+    const citations = [...root.querySelectorAll("button")].find(button => button.textContent === "资料引用 · 2");
+    expect(citations?.hidden).toBe(false);
+    expect(root.textContent).not.toContain("源文件原文");
+    citations?.click();
+
+    expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
+      presentation: "full", presentationRevision: 1, target: { kind: "citations", id: 27 },
+    });
+  });
+
+  it("opens a draft that exceeds the compact input while keeping the draft and stop action available", async () => {
+    const { root, input, publish } = await mountConversation();
+    publish({ replyRunning: true });
+    const expand = () => root.querySelector<HTMLButtonElement>('button[aria-label="展开编辑"]');
+    expect(expand()?.hidden).toBe(true);
+
+    Object.defineProperties(input, { clientHeight: { value: 90 }, scrollHeight: { value: 110 } });
+    const text = "一\n二\n三\n四\n五";
+    input.textContent = text;
+    input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+
+    await vi.waitFor(() => expect(expand()?.hidden).toBe(false));
+    expect(root.querySelector('button[aria-label="停止回复"]')?.closest("[hidden]")).toBeNull();
+    expand()?.click();
+
+    expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
+      presentation: "full", presentationRevision: 1, target: { kind: "editor" },
+    });
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("assistant_save_draft", expect.objectContaining({
+      parts: [{ type: "text", text }],
+    })));
+  });
+
   it("keeps the conversation visible during screenshot capture, then folds on Escape", async () => {
     const { conversation, input, root } = await mountConversation({ x: 1050, y: 620 });
     const escape = () => input.dispatchEvent(new KeyboardEvent("keydown", {
@@ -141,5 +245,82 @@ describe("桌宠对话", () => {
     await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("assistant_complete_presentation_handoff", {
       id: 1, presentationRevision: 1, ready: true,
     }));
+  });
+
+  it("shows one inline countdown hint while typing and resumes the ordinary reminder", async () => {
+    const { listeners, publish } = mockConversation();
+    const root = document.body.appendChild(document.createElement("div"));
+    const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(0);
+    try {
+      mountPet(root);
+      const input = root.querySelector<HTMLElement>('[role="textbox"]')!;
+      input.setAttribute("contenteditable", "true");
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("assistant_snapshot", { loadKey: false }));
+      publish({ presentation: "pet", presentationRevision: 1 });
+      await vi.waitFor(() => expect(document.activeElement).toBe(input));
+
+      const notify = listeners.get("deskmon-pet-notification")!;
+      const reminder = root.querySelector<HTMLElement>('[aria-label="Deskmon 提醒"]')!;
+      const visibleStatuses = () => [...root.querySelectorAll('[role="status"]:not([hidden])')]
+        .map(status => status.textContent);
+      const message = { title: "Deskmon", text: "1 分钟倒计时结束啦", tone: "normal" };
+      notify(message);
+      expect(visibleStatuses()).not.toContain("倒计时结束");
+      expect(reminder.hidden).toBe(true);
+
+      notify({ ...message, source: "countdownFinished" });
+      expect(visibleStatuses()).toEqual(["倒计时结束"]);
+      expect(document.activeElement).toBe(input);
+      expect(reminder.hidden).toBe(true);
+
+      publish({ presentation: "closed", presentationRevision: 2 });
+      await vi.waitFor(() => expect(reminder.hidden).toBe(false));
+      expect(reminder.querySelector("article")?.getAttribute("aria-label")).toBe("Deskmon，1 分钟倒计时结束啦");
+      expect(visibleStatuses()).not.toContain("倒计时结束");
+    } finally {
+      frame.mockRestore();
+    }
+  });
+
+  it("shows the approval type and opens its card without deciding", async () => {
+    const { root, publish } = await mountConversation();
+    publish({
+      replyRunning: true,
+      approval: {
+        id: 7, kind: "webSearch", toolName: "web_search", path: "private query",
+        oldText: null, newText: null, requiredLevel: null, directories: [],
+      },
+    });
+    const row = root.querySelector<HTMLElement>(".pet-conversation-request")!;
+    expect(row.hidden).toBe(false);
+    expect(row.textContent).toContain("网页搜索授权");
+    expect(row.textContent).not.toContain("private query");
+    expect(root.querySelector<HTMLButtonElement>(".pet-conversation-request-dot")!.hidden).toBe(true);
+
+    row.querySelector("button")!.click();
+    expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
+      presentation: "full", presentationRevision: 1, target: { kind: "approval", id: 7 },
+    });
+    expect(invokeMock.mock.calls.some(([command]) => command === "assistant_resolve_approval")).toBe(false);
+  });
+
+  it("keeps the status dot only while both views are closed and a request is pending", async () => {
+    const { root, publish } = await mountConversation();
+    const indicator = root.querySelector<HTMLButtonElement>(".pet-conversation-request-dot")!;
+    publish({ attachmentConflict: { id: 3, path: "private path", canForce: true }, replyRunning: true });
+    expect(indicator.hidden).toBe(true);
+
+    publish({ presentation: "full", presentationRevision: 2 });
+    expect(indicator.hidden).toBe(true);
+    publish({ presentation: "closed", presentationRevision: 3 });
+    expect(indicator.hidden).toBe(false);
+    indicator.click();
+    expect(invokeMock).toHaveBeenCalledWith("assistant_set_presentation", {
+      presentation: "full", presentationRevision: 3, target: { kind: "conflict", id: 3 },
+    });
+    expect(invokeMock.mock.calls.some(([command]) => command === "assistant_resolve_attachment_conflict")).toBe(false);
+
+    publish({ attachmentConflict: null, replyRunning: false });
+    expect(indicator.hidden).toBe(true);
   });
 });

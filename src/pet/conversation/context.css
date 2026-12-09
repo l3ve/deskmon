@@ -5,8 +5,8 @@
 .pet-conversation-options {
   pointer-events: auto;
   display: grid;
-  justify-self: start;
-  min-width: 132px;
+  align-self: start;
+  min-width: min(132px, 100%);
   max-width: 100%;
   padding: 4px;
   border: 1px solid var(--assistant-border);
