@@ -19,7 +19,7 @@ pub fn run_cli_if_requested() -> Option<i32> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
@@ -145,6 +145,13 @@ pub fn run() {
             remember::desktop::remember_use_chain,
             remember::desktop::remember_chain_values
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+    if let Err(error) = notifications::init_pending_request_notifications(
+        app.handle(),
+        assistant::desktop::open_notification_request,
+    ) {
+        eprintln!("无法初始化待处理请求的系统通知: {error}");
+    }
+    app.run(|_, _| {});
 }

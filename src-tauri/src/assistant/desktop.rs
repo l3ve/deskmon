@@ -16,6 +16,10 @@ use super::{
 };
 use crate::{
     model::{ChatClient, ChatMessage, Provider, ToolCall},
+    notifications::{
+        notify_pending_request, RequestNotificationKind, RequestNotificationPolicy,
+        RequestNotificationTarget,
+    },
     pet,
     platform::{
         clipboard,
@@ -54,17 +58,25 @@ pub(crate) fn assistant_copy_reply_code(window: WebviewWindow, text: String) -> 
 }
 
 pub(crate) struct Assistant {
-    state: Mutex<Session>,
+    state: Mutex<DesktopState>,
     key_access: Mutex<()>,
     trace_access: Mutex<()>,
     presentation_access: AsyncMutex<()>,
     handoff: Mutex<Handoff>,
 }
 
+struct DesktopState {
+    session: Session,
+    request_notifications: RequestNotificationPolicy,
+}
+
 impl Assistant {
     pub(crate) fn new(document_collection_enabled: bool) -> Self {
         Self {
-            state: Mutex::new(Session::new(document_collection_enabled)),
+            state: Mutex::new(DesktopState {
+                session: Session::new(document_collection_enabled),
+                request_notifications: RequestNotificationPolicy::default(),
+            }),
             key_access: Mutex::default(),
             trace_access: Mutex::default(),
             presentation_access: AsyncMutex::default(),
@@ -180,6 +192,22 @@ pub(crate) fn open_request(app: AppHandle, kind: RequestKind, id: u64, scope: u6
 
 pub(crate) fn open_stale_request(app: AppHandle) {
     route_later(app, Reveal::ExpiredRequest);
+}
+
+pub(crate) fn open_notification_request(
+    app: AppHandle,
+    target: Option<RequestNotificationTarget>,
+) -> Result<(), String> {
+    if let Some(target) = target {
+        let kind = match target.kind {
+            RequestNotificationKind::Approval => RequestKind::Approval,
+            RequestNotificationKind::AttachmentConflict => RequestKind::Conflict,
+        };
+        open_request(app, kind, target.id, target.scope_id);
+    } else {
+        open_stale_request(app);
+    }
+    Ok(())
 }
 
 pub(crate) fn handle_window_event(window: &Window, event: &WindowEvent) {
@@ -363,7 +391,7 @@ pub(crate) fn assistant_save_draft(
     let mut state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
     // Draft edits return their revision directly. The other view receives the
     // draft with its next session snapshot, including the ownership transition.
-    state.save_draft(
+    state.session.save_draft(
         owner,
         scope_id,
         presentation_revision,
@@ -472,17 +500,38 @@ pub(super) fn require_window(window: &WebviewWindow, label: &str) -> Result<(), 
 pub(super) fn with_state<T>(app: &AppHandle, f: impl FnOnce(&Session) -> T) -> Result<T, String> {
     let shared = app.state::<Assistant>();
     let state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
-    Ok(f(&state))
+    Ok(f(&state.session))
 }
 
 fn update<T>(
     app: &AppHandle,
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let (result, snapshot, grants_changed) = {
+    let (result, snapshot, grants_changed, request_notifications) = {
         let shared = app.state::<Assistant>();
         let mut state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
-        state.update(f)?
+        let (result, snapshot, grants_changed) = state.session.update(f)?;
+        let pending = [
+            snapshot
+                .approval
+                .as_ref()
+                .map(|card| (RequestNotificationKind::Approval, card.id)),
+            snapshot
+                .attachment_conflict
+                .as_ref()
+                .map(|card| (RequestNotificationKind::AttachmentConflict, card.id)),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(kind, id)| RequestNotificationTarget {
+            scope_id: snapshot.scope_id,
+            kind,
+            id,
+        });
+        let notifications = state
+            .request_notifications
+            .update(snapshot.presentation == Presentation::Closed, pending);
+        (result, snapshot, grants_changed, notifications)
     };
     if let Some(permissions) = grants_changed {
         let _ = app.emit_to(
@@ -493,6 +542,11 @@ fn update<T>(
     }
     let _ = app.emit_to(WINDOW, STATE_EVENT, &snapshot);
     let _ = app.emit_to(pet::WINDOW, STATE_EVENT, &snapshot);
+    for target in request_notifications {
+        if let Err(error) = notify_pending_request(app, target) {
+            eprintln!("无法发送待处理请求的系统通知: {error}");
+        }
+    }
     Ok(result)
 }
 
