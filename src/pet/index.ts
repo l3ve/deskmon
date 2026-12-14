@@ -130,7 +130,13 @@ class PetController {
         this.invalidateCursorInteraction();
         if (open) {
           this.pendingMoveTarget = null;
-          await Promise.all([this.reminderPresentation.suspendForConversation(), this.moveInFlight]);
+          const [waiting] = await Promise.all([
+            this.reminderPresentation.suspendForConversation(), this.moveInFlight,
+          ]);
+          for (const reminder of waiting) {
+            if (this.conversation.isOpen) this.conversation.showCountdownFinished(reminder);
+            else this.reminderPresentation.receive(reminder);
+          }
           this.syncPresentationAnchor();
         } else {
           if (tracked) {
@@ -211,6 +217,11 @@ class PetController {
         this.settings.petVisible = event.payload;
       }
       this.syncPresentationAnchor();
+      if (event.payload) {
+        void invoke<CountdownSnapshot>("countdown_presentation_ready")
+          .then(snapshot => { this.countdown = snapshot; })
+          .catch(() => {});
+      }
     });
     void listen("deskmon-settings-changed", async () => {
       this.applyBootstrap(await invoke<PetBootstrapPayload>("get_bootstrap"));

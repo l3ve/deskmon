@@ -390,6 +390,29 @@ describe("桌宠对话", () => {
     }
   });
 
+  it("carries a queued countdown into the desktop conversation while ordinary reminders wait", async () => {
+    const { listeners, publish } = mockConversation();
+    const root = document.body.appendChild(document.createElement("div"));
+    const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(0);
+    try {
+      mountPet(root);
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("countdown_presentation_ready"));
+      const notify = listeners.get("deskmon-pet-notification")!;
+      notify({ title: "Deskmon", text: "普通提醒", tone: "normal" });
+      notify({ title: "倒计时提醒", text: "喝水", tone: "normal", source: "countdownFinished", countdownId: 8 });
+      expect(invokeMock).not.toHaveBeenCalledWith("countdown_presented", { id: 8 });
+
+      publish({ presentation: "pet", presentationRevision: 1 });
+      const hint = root.querySelector<HTMLElement>(".pet-conversation-countdown-hint")!;
+      await vi.waitFor(() => expect(hint.textContent).toBe("倒计时提醒喝水"));
+      expect(invokeMock).toHaveBeenCalledWith("countdown_presented", { id: 8 });
+      const reminder = root.querySelector<HTMLElement>('[aria-label="Deskmon 提醒"]')!;
+      expect(reminder.hidden).toBe(true);
+    } finally {
+      frame.mockRestore();
+    }
+  });
+
   const webApproval: ApprovalCard = {
     id: 7, kind: "webSearch", toolName: "web_search", path: "",
     oldText: null, newText: null, requiredLevel: null, directories: [],

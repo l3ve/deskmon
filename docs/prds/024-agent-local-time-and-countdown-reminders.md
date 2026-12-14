@@ -1,6 +1,6 @@
 # PRD 024 · Agent 本地时间与倒计时提醒
 
-- **状态** 已实现，待整体验收。
+- **状态** 已实现，部分 macOS 实机验收完成。
 - **创建日期** 2026-12-14。
 - **规格 Issue** [Deskmon #58](https://github.com/l3ve/deskmon/issues/58)。
 - **覆盖关系** 本文替代 PRD 011 的单任务、原生菜单启动、默认时长、退出即取消和倒计时完成文案。本文细化 PRD 023 的输入条旁提示，使其能呈现多项任务的正常到点和过期信息。统一提醒的路由和交互沿用原规格。 [PRD 011](011-unified-pet-dialog-notifications.md) · [PRD 023](023-pet-conversation.md)

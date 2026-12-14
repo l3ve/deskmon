@@ -372,9 +372,7 @@ pub(super) fn system_message(
     system_prompt.push_str(tools::reminders::GUIDANCE);
     system_prompt.push_str(&format!(
         "\n本轮开始时的 Mac 本地时间为 {}。",
-        crate::countdown::Clock::now()
-            .local
-            .format("%Y-%m-%d %H:%M:%S")
+        crate::countdown::Clock::now().local_timestamp()
     ));
     system_prompt.push_str(skills.prompt());
     if uses_attachments || has_attachment_history {

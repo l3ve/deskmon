@@ -145,6 +145,11 @@ fn dispatch_when_ready(
     pet_ready: bool,
 ) -> Result<DeliveryRoute, String> {
     if !pet::is_visible(app)? {
+        #[cfg(target_os = "macos")]
+        if let Some(id) = payload.countdown_id {
+            macos::post_countdown(id, payload.title.as_deref().unwrap_or("Deskmon"), &payload.text)?;
+            return Ok(DeliveryRoute::System);
+        }
         return app
             .notification()
             .builder()

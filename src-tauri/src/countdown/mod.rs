@@ -1,7 +1,7 @@
 pub(crate) mod desktop;
 mod storage;
 
-use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, Offset, TimeDelta, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -11,6 +11,9 @@ const LOCAL_MINUTE: &str = "%Y-%m-%d %H:%M";
 pub(crate) struct Clock {
     pub(crate) local: NaiveDateTime,
     pub(crate) utc: DateTime<Utc>,
+    steady_ms: Option<i64>,
+    #[cfg(test)]
+    fixed_offset: Option<chrono::FixedOffset>,
 }
 
 impl Clock {
@@ -19,6 +22,42 @@ impl Clock {
         Self {
             local: local.naive_local(),
             utc: local.to_utc(),
+            steady_ms: crate::platform::continuous_time_ms(),
+            #[cfg(test)]
+            fixed_offset: None,
+        }
+    }
+
+    pub(crate) fn local_timestamp(&self) -> String {
+        self.local.format("%Y-%m-%d %H:%M:%S").to_string()
+    }
+
+    fn local_at(self, utc: DateTime<Utc>) -> Option<NaiveDateTime> {
+        #[cfg(test)]
+        if let Some(offset) = self.fixed_offset {
+            return utc.naive_utc().checked_add_offset(offset);
+        }
+        utc.naive_utc()
+            .checked_add_offset(utc.with_timezone(&Local).offset().fix())
+    }
+
+    fn local_exists(self, local: NaiveDateTime) -> bool {
+        #[cfg(test)]
+        if let Some(offset) = self.fixed_offset {
+            return offset.from_local_datetime(&local).earliest().is_some();
+        }
+        Local.from_local_datetime(&local).earliest().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixed(local: NaiveDateTime, utc: DateTime<Utc>) -> Self {
+        let seconds = (local - utc.naive_utc()).num_seconds();
+        let offset = chrono::FixedOffset::east_opt(i32::try_from(seconds).unwrap()).unwrap();
+        Self {
+            local,
+            utc,
+            steady_ms: Some(utc.timestamp_millis()),
+            fixed_offset: Some(offset),
         }
     }
 }
@@ -44,6 +83,8 @@ enum Deadline {
 struct Task {
     id: u64,
     deadline: Deadline,
+    #[serde(skip)]
+    steady_deadline: Option<i64>,
     original_at: NaiveDateTime,
     message: Option<String>,
 }
@@ -52,7 +93,19 @@ impl Task {
     fn remaining(&self, now: Clock) -> TimeDelta {
         match self.deadline {
             Deadline::Local(at) => at - now.local,
-            Deadline::Duration { ends_at, .. } => ends_at - now.utc,
+            Deadline::Duration { ends_at, .. } => self
+                .steady_deadline
+                .zip(now.steady_ms)
+                .and_then(|(end, current)| TimeDelta::try_milliseconds(end.saturating_sub(current)))
+                .unwrap_or_else(|| ends_at - now.utc),
+        }
+    }
+
+    fn anchor_duration(&mut self, now: Clock) {
+        if let Deadline::Duration { ends_at, .. } = self.deadline {
+            self.steady_deadline = now
+                .steady_ms
+                .and_then(|start| start.checked_add((ends_at - now.utc).num_milliseconds()));
         }
     }
 
@@ -133,17 +186,23 @@ struct Data {
 pub(crate) struct Schedule {
     path: PathBuf,
     data: Data,
+    recovered_at: Option<Clock>,
 }
 
 impl Schedule {
     pub(crate) fn open(path: PathBuf, now: Clock) -> Result<Self, String> {
         let mut data = storage::read(&path)?;
+        for task in &mut data.waiting {
+            task.anchor_duration(now);
+        }
         for delivery in &mut data.deliveries {
             delivery.expired = true;
         }
-        let mut schedule = Self { path, data };
-        schedule.advance(now, Some(now))?;
-        Ok(schedule)
+        Ok(Self {
+            path,
+            data,
+            recovered_at: Some(now),
+        })
     }
 
     fn save(&mut self, data: Data) -> Result<(), String> {
@@ -159,6 +218,9 @@ impl Schedule {
                     .ok()
                     .filter(|at| at.format(LOCAL_MINUTE).to_string() == input)
                     .ok_or("请提供有效的本地日期时间，格式为 YYYY-MM-DD HH:mm")?;
+                if !now.local_exists(at) {
+                    return Err("本地时钟在这一天没有这个时间，请另选一个时间".into());
+                }
                 if at <= now.local {
                     return Err("到点时间已过，请提供一个未来的时间".into());
                 }
@@ -173,10 +235,7 @@ impl Schedule {
                     .utc
                     .checked_add_signed(duration)
                     .ok_or("倒计时时长超出范围")?;
-                let original_at = now
-                    .local
-                    .checked_add_signed(duration)
-                    .ok_or("倒计时时长超出范围")?;
+                let original_at = now.local_at(ends_at).ok_or("倒计时时长超出范围")?;
                 (Deadline::Duration { ends_at, minutes }, original_at)
             }
             (None, Some(_)) => return Err("倒计时时长须为正整数分钟".into()),
@@ -184,15 +243,17 @@ impl Schedule {
         };
         let mut data = self.data.clone();
         data.next_id = data.next_id.checked_add(1).ok_or("倒计时任务编号已用尽")?;
-        let task = Task {
+        let mut task = Task {
             id: data.next_id,
             deadline,
+            steady_deadline: None,
             original_at,
             message: request
                 .message
                 .map(|message| message.trim().to_owned())
                 .filter(|message| !message.is_empty()),
         };
+        task.anchor_duration(now);
         let view = task.view(now);
         data.waiting.push(task);
         self.save(data)?;
@@ -232,8 +293,10 @@ impl Schedule {
             .iter()
             .all(|task| task.remaining(now) > TimeDelta::zero())
         {
+            self.recovered_at = None;
             return Ok(());
         }
+        let missed_until = missed_until.or(self.recovered_at);
         let mut data = self.data.clone();
         let mut due = Vec::new();
         data.waiting.retain(|task| {
@@ -248,7 +311,9 @@ impl Schedule {
         });
         due.sort_by_key(|delivery| (delivery.task.remaining(now), delivery.id()));
         data.deliveries.extend(due);
-        self.save(data)
+        self.save(data)?;
+        self.recovered_at = None;
+        Ok(())
     }
 
     pub(crate) fn next_delivery(&self) -> Option<Delivery> {
@@ -256,8 +321,16 @@ impl Schedule {
     }
 
     pub(crate) fn mark_delivered(&mut self, id: u64) -> Result<(), String> {
+        if self
+            .data
+            .deliveries
+            .first()
+            .is_none_or(|delivery| delivery.id() != id)
+        {
+            return Ok(());
+        }
         let mut data = self.data.clone();
-        data.deliveries.retain(|delivery| delivery.id() != id);
+        data.deliveries.remove(0);
         self.save(data)
     }
 }

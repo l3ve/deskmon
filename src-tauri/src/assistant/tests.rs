@@ -18,9 +18,8 @@ async fn dialogue_reads_local_time_and_manages_parallel_reminders_across_relaunc
     use crate::countdown::{Clock, Schedule};
     use chrono::NaiveDateTime;
 
-    let clock = |local: &str, utc: &str| Clock {
-        local: local.parse::<NaiveDateTime>().unwrap(),
-        utc: utc.parse().unwrap(),
+    let clock = |local: &str, utc: &str| {
+        Clock::fixed(local.parse::<NaiveDateTime>().unwrap(), utc.parse().unwrap())
     };
     let initial = clock("2026-12-14T09:29:40", "2026-12-14T01:29:40Z");
     let reopened = clock("2026-12-14T09:31:00", "2026-12-14T01:31:00Z");
@@ -115,6 +114,7 @@ async fn dialogue_reads_local_time_and_manages_parallel_reminders_across_relaunc
     drop(schedule);
 
     let mut restored = Schedule::open(path.clone(), reopened).unwrap();
+    restored.advance(reopened, None).unwrap();
     let expired = restored.next_delivery().unwrap();
     assert_eq!(expired.id(), 1);
     assert_eq!(
@@ -180,7 +180,9 @@ async fn run_reminder_dialogue(
                 .expect("countdown tool")?
                 .execute(
                     || now,
-                    |request| request.apply(&mut schedule.lock().unwrap(), now),
+                    |request| schedule.lock().unwrap().create(request, now),
+                    || Ok(schedule.lock().unwrap().list(now)),
+                    |id| schedule.lock().unwrap().cancel(id, now),
                 )
         },
     )

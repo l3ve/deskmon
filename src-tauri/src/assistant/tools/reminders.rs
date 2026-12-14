@@ -1,5 +1,5 @@
 use crate::{
-    countdown::{Clock, Create, Schedule},
+    countdown::{Clock, Create, TaskView},
     model::{ToolCall, ToolDefinition},
 };
 use serde::{Deserialize, Serialize};
@@ -33,27 +33,16 @@ impl Request {
     pub(in crate::assistant) fn execute(
         self,
         clock: impl FnOnce() -> Clock,
-        with_schedule: impl FnOnce(Self) -> Result<String, String>,
+        create: impl FnOnce(Create) -> Result<TaskView, String>,
+        list: impl FnOnce() -> Result<Vec<TaskView>, String>,
+        cancel: impl FnOnce(u64) -> Result<(), String>,
     ) -> Result<String, String> {
         match self {
-            Self::Clock => {
-                encode(json!({"local_time": clock().local.format("%Y-%m-%d %H:%M:%S").to_string()}))
-            }
-            request => with_schedule(request),
-        }
-    }
-
-    pub(in crate::assistant) fn apply(
-        self,
-        schedule: &mut Schedule,
-        now: Clock,
-    ) -> Result<String, String> {
-        match self {
-            Self::Clock => unreachable!("clock requests do not use the reminder schedule"),
-            Self::Create(request) => encode(schedule.create(request, now)?),
-            Self::List => encode(schedule.list(now)),
+            Self::Clock => encode(json!({"local_time": clock().local_timestamp()})),
+            Self::Create(request) => encode(create(request)?),
+            Self::List => encode(list()?),
             Self::Cancel(id) => {
-                schedule.cancel(id, now)?;
+                cancel(id)?;
                 encode(json!({"id": id, "cancelled": true}))
             }
         }

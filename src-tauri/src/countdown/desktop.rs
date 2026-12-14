@@ -1,14 +1,14 @@
-use super::{Clock, Schedule, TaskView};
+use super::{Clock, Create, Schedule, TaskView};
 use crate::{menus, notifications, pet};
 use serde::Serialize;
 use std::{
     fs,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
@@ -68,19 +68,21 @@ pub(crate) fn start_worker(app: AppHandle) {
     thread::spawn(move || {
         let mut published = snapshot(&app);
         let mut menu_tasks: Option<Vec<TaskView>> = None;
+        let menu_retry = Arc::new(AtomicBool::new(false));
         let mut submitted = None;
         let mut delivered = None;
+        let mut retry_delivery = None::<(u64, Instant)>;
         loop {
             thread::sleep(Duration::from_millis(200));
             let state = app.state::<CountdownDesktop>();
-            let now = Clock::now();
-            let waiting = {
+            let (now, waiting) = {
                 let Ok(mut sleep) = state.sleep.lock() else {
                     break;
                 };
                 if sleep.suspended {
                     continue;
                 }
+                let now = Clock::now();
                 let result = state.with_schedule(|schedule| {
                     schedule.advance(now, sleep.wake)?;
                     Ok(schedule.list(now))
@@ -88,25 +90,37 @@ pub(crate) fn start_worker(app: AppHandle) {
                 if result.is_ok() {
                     sleep.wake = None;
                 }
-                result
+                (now, result)
             };
             let Ok(tasks) = waiting else { continue };
             let next = project(&tasks);
             if next != published && app.emit("deskmon-countdown-changed", next).is_ok() {
                 published = next;
             }
-            if menu_tasks.as_ref() != Some(&tasks) {
-                let structurally_changed = menu_tasks.as_ref().is_none_or(|previous| {
-                    !tasks
-                        .iter()
-                        .map(|task| task.id)
-                        .eq(previous.iter().map(|task| task.id))
-                });
+            let retry = menu_retry.swap(false, Ordering::AcqRel);
+            if retry || menu_tasks.as_ref() != Some(&tasks) {
+                let structurally_changed = retry
+                    || menu_tasks.as_ref().is_none_or(|previous| {
+                        !tasks
+                            .iter()
+                            .map(|task| task.id)
+                            .eq(previous.iter().map(|task| task.id))
+                    });
                 menu_tasks = Some(tasks.clone());
                 let handle = app.clone();
-                let _ = app.run_on_main_thread(move || {
-                    let _ = menus::refresh_countdown_menu(&handle, &tasks, structurally_changed);
-                });
+                let retry = menu_retry.clone();
+                if app
+                    .run_on_main_thread(move || {
+                        if menus::refresh_countdown_menu(&handle, &tasks, structurally_changed)
+                            .is_err()
+                        {
+                            retry.store(true, Ordering::Release);
+                        }
+                    })
+                    .is_err()
+                {
+                    menu_retry.store(true, Ordering::Release);
+                }
             }
             while let Ok(Some(pending)) =
                 state.with_schedule(|schedule| Ok(schedule.next_delivery()))
@@ -115,7 +129,14 @@ pub(crate) fn start_worker(app: AppHandle) {
                 if delivered != Some(id) {
                     if state.pet_presented.load(Ordering::Acquire) != id {
                         let generation = state.pet_generation.load(Ordering::Acquire);
-                        if submitted == Some((id, generation)) && pet::is_visible(&app) != Ok(false)
+                        let desktop_visible = pet::is_visible(&app) != Ok(false);
+                        if submitted == Some((id, generation)) && desktop_visible {
+                            break;
+                        }
+                        if !desktop_visible
+                            && retry_delivery.is_some_and(|(failed_id, after)| {
+                                failed_id == id && Instant::now() < after
+                            })
                         {
                             break;
                         }
@@ -132,7 +153,15 @@ pub(crate) fn start_worker(app: AppHandle) {
                                 break;
                             }
                             Ok(notifications::DeliveryRoute::System) => {}
-                            Ok(notifications::DeliveryRoute::Waiting) | Err(_) => break,
+                            Ok(notifications::DeliveryRoute::Waiting) => break,
+                            Err(error) => {
+                                if !retry_delivery.is_some_and(|(failed_id, _)| failed_id == id) {
+                                    eprintln!("无法投递倒计时提醒 {id}：{error}");
+                                }
+                                retry_delivery =
+                                    Some((id, Instant::now() + Duration::from_secs(5)));
+                                break;
+                            }
                         }
                     }
                     delivered = Some(id);
@@ -145,16 +174,15 @@ pub(crate) fn start_worker(app: AppHandle) {
                 }
                 submitted = None;
                 delivered = None;
+                retry_delivery = None;
             }
         }
     });
 }
 
-pub(crate) fn with_schedule<T>(
-    app: &AppHandle,
-    operation: impl FnOnce(&mut Schedule) -> Result<T, String>,
-) -> Result<T, String> {
-    app.state::<CountdownDesktop>().with_schedule(operation)
+pub(crate) fn create(app: &AppHandle, request: Create) -> Result<TaskView, String> {
+    app.state::<CountdownDesktop>()
+        .with_schedule(|schedule| schedule.create(request, Clock::now()))
 }
 
 pub(crate) fn cancel(app: &AppHandle, id: u64) -> Result<(), String> {
@@ -203,6 +231,7 @@ pub(crate) fn countdown_presented(window: WebviewWindow, id: u64) -> Result<(), 
             .is_some_and(|pending| pending.id() == id)
         {
             state.pet_presented.store(id, Ordering::Release);
+            return schedule.mark_delivered(id);
         }
         Ok(())
     })

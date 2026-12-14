@@ -1241,11 +1241,12 @@ async fn run_reply(
                 tauri::async_runtime::spawn_blocking(move || {
                     use crate::countdown::{desktop, Clock};
                     super::execution::with_commit(&cancel, &cancel, || {
-                        Ok(request.execute(Clock::now, |request| {
-                            desktop::with_schedule(&app, |schedule| {
-                                request.apply(schedule, Clock::now())
-                            })
-                        }))
+                        Ok(request.execute(
+                            Clock::now,
+                            |request| desktop::create(&app, request),
+                            || desktop::list(&app),
+                            |id| desktop::cancel(&app, id),
+                        ))
                     })
                     .map_err(str::to_owned)?
                 })

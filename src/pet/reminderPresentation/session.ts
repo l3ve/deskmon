@@ -47,7 +47,7 @@ export interface ReminderPresentationSession {
   pause(reason: ReminderPauseReason): void;
   receive(payload: ReminderPayload): void;
   resume(reason: ReminderPauseReason): void;
-  suspendForConversation(): Promise<void>;
+  suspendForConversation(): Promise<ReminderPayload[]>;
 }
 
 interface WindowProjection {
@@ -421,13 +421,25 @@ export function createReminderPresentationSession(
       dialog.destroy();
     },
     pause,
-    async suspendForConversation(): Promise<void> {
+    async suspendForConversation(): Promise<ReminderPayload[]> {
       pause("conversation");
       suspendedForConversation = true;
       pauseReasons.delete("hover");
       dialog.clear();
       pendingProjection = null;
+      const canMove = (item: ReminderPayload) =>
+        item.countdownId !== undefined && item.countdownId !== lastPresentedCountdown;
+      const waiting = state.items.filter(canMove);
+      if (waiting.length > 0) {
+        const items = state.items.filter(item => !canMove(item));
+        if (state.items[0] !== items[0]) {
+          state = { ...state, presenting: false, expiresAt: null, pausedAt: null };
+        }
+        state = { ...state, items };
+        emitStatus();
+      }
       await projectionInFlight;
+      return waiting;
     },
     receive(payload): void {
       if (disposed || environment?.visible !== true) {
@@ -449,3 +461,4 @@ export function createReminderPresentationSession(
 }
 
 export type { PetNotificationTone, ReminderPayload };
+export { normalizeReminder } from "./state";

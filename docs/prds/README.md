@@ -24,7 +24,7 @@
 | [021](021-ai-document-collection.md) | AI 对话资料集 | 已实现并覆盖安装，真实问答已验证资料引用 | 增加本地目录索引与问答引用，与 013 文件权限、015 附件和 020 网页搜索协作 |
 | [022](022-ai-document-collection-semantic-search.md) | AI 对话资料集语义检索 | 已实现并覆盖安装，发布验收待完成 | 扩展 021 的普通问答，增加按需下载本地模型以及仅 BM25、仅向量和混合检索 |
 | [023](023-pet-conversation.md) | 桌宠对话 | 实现已集成，Apple Development 签名版已安装，部分 macOS 实机验收已完成 | 替代 001 的左键无操作规则。两处对话共用会话。补充 011 的提醒呈现优先级，024 细化倒计时提示 |
-| [024](024-agent-local-time-and-countdown-reminders.md) | Agent 本地时间与倒计时提醒 | 已实现，待整体验收 | 替换 011 的单次倒计时，细化 023 的输入条旁到点和过期提示 |
+| [024](024-agent-local-time-and-countdown-reminders.md) | Agent 本地时间与倒计时提醒 | 已实现，部分 macOS 实机验收完成 | 替换 011 的单次倒计时，细化 023 的输入条旁到点和过期提示 |
 
 ## 历史方案与被覆盖部分
 

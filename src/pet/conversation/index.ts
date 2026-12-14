@@ -13,7 +13,7 @@ import {
 import type { DraftPart } from "../../assistant/draft";
 import type { Dimensions, Point } from "../../geometry";
 import { clampPointToRect } from "../geometry";
-import { normalizeReminder, type ReminderPayload } from "../reminderPresentation/state";
+import { normalizeReminder, type ReminderPayload } from "../reminderPresentation/session";
 import { PetConversationContext } from "./context";
 import {
   conversationLayout, conversationWorkspace, type ConversationMonitor,
@@ -273,6 +273,8 @@ class PetConversation {
     if (!this.isOpen) return;
     const reminder = normalizeReminder(payload);
     if (!reminder) return;
+    if (reminder.countdownId !== undefined &&
+        this.countdownHints.some(item => item.countdownId === reminder.countdownId)) return;
     this.countdownHints.push(reminder);
     if (this.countdownHints.length === 1) this.renderCountdownHint();
   }

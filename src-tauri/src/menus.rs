@@ -9,7 +9,7 @@ use crate::{
 use std::sync::Mutex;
 use tauri::{
     image::Image,
-    menu::{Menu, MenuBuilder, MenuItem, Submenu, SubmenuBuilder},
+    menu::{Menu, MenuBuilder, MenuItem, PredefinedMenuItem, Submenu, SubmenuBuilder},
     tray::TrayIconBuilder,
     AppHandle, Manager,
 };
@@ -26,6 +26,7 @@ pub(crate) struct Menus(Mutex<MenuItems>);
 struct MenuItems {
     tray_timers: TimerItems,
     pet_timers: TimerItems,
+    pet_countdown_menu: Option<Submenu<tauri::Wry>>,
 }
 
 #[tauri::command]
@@ -113,11 +114,12 @@ fn build_pet_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
 
     let mut builder = MenuBuilder::new(app);
     let (submenu, timers) = build_countdown_submenu(app)?;
-    app.state::<Menus>()
-        .0
-        .lock()
-        .map_err(|_| "menu items lock poisoned")?
-        .pet_timers = timers;
+    {
+        let state = app.state::<Menus>();
+        let mut items = state.0.lock().map_err(|_| "menu items lock poisoned")?;
+        items.pet_countdown_menu = submenu.clone();
+        items.pet_timers = timers;
+    }
     if let Some(submenu) = submenu {
         builder = builder.item(&submenu).separator();
     }
@@ -141,30 +143,52 @@ fn build_countdown_submenu(
     if tasks.is_empty() {
         return Ok((None, Vec::new()));
     }
-    let mut builder = SubmenuBuilder::new(app, "倒计时");
+    let submenu = SubmenuBuilder::new(app, "倒计时")
+        .build()
+        .map_err(|error| error.to_string())?;
+    let statuses = set_countdown_submenu_items(app, &submenu, &tasks)?;
+    Ok((Some(submenu), statuses))
+}
+
+fn set_countdown_submenu_items(
+    app: &AppHandle,
+    menu: &Submenu<tauri::Wry>,
+    tasks: &[TaskView],
+) -> Result<TimerItems, String> {
+    for item in menu.items().map_err(|error| error.to_string())? {
+        menu.remove(&item).map_err(|error| error.to_string())?;
+    }
+    menu.set_enabled(!tasks.is_empty())
+        .map_err(|error| error.to_string())?;
     let mut statuses = Vec::with_capacity(tasks.len());
     for (index, task) in tasks.iter().enumerate() {
         if index > 0 {
-            builder = builder.separator();
+            let separator =
+                PredefinedMenuItem::separator(app).map_err(|error| error.to_string())?;
+            menu.append(&separator).map_err(|error| error.to_string())?;
         }
         let status = MenuItem::new(app, timer_status_label(task), false, None::<&str>)
             .map_err(|error| error.to_string())?;
-        builder = builder.item(&status).text(
+        let label = task.message.replace(['\n', '\r'], " ");
+        let cancel = MenuItem::with_id(
+            app,
             format!("{CANCEL_COUNTDOWN}{}", task.id),
-            format!("取消 {}", task.message),
-        );
+            format!("取消 {label}"),
+            true,
+            None::<&str>,
+        )
+        .map_err(|error| error.to_string())?;
+        menu.append_items(&[&status, &cancel])
+            .map_err(|error| error.to_string())?;
         statuses.push((task.id, status));
     }
-    Ok((
-        Some(builder.build().map_err(|error| error.to_string())?),
-        statuses,
-    ))
+    Ok(statuses)
 }
 
 fn timer_status_label(task: &TaskView) -> String {
     format!(
         "{} · {} · 剩余 {}",
-        task.message,
+        task.message.replace(['\n', '\r'], " "),
         task.at_local,
         format_remaining(task.remaining_seconds)
     )
@@ -175,10 +199,24 @@ pub(crate) fn refresh_countdown_menu(
     tasks: &[TaskView],
     structurally_changed: bool,
 ) -> Result<(), String> {
+    let state = app.state::<Menus>();
     if structurally_changed {
         update_tray_menu(app)?;
+        let submenu = state
+            .0
+            .lock()
+            .map_err(|_| "menu items lock poisoned")?
+            .pet_countdown_menu
+            .clone();
+        if let Some(submenu) = submenu {
+            let timers = set_countdown_submenu_items(app, &submenu, tasks)?;
+            state
+                .0
+                .lock()
+                .map_err(|_| "menu items lock poisoned")?
+                .pet_timers = timers;
+        }
     }
-    let state = app.state::<Menus>();
     let items: Vec<_> = {
         let items = state.0.lock().map_err(|_| "menu items lock poisoned")?;
         items
