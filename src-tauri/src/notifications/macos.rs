@@ -18,8 +18,10 @@ use objc2_user_notifications::{
     UNNotificationRequest, UNNotificationResponse, UNUserNotificationCenter,
     UNUserNotificationCenterDelegate,
 };
-use std::cell::OnceCell;
+use std::{cell::OnceCell, sync::mpsc, time::Duration};
 use tauri::AppHandle;
+
+const COUNTDOWN_NOTIFICATION_PREFIX: &str = "deskmon.countdown:";
 
 thread_local! {
     // UNUserNotificationCenter holds its delegate weakly.
@@ -50,10 +52,9 @@ define_class!(
             notification: &UNNotification,
             complete: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
         ) {
-            let identifier = notification.request().identifier();
-            let options = if identifier
-                .to_string()
-                .starts_with(REQUEST_NOTIFICATION_PREFIX)
+            let identifier = notification.request().identifier().to_string();
+            let options = if identifier.starts_with(REQUEST_NOTIFICATION_PREFIX)
+                || identifier.starts_with(COUNTDOWN_NOTIFICATION_PREFIX)
             {
                 foreground_alert_options()
             } else {
@@ -106,10 +107,9 @@ pub(super) fn register(
     open_request: OpenNotificationRequest,
 ) -> Result<(), String> {
     let _main_thread = MainThreadMarker::new().ok_or("系统通知需要在主线程初始化")?;
-    let bundle = NSBundle::mainBundle();
     // UserNotifications requires a real application bundle. CLI and tauri dev
     // binaries have no Notification Center app registration.
-    if !bundle.bundlePath().to_string().ends_with(".app") || bundle.bundleIdentifier().is_none() {
+    if !has_notification_bundle() {
         return Ok(());
     }
 
@@ -128,6 +128,36 @@ pub(super) fn register(
             .setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
     });
     Ok(())
+}
+
+fn has_notification_bundle() -> bool {
+    let bundle = NSBundle::mainBundle();
+    bundle.bundlePath().to_string().ends_with(".app") && bundle.bundleIdentifier().is_some()
+}
+
+pub(super) fn post_countdown(id: u64, title: &str, text: &str) -> Result<(), String> {
+    if !has_notification_bundle() {
+        return Err("当前运行方式无法发送 macOS 系统通知".into());
+    }
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(title));
+    content.setBody(&NSString::from_str(text));
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(&format!("{COUNTDOWN_NOTIFICATION_PREFIX}{id}")),
+        &content,
+        None,
+    );
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let complete = RcBlock::new(move |error: *mut NSError| {
+        let _ = sender.try_send(error.is_null());
+    });
+    UNUserNotificationCenter::currentNotificationCenter()
+        .addNotificationRequest_withCompletionHandler(&request, Some(&complete));
+    match receiver.recv_timeout(Duration::from_secs(2)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("macOS 未接受倒计时系统通知".into()),
+        Err(_) => Err("等待 macOS 系统通知响应超时".into()),
+    }
 }
 
 pub(super) fn post(target: RequestNotificationTarget) {

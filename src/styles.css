@@ -257,10 +257,6 @@ button {
   font-weight: 680;
 }
 
-.countdown-panel {
-  flex: 0 0 auto;
-}
-
 .screenshot-panel {
   flex: 0 0 auto;
 }
@@ -426,43 +422,6 @@ button {
   color: #aa3838;
 }
 
-.timer-field-row {
-  align-items: center;
-}
-
-.timer-number-group {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.timer-number-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 94px;
-}
-
-.timer-number-control {
-  display: inline-grid;
-  grid-template-columns: 58px 20px;
-  height: 32px;
-  overflow: hidden;
-  border: 1px solid #cbd5ca;
-  border-radius: 7px;
-  background: #ffffff;
-  transition:
-    border-color 140ms ease,
-    box-shadow 140ms ease;
-}
-
-.timer-number-control:focus-within {
-  border-color: #77bd98;
-  box-shadow: 0 0 0 3px rgba(47, 139, 93, 0.12);
-}
-
-.settings-number-input,
 .settings-textarea {
   border: 1px solid #cbd5ca;
   border-radius: 7px;
@@ -470,71 +429,6 @@ button {
   background: #ffffff;
   font: inherit;
   font-size: 13px;
-}
-
-.settings-number-input {
-  width: 58px;
-  height: 32px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  padding: 0 8px;
-  text-align: center;
-}
-
-.timer-stepper {
-  display: grid;
-  grid-template-rows: 1fr 1fr;
-  border-left: 1px solid #e1e7df;
-}
-
-.timer-stepper-button {
-  position: relative;
-  width: 20px;
-  height: 15px;
-  border: 0;
-  border-radius: 0;
-  color: #536358;
-  background: transparent;
-  cursor: pointer;
-  user-select: none;
-  -webkit-user-select: none;
-}
-
-.timer-stepper-button + .timer-stepper-button {
-  border-top: 1px solid #e1e7df;
-}
-
-.timer-stepper-button::before {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 0;
-  height: 0;
-  transform: translate(-50%, -50%);
-}
-
-.timer-stepper-button-up::before {
-  border-right: 4px solid transparent;
-  border-bottom: 5px solid currentColor;
-  border-left: 4px solid transparent;
-}
-
-.timer-stepper-button-down::before {
-  border-top: 5px solid currentColor;
-  border-right: 4px solid transparent;
-  border-left: 4px solid transparent;
-}
-
-.timer-unit {
-  color: #65746b;
-  font-size: 12px;
-  font-weight: 650;
-}
-
-.timer-message-row {
-  align-items: flex-start;
 }
 
 .settings-textarea {
@@ -583,10 +477,6 @@ button {
 
 .segmented button:hover,
 .ghost-button:hover,
-.timer-stepper-button:hover {
-  background: #e9f0ea;
-}
-
 .segmented button.selected:hover {
   background: #28774f;
 }
@@ -1501,11 +1391,6 @@ button {
   outline-offset: 2px;
 }
 
-.settings-root .settings-number-input:focus-visible,
-.settings-root .timer-stepper-button:focus-visible {
-  outline: 0;
-}
-
 @media (prefers-color-scheme: dark) {
   .settings-root,
   .remember-root {
@@ -1548,7 +1433,6 @@ button {
 
   .settings-summary-item,
   .settings-model-key-input,
-  .timer-number-control,
   .settings-textarea,
   .remember-detail-metric,
   .remember-secret-panel,
@@ -1562,13 +1446,7 @@ button {
     background: #202821;
   }
 
-  .settings-number-input {
-    color: #e6eee8;
-    background: transparent;
-  }
-
   .settings-summary-item strong,
-  .settings-number-input,
   .settings-textarea,
   .remember-detail-metric strong,
   .remember-search-input,
@@ -1604,10 +1482,6 @@ button {
 
   .screenshot-directory-path,
   .shortcut-hint,
-  .timer-unit {
-    color: #a7b7ad;
-  }
-
   .cli-tool-description,
   .cli-tool-feedback {
     color: #a7b7ad;
@@ -1658,10 +1532,6 @@ button {
   .remember-filter-button:hover,
   .segmented button:hover,
   .ghost-button:hover,
-  .timer-stepper-button:hover {
-    background: #263129;
-  }
-
   .remember-filter-button.selected,
   .remember-badge,
   .remember-row-chip {
@@ -1679,7 +1549,6 @@ button {
   .remember-section-header,
   .remember-detail-header,
   .settings-controls h2,
-  .timer-number-control,
   .settings-textarea,
   .panel-header,
   .field-row {
@@ -1696,19 +1565,6 @@ button {
 
   .ghost-button:disabled:hover {
     background: #202821;
-  }
-
-  .timer-stepper {
-    border-left-color: #2d3931;
-  }
-
-  .timer-stepper-button {
-    color: #b3c3ba;
-    background: transparent;
-  }
-
-  .timer-stepper-button + .timer-stepper-button {
-    border-top-color: #2d3931;
   }
 
   .canvas-wrap {
@@ -1779,10 +1635,6 @@ button {
   .field-row {
     align-items: stretch;
     flex-direction: column;
-  }
-
-  .timer-number-group {
-    justify-content: flex-start;
   }
 
   .settings-textarea {

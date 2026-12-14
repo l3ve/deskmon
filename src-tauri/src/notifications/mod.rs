@@ -62,6 +62,8 @@ struct PetNotificationPayload {
     tone: PetNotificationTone,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<PetNotificationSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    countdown_id: Option<u64>,
 }
 
 impl PetNotificationPayload {
@@ -71,15 +73,17 @@ impl PetNotificationPayload {
             text,
             tone,
             source: None,
+            countdown_id: None,
         }
     }
 
-    fn countdown_finished(text: String) -> Self {
+    fn countdown_finished(id: u64, title: &str, text: String) -> Self {
         Self {
-            title: Some("Deskmon".into()),
+            title: Some(title.into()),
             text,
             tone: PetNotificationTone::Normal,
             source: Some(PetNotificationSource::CountdownFinished),
+            countdown_id: Some(id),
         }
     }
 }
@@ -114,26 +118,56 @@ pub(crate) fn dispatch(
     dispatch_payload(app, PetNotificationPayload::ordinary(title, text, tone))
 }
 
-pub(crate) fn dispatch_countdown_finished(app: &AppHandle, text: String) -> Result<(), String> {
-    dispatch_payload(app, PetNotificationPayload::countdown_finished(text))
+pub(crate) enum DeliveryRoute {
+    Desktop,
+    System,
+    Waiting,
+}
+
+pub(crate) fn dispatch_countdown_finished(
+    app: &AppHandle,
+    id: u64,
+    title: &str,
+    text: String,
+    pet_ready: bool,
+) -> Result<DeliveryRoute, String> {
+    let payload = PetNotificationPayload::countdown_finished(id, title, text);
+    dispatch_when_ready(app, payload, pet_ready)
 }
 
 fn dispatch_payload(app: &AppHandle, payload: PetNotificationPayload) -> Result<(), String> {
+    dispatch_when_ready(app, payload, true).map(|_| ())
+}
+
+fn dispatch_when_ready(
+    app: &AppHandle,
+    payload: PetNotificationPayload,
+    pet_ready: bool,
+) -> Result<DeliveryRoute, String> {
     if !pet::is_visible(app)? {
+        #[cfg(target_os = "macos")]
+        if let Some(id) = payload.countdown_id {
+            macos::post_countdown(id, payload.title.as_deref().unwrap_or("Deskmon"), &payload.text)?;
+            return Ok(DeliveryRoute::System);
+        }
         return app
             .notification()
             .builder()
             .title(payload.title.unwrap_or_else(|| "Deskmon".into()))
             .body(payload.text)
             .show()
+            .map(|_| DeliveryRoute::System)
             .map_err(|error| error.to_string());
+    }
+    if !pet_ready {
+        return Ok(DeliveryRoute::Waiting);
     }
     if app.get_webview_window(pet::WINDOW).is_none() {
         return Err("pet window is not available".into());
     }
     app.emit_to(pet::WINDOW, PET_NOTIFICATION_EVENT, payload)
         .map_err(|error| error.to_string())?;
-    Ok(())
+    Ok(DeliveryRoute::Desktop)
 }
 
 #[tauri::command]
@@ -176,7 +210,7 @@ mod tests {
     #[test]
     fn pet_notification_event_distinguishes_countdown_completion_from_matching_text() {
         let text = "1 分钟倒计时结束啦".to_string();
-        let countdown = PetNotificationPayload::countdown_finished(text.clone());
+        let countdown = PetNotificationPayload::countdown_finished(42, "Deskmon", text.clone());
         let ordinary = PetNotificationPayload::ordinary(
             Some("Deskmon".into()),
             text,
@@ -190,6 +224,7 @@ mod tests {
                 "text": "1 分钟倒计时结束啦",
                 "tone": "normal",
                 "source": "countdownFinished",
+                "countdownId": 42,
             })
         );
         assert_eq!(

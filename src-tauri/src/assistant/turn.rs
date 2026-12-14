@@ -369,6 +369,11 @@ pub(super) fn system_message(
     document_collection_ready: bool,
 ) -> ChatMessage {
     system_prompt.push_str(REPLY_CHART_PROMPT);
+    system_prompt.push_str(tools::reminders::GUIDANCE);
+    system_prompt.push_str(&format!(
+        "\n本轮开始时的 Mac 本地时间为 {}。",
+        crate::countdown::Clock::now().local_timestamp()
+    ));
     system_prompt.push_str(skills.prompt());
     if uses_attachments || has_attachment_history {
         system_prompt.push_str("\n\n历史附件的名称和来源路径可用于理解用户的后续要求。用户继续要求修改此前文件时，请使用历史附件来源中的 path 调用 edit_file；需要最新正文时用 path 调用 read_file，Deskmon 会检查相应权限，无需要求用户重复拖入或提供已知路径。附件编号仅属于它所在的那条用户消息，不能在后续消息中复用。历史来源元数据不包含文件正文。");

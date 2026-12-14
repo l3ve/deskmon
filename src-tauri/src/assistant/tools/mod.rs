@@ -3,6 +3,7 @@ mod bash;
 mod directories;
 mod files;
 mod paths;
+pub(in crate::assistant) mod reminders;
 pub(in crate::assistant) mod web_search;
 
 pub(super) use files::{
@@ -120,7 +121,9 @@ fn builtin_registry(web_search: Option<&web_search::Turn>) -> Registry<Permissio
     Registry::new(tools).expect("built-in tool names must be unique")
 }
 pub(super) fn definitions() -> Vec<ToolDefinition> {
-    builtin_registry(None).definitions()
+    let mut definitions = builtin_registry(None).definitions();
+    definitions.extend(reminders::definitions());
+    definitions
 }
 
 // This gate belongs to the tool execution use case. Its context supplies a

@@ -1,5 +1,5 @@
 use crate::{
-    assistant, countdown, menus, notifications,
+    assistant, menus, notifications,
     pet::{self, geometry::Dimensions},
     platform,
     screenshot::{
@@ -27,8 +27,6 @@ pub(crate) struct DesktopSnapshot {
     settings: Settings,
     #[serde(flatten)]
     layout: pet::DesktopLayout,
-    countdown: countdown::CountdownSnapshot,
-    countdown_minutes_range: countdown::MinutesRange,
     screenshot_directory: String,
     screenshot_shortcut_status: ScreenshotShortcutStatus,
     cli_installation_state: notifications::CliInstallationState,
@@ -48,8 +46,6 @@ pub(crate) fn get_desktop_snapshot(
     Ok(DesktopSnapshot {
         settings,
         layout,
-        countdown: countdown::desktop::snapshot(&app),
-        countdown_minutes_range: countdown::MINUTES_RANGE,
         screenshot_directory,
         screenshot_shortcut_status: shortcut::screenshot_shortcut_status(&app),
         cli_installation_state: notifications::cli_installation_state(),

@@ -1235,7 +1235,24 @@ async fn run_reply(
             let _ = update(app, |state| state.append_reply(id, text));
         },
         |call, cancel| async move {
-            if let Some(content) = attachment_edits.read(&call)? {
+            if let Some(request) = tools::reminders::prepare(&call) {
+                let request = request?;
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    use crate::countdown::{desktop, Clock};
+                    super::execution::with_commit(&cancel, &cancel, || {
+                        Ok(request.execute(
+                            Clock::now,
+                            |request| desktop::create(&app, request),
+                            || desktop::list(&app),
+                            |id| desktop::cancel(&app, id),
+                        ))
+                    })
+                    .map_err(str::to_owned)?
+                })
+                .await
+                .map_err(|_| "倒计时工具执行失败".to_string())?
+            } else if let Some(content) = attachment_edits.read(&call)? {
                 Ok(content)
             } else if let Some(edit) = tools::attachment_edit(&call)? {
                 let key = tool_key.ok_or("暂时无法读取 API Key")?;

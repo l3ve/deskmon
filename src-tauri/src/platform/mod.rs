@@ -67,3 +67,21 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+
+pub(crate) fn continuous_time_ms() -> Option<i64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // Darwin's raw monotonic clock continues through system sleep.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut time) } == 0 {
+            return time
+                .tv_sec
+                .checked_mul(1000)?
+                .checked_add(time.tv_nsec / 1_000_000);
+        }
+    }
+    None
+}

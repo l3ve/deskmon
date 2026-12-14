@@ -47,7 +47,7 @@ export interface ReminderPresentationSession {
   pause(reason: ReminderPauseReason): void;
   receive(payload: ReminderPayload): void;
   resume(reason: ReminderPauseReason): void;
-  suspendForConversation(): Promise<void>;
+  suspendForConversation(): Promise<ReminderPayload[]>;
 }
 
 interface WindowProjection {
@@ -75,6 +75,7 @@ interface ReminderPresentationAdapters {
 interface CreateReminderPresentationSessionOptions {
   canvas: HTMLCanvasElement;
   onStatusChanged(status: ReminderPresentationStatus): void;
+  onCountdownPresented?(id: number): void;
   root: HTMLElement;
 }
 
@@ -102,6 +103,7 @@ export function createReminderPresentationSession(
   let projectionInFlight: Promise<void> | null = null;
   let suspendedForConversation = false;
   let state: ReminderState = createReminderState();
+  let lastPresentedCountdown: number | undefined;
   let status: ReminderPresentationStatus = { active: false, tone: null };
   const pauseReasons = new Set<ReminderPauseReason>();
 
@@ -240,11 +242,14 @@ export function createReminderPresentationSession(
 
   function render(time: number): void {
     if (pauseReasons.has("conversation")) return;
-    dialog.render(
-      state.items[0] ?? null,
-      reminderLayerCount(state),
-      state.pausedAt ?? time,
-    );
+    const current = state.items[0];
+    const revealTime = state.pausedAt ?? time;
+    dialog.render(current ?? null, reminderLayerCount(state), revealTime);
+    if (current?.countdownId !== undefined && current.countdownId !== lastPresentedCountdown &&
+        reminderRevealComplete(current, revealTime)) {
+      lastPresentedCountdown = current.countdownId;
+      options.onCountdownPresented?.(current.countdownId);
+    }
   }
 
   function syncPresentation(): void {
@@ -416,13 +421,25 @@ export function createReminderPresentationSession(
       dialog.destroy();
     },
     pause,
-    async suspendForConversation(): Promise<void> {
+    async suspendForConversation(): Promise<ReminderPayload[]> {
       pause("conversation");
       suspendedForConversation = true;
       pauseReasons.delete("hover");
       dialog.clear();
       pendingProjection = null;
+      const canMove = (item: ReminderPayload) =>
+        item.countdownId !== undefined && item.countdownId !== lastPresentedCountdown;
+      const waiting = state.items.filter(canMove);
+      if (waiting.length > 0) {
+        const items = state.items.filter(item => !canMove(item));
+        if (state.items[0] !== items[0]) {
+          state = { ...state, presenting: false, expiresAt: null, pausedAt: null };
+        }
+        state = { ...state, items };
+        emitStatus();
+      }
       await projectionInFlight;
+      return waiting;
     },
     receive(payload): void {
       if (disposed || environment?.visible !== true) {
@@ -444,3 +461,4 @@ export function createReminderPresentationSession(
 }
 
 export type { PetNotificationTone, ReminderPayload };
+export { normalizeReminder } from "./state";

@@ -1,185 +1,336 @@
 pub(crate) mod desktop;
+mod storage;
 
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, Offset, TimeDelta, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
-const DEFAULT_COUNTDOWN_MINUTES: u64 = 30;
-pub(crate) const MINUTES_RANGE: MinutesRange = MinutesRange { min: 1, max: 180 };
+const LOCAL_MINUTE: &str = "%Y-%m-%d %H:%M";
 
-#[derive(Debug, Clone, Copy, Serialize)]
-pub(crate) struct MinutesRange {
-    min: u64,
-    max: u64,
+#[derive(Clone, Copy)]
+pub(crate) struct Clock {
+    pub(crate) local: NaiveDateTime,
+    pub(crate) utc: DateTime<Utc>,
+    steady_ms: Option<i64>,
+    #[cfg(test)]
+    fixed_offset: Option<chrono::FixedOffset>,
 }
 
-impl MinutesRange {
-    pub(crate) fn contains(self, minutes: u64) -> bool {
-        (self.min..=self.max).contains(&minutes)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CountdownPreferences {
-    #[serde(default = "default_countdown_minutes")]
-    pub(crate) minutes: u64,
-}
-
-impl Default for CountdownPreferences {
-    fn default() -> Self {
+impl Clock {
+    pub(crate) fn now() -> Self {
+        let local = Local::now();
         Self {
-            minutes: default_countdown_minutes(),
+            local: local.naive_local(),
+            utc: local.to_utc(),
+            steady_ms: crate::platform::continuous_time_ms(),
+            #[cfg(test)]
+            fixed_offset: None,
+        }
+    }
+
+    pub(crate) fn local_timestamp(&self) -> String {
+        self.local.format("%Y-%m-%d %H:%M:%S").to_string()
+    }
+
+    fn local_at(self, utc: DateTime<Utc>) -> Option<NaiveDateTime> {
+        #[cfg(test)]
+        if let Some(offset) = self.fixed_offset {
+            return utc.naive_utc().checked_add_offset(offset);
+        }
+        utc.naive_utc()
+            .checked_add_offset(utc.with_timezone(&Local).offset().fix())
+    }
+
+    fn local_exists(self, local: NaiveDateTime) -> bool {
+        #[cfg(test)]
+        if let Some(offset) = self.fixed_offset {
+            return offset.from_local_datetime(&local).earliest().is_some();
+        }
+        Local.from_local_datetime(&local).earliest().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixed(local: NaiveDateTime, utc: DateTime<Utc>) -> Self {
+        let seconds = (local - utc.naive_utc()).num_seconds();
+        let offset = chrono::FixedOffset::east_opt(i32::try_from(seconds).unwrap()).unwrap();
+        Self {
+            local,
+            utc,
+            steady_ms: Some(utc.timestamp_millis()),
+            fixed_offset: Some(offset),
         }
     }
 }
 
-impl CountdownPreferences {
-    pub(crate) fn validated(self) -> Result<Self, String> {
-        if MINUTES_RANGE.contains(self.minutes) {
-            Ok(self)
-        } else {
-            let MinutesRange { min, max } = MINUTES_RANGE;
-            Err(format!("倒计时时长需要在 {min}-{max} 分钟之间"))
-        }
-    }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Create {
+    at_local: Option<String>,
+    after_minutes: Option<u64>,
+    message: Option<String>,
 }
 
-fn default_countdown_minutes() -> u64 {
-    DEFAULT_COUNTDOWN_MINUTES
+#[derive(Clone, Serialize, Deserialize)]
+enum Deadline {
+    Local(NaiveDateTime),
+    Duration {
+        ends_at: DateTime<Utc>,
+        minutes: u64,
+    },
 }
 
-#[derive(Debug, Clone)]
-struct ActiveCountdown {
+#[derive(Clone, Serialize, Deserialize)]
+struct Task {
     id: u64,
-    minutes: u64,
-    duration_seconds: u64,
-    ends_at_ms: u64,
+    deadline: Deadline,
+    #[serde(skip)]
+    steady_deadline: Option<i64>,
+    original_at: NaiveDateTime,
+    message: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CountdownSnapshot {
-    pub(crate) is_running: bool,
-    pub(crate) minutes: Option<u64>,
-    pub(crate) duration_seconds: u64,
+impl Task {
+    fn remaining(&self, now: Clock) -> TimeDelta {
+        match self.deadline {
+            Deadline::Local(at) => at - now.local,
+            Deadline::Duration { ends_at, .. } => self
+                .steady_deadline
+                .zip(now.steady_ms)
+                .and_then(|(end, current)| TimeDelta::try_milliseconds(end.saturating_sub(current)))
+                .unwrap_or_else(|| ends_at - now.utc),
+        }
+    }
+
+    fn anchor_duration(&mut self, now: Clock) {
+        if let Deadline::Duration { ends_at, .. } = self.deadline {
+            self.steady_deadline = now
+                .steady_ms
+                .and_then(|start| start.checked_add((ends_at - now.utc).num_milliseconds()));
+        }
+    }
+
+    fn subject(&self) -> String {
+        self.message.clone().unwrap_or_else(|| match self.deadline {
+            Deadline::Local(_) => "倒计时".into(),
+            Deadline::Duration { minutes, .. } => format!("{minutes} 分钟倒计时"),
+        })
+    }
+
+    fn view(&self, now: Clock) -> TaskView {
+        TaskView {
+            id: self.id,
+            message: self.subject(),
+            at_local: self.original_at.format(LOCAL_MINUTE).to_string(),
+            remaining_seconds: self
+                .remaining(now)
+                .num_milliseconds()
+                .max(0)
+                .cast_unsigned()
+                .div_ceil(1000),
+            is_duration: matches!(self.deadline, Deadline::Duration { .. }),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct TaskView {
+    pub(crate) id: u64,
+    pub(crate) message: String,
+    pub(crate) at_local: String,
     pub(crate) remaining_seconds: u64,
-    pub(crate) ends_at_ms: Option<u64>,
+    #[serde(skip)]
+    pub(crate) is_duration: bool,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct Countdown {
-    active: Option<ActiveCountdown>,
-    next_id: u64,
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Delivery {
+    task: Task,
+    expired: bool,
 }
 
-impl Countdown {
-    pub(crate) fn active_id(&self) -> Option<u64> {
-        self.active.as_ref().map(|countdown| countdown.id)
+impl Delivery {
+    pub(crate) fn id(&self) -> u64 {
+        self.task.id
     }
 
-    pub(crate) fn start(&mut self, minutes: u64, now_ms: u64) -> Option<u64> {
-        if self.active.is_some() || minutes == 0 {
-            return None;
-        }
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let duration_seconds = minutes.saturating_mul(60);
-        self.active = Some(ActiveCountdown {
-            id: self.next_id,
-            minutes,
-            duration_seconds,
-            ends_at_ms: now_ms.saturating_add(duration_seconds.saturating_mul(1000)),
-        });
-        Some(self.next_id)
-    }
-
-    pub(crate) fn cancel(&mut self) -> bool {
-        self.active.take().is_some()
-    }
-
-    pub(crate) fn complete(&mut self, id: u64) -> Option<u64> {
-        let active = self.active.as_ref()?;
-        if active.id != id {
-            return None;
-        }
-        self.active.take().map(|countdown| countdown.minutes)
-    }
-
-    pub(crate) fn snapshot(&self, now_ms: u64) -> CountdownSnapshot {
-        let Some(active) = self.active.as_ref() else {
-            return CountdownSnapshot {
-                is_running: false,
-                minutes: None,
-                duration_seconds: 0,
-                remaining_seconds: 0,
-                ends_at_ms: None,
+    pub(crate) fn content(&self, now: Clock) -> (&'static str, String) {
+        if self.expired {
+            let at = self.task.original_at;
+            let pattern = if at.year() == now.local.year() {
+                "%-m 月 %-d 日 %H:%M"
+            } else {
+                "%Y 年 %-m 月 %-d 日 %H:%M"
             };
-        };
-        let remaining_seconds = active.ends_at_ms.saturating_sub(now_ms).div_ceil(1000);
-        CountdownSnapshot {
-            is_running: remaining_seconds > 0,
-            minutes: Some(active.minutes),
-            duration_seconds: active.duration_seconds,
-            remaining_seconds,
-            ends_at_ms: Some(active.ends_at_ms),
+            let text = format!(
+                "原定时间：{}\n事项：{}",
+                at.format(pattern),
+                self.task.subject()
+            );
+            return ("任务已过期", text);
         }
+        let text = match self.task.message.as_ref() {
+            Some(message) => message.clone(),
+            None => format!("{}结束", self.task.subject()),
+        };
+        ("倒计时提醒", text)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Data {
+    next_id: u64,
+    waiting: Vec<Task>,
+    deliveries: Vec<Delivery>,
+}
 
-    #[test]
-    fn countdown_starts_once_and_reports_remaining_time() {
-        let mut countdown = Countdown::default();
-        let id = countdown.start(30, 1_000).expect("countdown should start");
+pub(crate) struct Schedule {
+    path: PathBuf,
+    data: Data,
+    recovered_at: Option<Clock>,
+}
 
-        assert_eq!(countdown.active_id(), Some(id));
-        assert_eq!(
-            countdown.snapshot(1_001),
-            CountdownSnapshot {
-                is_running: true,
-                minutes: Some(30),
-                duration_seconds: 1_800,
-                remaining_seconds: 1_800,
-                ends_at_ms: Some(1_801_000),
+impl Schedule {
+    pub(crate) fn open(path: PathBuf, now: Clock) -> Result<Self, String> {
+        let mut data = storage::read(&path)?;
+        for task in &mut data.waiting {
+            task.anchor_duration(now);
+        }
+        for delivery in &mut data.deliveries {
+            delivery.expired = true;
+        }
+        Ok(Self {
+            path,
+            data,
+            recovered_at: Some(now),
+        })
+    }
+
+    fn save(&mut self, data: Data) -> Result<(), String> {
+        storage::save(&self.path, &data)?;
+        self.data = data;
+        Ok(())
+    }
+
+    pub(crate) fn create(&mut self, request: Create, now: Clock) -> Result<TaskView, String> {
+        let (deadline, original_at) = match (request.at_local, request.after_minutes) {
+            (Some(input), None) => {
+                let at = NaiveDateTime::parse_from_str(&input, LOCAL_MINUTE)
+                    .ok()
+                    .filter(|at| at.format(LOCAL_MINUTE).to_string() == input)
+                    .ok_or("请提供有效的本地日期时间，格式为 YYYY-MM-DD HH:mm")?;
+                if !now.local_exists(at) {
+                    return Err("本地时钟在这一天没有这个时间，请另选一个时间".into());
+                }
+                if at <= now.local {
+                    return Err("到点时间已过，请提供一个未来的时间".into());
+                }
+                (Deadline::Local(at), at)
             }
-        );
-        assert_eq!(countdown.start(10, 2_000), None);
+            (None, Some(minutes)) if minutes > 0 => {
+                let duration = i64::try_from(minutes)
+                    .ok()
+                    .and_then(TimeDelta::try_minutes)
+                    .ok_or("倒计时时长超出范围")?;
+                let ends_at = now
+                    .utc
+                    .checked_add_signed(duration)
+                    .ok_or("倒计时时长超出范围")?;
+                let original_at = now.local_at(ends_at).ok_or("倒计时时长超出范围")?;
+                (Deadline::Duration { ends_at, minutes }, original_at)
+            }
+            (None, Some(_)) => return Err("倒计时时长须为正整数分钟".into()),
+            _ => return Err("请在本地到点时间和持续分钟数中选择一项".into()),
+        };
+        let mut data = self.data.clone();
+        data.next_id = data.next_id.checked_add(1).ok_or("倒计时任务编号已用尽")?;
+        let mut task = Task {
+            id: data.next_id,
+            deadline,
+            steady_deadline: None,
+            original_at,
+            message: request
+                .message
+                .map(|message| message.trim().to_owned())
+                .filter(|message| !message.is_empty()),
+        };
+        task.anchor_duration(now);
+        let view = task.view(now);
+        data.waiting.push(task);
+        self.save(data)?;
+        Ok(view)
     }
 
-    #[test]
-    fn cancel_invalidates_the_active_worker() {
-        let mut countdown = Countdown::default();
-        let id = countdown.start(5, 0).expect("countdown should start");
-
-        assert!(countdown.cancel());
-        assert!(!countdown.cancel());
-        assert_eq!(countdown.complete(id), None);
-        assert!(!countdown.snapshot(1_000).is_running);
+    pub(crate) fn cancel(&mut self, id: u64, now: Clock) -> Result<(), String> {
+        let mut data = self.data.clone();
+        let index = data
+            .waiting
+            .iter()
+            .position(|task| task.id == id && task.remaining(now) > TimeDelta::zero())
+            .ok_or("这项提醒已结束或不存在")?;
+        data.waiting.remove(index);
+        self.save(data)
     }
 
-    #[test]
-    fn only_the_matching_worker_can_complete_the_countdown() {
-        let mut countdown = Countdown::default();
-        let first = countdown.start(5, 0).expect("countdown should start");
-        assert!(countdown.cancel());
-        let second = countdown
-            .start(30, 1_000)
-            .expect("countdown should restart");
-
-        assert_eq!(countdown.complete(first), None);
-        assert_eq!(countdown.active_id(), Some(second));
-        assert_eq!(countdown.complete(second), Some(30));
-        assert_eq!(countdown.active_id(), None);
+    pub(crate) fn list(&self, now: Clock) -> Vec<TaskView> {
+        let mut tasks: Vec<_> = self
+            .data
+            .waiting
+            .iter()
+            .filter(|task| task.remaining(now) > TimeDelta::zero())
+            .collect();
+        tasks.sort_by_key(|task| (task.remaining(now), task.id));
+        tasks.into_iter().map(|task| task.view(now)).collect()
     }
 
-    #[test]
-    fn elapsed_countdown_is_completed_by_the_worker_once() {
-        let mut countdown = Countdown::default();
-        let id = countdown.start(1, 500).expect("countdown should start");
+    pub(crate) fn advance(
+        &mut self,
+        now: Clock,
+        missed_until: Option<Clock>,
+    ) -> Result<(), String> {
+        if self
+            .data
+            .waiting
+            .iter()
+            .all(|task| task.remaining(now) > TimeDelta::zero())
+        {
+            self.recovered_at = None;
+            return Ok(());
+        }
+        let missed_until = missed_until.or(self.recovered_at);
+        let mut data = self.data.clone();
+        let mut due = Vec::new();
+        data.waiting.retain(|task| {
+            if task.remaining(now) > TimeDelta::zero() {
+                return true;
+            }
+            due.push(Delivery {
+                task: task.clone(),
+                expired: missed_until.is_some_and(|wake| task.remaining(wake) <= TimeDelta::zero()),
+            });
+            false
+        });
+        due.sort_by_key(|delivery| (delivery.task.remaining(now), delivery.id()));
+        data.deliveries.extend(due);
+        self.save(data)?;
+        self.recovered_at = None;
+        Ok(())
+    }
 
-        assert_eq!(countdown.snapshot(60_500).remaining_seconds, 0);
-        assert_eq!(countdown.complete(id), Some(1));
-        assert_eq!(countdown.complete(id), None);
+    pub(crate) fn next_delivery(&self) -> Option<Delivery> {
+        self.data.deliveries.first().cloned()
+    }
+
+    pub(crate) fn mark_delivered(&mut self, id: u64) -> Result<(), String> {
+        if self
+            .data
+            .deliveries
+            .first()
+            .is_none_or(|delivery| delivery.id() != id)
+        {
+            return Ok(());
+        }
+        let mut data = self.data.clone();
+        data.deliveries.remove(0);
+        self.save(data)
     }
 }

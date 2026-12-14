@@ -1,8 +1,5 @@
-use super::{LegacyFocusTimerPreferences, Settings};
-use crate::{
-    countdown::{CountdownPreferences, MINUTES_RANGE},
-    platform::atomic_file::{self, Access},
-};
+use super::Settings;
+use crate::platform::atomic_file::{self, Access};
 use std::{fs, io::Write, path::PathBuf};
 use tauri::{AppHandle, Manager};
 
@@ -16,10 +13,6 @@ pub(super) fn load(app: &AppHandle) -> Settings {
         .ok()
         .and_then(|content| serde_json::from_str(&content).ok())
         .unwrap_or_default();
-    if let Some(legacy) = settings.legacy_focus_timer.take() {
-        settings.countdown = migrate_legacy_countdown(legacy);
-    }
-    settings.countdown = settings.countdown.validated().unwrap_or_default();
     settings.screenshot = settings.screenshot.normalized();
     settings
 }
@@ -31,22 +24,6 @@ pub(super) fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
         file.write_all(json.as_bytes())
     })
     .map_err(|err| err.to_string())
-}
-
-pub(super) fn migrate_legacy_countdown(
-    legacy: LegacyFocusTimerPreferences,
-) -> CountdownPreferences {
-    let mut valid = legacy
-        .focus_minutes
-        .into_iter()
-        .filter(|minutes| MINUTES_RANGE.contains(*minutes))
-        .collect::<Vec<_>>();
-    valid.sort_unstable();
-    let minutes = valid
-        .get(valid.len().saturating_sub(1) / 2)
-        .copied()
-        .unwrap_or_else(|| CountdownPreferences::default().minutes);
-    CountdownPreferences { minutes }
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {

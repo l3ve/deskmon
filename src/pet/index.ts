@@ -69,13 +69,7 @@ export function mountPet(root: HTMLElement): void {
 
 class PetController {
   private activityArea: Rect = { x: 0, y: 0, width: 800, height: 500 };
-  private countdown: CountdownSnapshot = {
-    isRunning: false,
-    minutes: null,
-    durationSeconds: 0,
-    remainingSeconds: 0,
-    endsAtMs: null,
-  };
+  private countdown: CountdownSnapshot = { durationActive: false };
   private drag: DragState | null = null;
   private facing: PetFacing = "right";
   private hoverFrameCheckInFlight = false;
@@ -117,6 +111,7 @@ class PetController {
     this.reminderPresentation = createReminderPresentationSession({
       root,
       canvas,
+      onCountdownPresented: acknowledgeCountdown,
       onStatusChanged: (status) => {
         const wasActive = this.reminderStatus.active;
         this.reminderStatus = status;
@@ -129,11 +124,19 @@ class PetController {
     this.conversation = createPetConversation({
       root,
       canvas,
+      onCountdownPresented: acknowledgeCountdown,
+      onCountdownWaiting: payload => this.reminderPresentation.receive(payload),
       onVisibilityChanged: async (open, tracked) => {
         this.invalidateCursorInteraction();
         if (open) {
           this.pendingMoveTarget = null;
-          await Promise.all([this.reminderPresentation.suspendForConversation(), this.moveInFlight]);
+          const [waiting] = await Promise.all([
+            this.reminderPresentation.suspendForConversation(), this.moveInFlight,
+          ]);
+          for (const reminder of waiting) {
+            if (this.conversation.isOpen) this.conversation.showCountdownFinished(reminder);
+            else this.reminderPresentation.receive(reminder);
+          }
           this.syncPresentationAnchor();
         } else {
           if (tracked) {
@@ -174,27 +177,29 @@ class PetController {
   async start(): Promise<void> {
     this.applyBootstrap(await invoke<PetBootstrapPayload>("get_bootstrap"));
     void ensureNotificationPermission();
-    this.installListeners();
+    const listeners = this.installListeners();
     await this.conversation.start();
+    await listeners;
+    this.countdown = await invoke<CountdownSnapshot>("countdown_presentation_ready");
     this.resizeCanvas();
     this.pickTarget();
     requestAnimationFrame((time) => this.tick(time));
   }
 
-  private installListeners(): void {
+  private async installListeners(): Promise<void> {
     void listen<boolean>("deskmon-pause-changed", (event) => {
       if (this.settings) {
         this.settings.movementPaused = event.payload;
       }
     });
-    void listen<PetNotificationPayload>("deskmon-pet-notification", (event) => {
+    const notifications = listen<PetNotificationPayload>("deskmon-pet-notification", (event) => {
       if (event.payload.source === "countdownFinished" && this.conversation.isOpen) {
-        this.conversation.showCountdownFinished();
+        this.conversation.showCountdownFinished(event.payload);
         return;
       }
       this.reminderPresentation.receive(event.payload);
     });
-    void listen<CountdownSnapshot>("deskmon-countdown-changed", (event) => {
+    const countdown = listen<CountdownSnapshot>("deskmon-countdown-changed", (event) => {
       this.countdown = event.payload;
       this.invalidateCursorInteraction();
     });
@@ -212,12 +217,18 @@ class PetController {
         this.settings.petVisible = event.payload;
       }
       this.syncPresentationAnchor();
+      if (event.payload) {
+        void invoke<CountdownSnapshot>("countdown_presentation_ready")
+          .then(snapshot => { this.countdown = snapshot; })
+          .catch(() => {});
+      }
     });
     void listen("deskmon-settings-changed", async () => {
       this.applyBootstrap(await invoke<PetBootstrapPayload>("get_bootstrap"));
       this.resizeCanvas();
       this.pickTarget();
     });
+    await Promise.all([notifications, countdown]);
   }
 
   private applyBootstrap(bootstrap: PetBootstrapPayload): void {
@@ -273,7 +284,7 @@ class PetController {
       this.mood = this.reminderStatus.tone === "error" ? "idle" : "celebrate";
       return;
     }
-    if (this.countdown.isRunning) {
+    if (this.countdown.durationActive) {
       this.mood = "timer-waiting";
     }
     if (this.pointerOverPet) {
@@ -281,7 +292,7 @@ class PetController {
       return;
     }
     if (settings.movementPaused) {
-      if (!this.countdown.isRunning && time > this.restUntil + petCadence.pausedSleepDelayMs) {
+      if (!this.countdown.durationActive && time > this.restUntil + petCadence.pausedSleepDelayMs) {
         this.mood = "sleep";
       }
       return;
@@ -291,7 +302,7 @@ class PetController {
     }
     if (time < this.restUntil) {
       if (!this.reminderStatus.active) {
-        this.mood = this.countdown.isRunning ? "timer-waiting" : this.restMood;
+        this.mood = this.countdown.durationActive ? "timer-waiting" : this.restMood;
       }
       return;
     }
@@ -310,7 +321,7 @@ class PetController {
     this.updateFacing(next.x - this.position.x);
     this.position = clampPointToRect(next, this.activityArea, this.petWindowDimensions);
     if (!this.reminderStatus.active) {
-      this.mood = this.countdown.isRunning
+      this.mood = this.countdown.durationActive
         ? "timer-waiting"
         : this.isMovingFast
           ? "run"
@@ -429,7 +440,7 @@ class PetController {
     return cursorInteractionAllowed({
       petVisible: this.settings?.petVisible === true,
       movementPaused: this.settings?.movementPaused !== false,
-      focusActive: this.countdown.isRunning,
+      focusActive: this.countdown.durationActive,
       screenshotActive: this.screenshotActive,
       dragActive: this.drag !== null,
       pointerOverPet: this.pointerOverPet,
@@ -708,6 +719,10 @@ class PetController {
     this.skin.draw(ctx, this.mood, time, this.facing);
     ctx.restore();
   }
+}
+
+function acknowledgeCountdown(id: number): void {
+  void invoke("countdown_presented", { id }).catch(() => {});
 }
 
 async function ensureNotificationPermission(): Promise<void> {
