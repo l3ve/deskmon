@@ -1,9 +1,6 @@
 use crate::{
     assistant,
-    countdown::{
-        desktop::{self as countdown, Change},
-        CountdownSnapshot,
-    },
+    countdown::{desktop as countdown, TaskView},
     pet,
     remember::desktop as remember,
     screenshot,
@@ -12,23 +9,23 @@ use crate::{
 use std::sync::Mutex;
 use tauri::{
     image::Image,
-    menu::{Menu, MenuBuilder, MenuItem},
+    menu::{Menu, MenuBuilder, MenuItem, Submenu, SubmenuBuilder},
     tray::TrayIconBuilder,
     AppHandle, Manager,
 };
 
 const TRAY_ID: &str = "deskmon-tray";
 const TRAY_ICON: &[u8] = include_bytes!("../assets/tray-icon.png");
-const TRAY_TIMER_STATUS_ID: &str = "tray_timer_status";
-const PET_TIMER_STATUS_ID: &str = "pet_timer_status";
+const CANCEL_COUNTDOWN: &str = "cancel_countdown:";
+type TimerItems = Vec<(u64, MenuItem<tauri::Wry>)>;
 
 #[derive(Default)]
 pub(crate) struct Menus(Mutex<MenuItems>);
 
 #[derive(Default)]
 struct MenuItems {
-    tray_timer_status: Option<MenuItem<tauri::Wry>>,
-    pet_timer_status: Option<MenuItem<tauri::Wry>>,
+    tray_timers: TimerItems,
+    pet_timers: TimerItems,
 }
 
 #[tauri::command]
@@ -68,7 +65,6 @@ pub(crate) fn update_tray_menu(app: &AppHandle) -> Result<(), String> {
 
 fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
     let (visible, paused) = pet::presentation_state(app)?;
-    let countdown = countdown::snapshot(app);
     let visibility_label = if visible {
         "隐藏宠物"
     } else {
@@ -85,23 +81,14 @@ fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
         .text("toggle_pause", pause_label)
         .text("relocate_pet", "移回活动区域");
 
-    if countdown.is_running {
-        let status = MenuItem::with_id(
-            app,
-            TRAY_TIMER_STATUS_ID,
-            timer_status_label(&countdown),
-            false,
-            None::<&str>,
-        )
-        .map_err(|err| err.to_string())?;
-        remember_tray_timer_status(&app.state::<Menus>(), Some(status.clone()))?;
-        builder = builder.item(&status).text("cancel_countdown", "取消倒计时");
-    } else {
-        remember_tray_timer_status(&app.state::<Menus>(), None)?;
-        builder = builder.text(
-            "start_countdown",
-            format!("{} 分钟倒计时", countdown::configured_minutes(app)?),
-        );
+    let (submenu, timers) = build_countdown_submenu(app)?;
+    app.state::<Menus>()
+        .0
+        .lock()
+        .map_err(|_| "menu items lock poisoned")?
+        .tray_timers = timers;
+    if let Some(submenu) = submenu {
+        builder = builder.item(&submenu);
     }
 
     builder = builder
@@ -118,7 +105,6 @@ fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
 
 fn build_pet_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
     let (_, paused) = pet::presentation_state(app)?;
-    let countdown = countdown::snapshot(app);
     let pause_label = if paused {
         "恢复移动"
     } else {
@@ -126,28 +112,14 @@ fn build_pet_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
     };
 
     let mut builder = MenuBuilder::new(app);
-    if countdown.is_running {
-        let status = MenuItem::with_id(
-            app,
-            PET_TIMER_STATUS_ID,
-            timer_status_label(&countdown),
-            false,
-            None::<&str>,
-        )
-        .map_err(|err| err.to_string())?;
-        remember_pet_timer_status(&app.state::<Menus>(), Some(status.clone()))?;
-        builder = builder
-            .item(&status)
-            .text("cancel_countdown", "取消倒计时")
-            .separator();
-    } else {
-        remember_pet_timer_status(&app.state::<Menus>(), None)?;
-        builder = builder
-            .text(
-                "start_countdown",
-                format!("{} 分钟倒计时", countdown::configured_minutes(app)?),
-            )
-            .separator();
+    let (submenu, timers) = build_countdown_submenu(app)?;
+    app.state::<Menus>()
+        .0
+        .lock()
+        .map_err(|_| "menu items lock poisoned")?
+        .pet_timers = timers;
+    if let Some(submenu) = submenu {
+        builder = builder.item(&submenu).separator();
     }
 
     builder = builder
@@ -162,64 +134,85 @@ fn build_pet_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
     builder.build().map_err(|err| err.to_string())
 }
 
-fn timer_status_label(countdown: &CountdownSnapshot) -> String {
-    format!("倒计时：{}", format_remaining(countdown.remaining_seconds))
-}
-
-fn remember_tray_timer_status(
-    state: &Menus,
-    item: Option<MenuItem<tauri::Wry>>,
-) -> Result<(), String> {
-    let mut items = state.0.lock().map_err(|_| "menu items lock poisoned")?;
-    items.tray_timer_status = item;
-    Ok(())
-}
-
-fn remember_pet_timer_status(
-    state: &Menus,
-    item: Option<MenuItem<tauri::Wry>>,
-) -> Result<(), String> {
-    let mut items = state.0.lock().map_err(|_| "menu items lock poisoned")?;
-    items.pet_timer_status = item;
-    Ok(())
-}
-
-fn clear_timer_menu_items(state: &Menus) {
-    if let Ok(mut items) = state.0.lock() {
-        items.tray_timer_status = None;
-        items.pet_timer_status = None;
-    }
-}
-
-fn refresh_countdown_menu(
+fn build_countdown_submenu(
     app: &AppHandle,
-    countdown: &CountdownSnapshot,
-    change: Change,
+) -> Result<(Option<Submenu<tauri::Wry>>, TimerItems), String> {
+    let tasks = countdown::list(app).unwrap_or_default();
+    if tasks.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    let mut builder = SubmenuBuilder::new(app, "倒计时");
+    let mut statuses = Vec::with_capacity(tasks.len());
+    for (index, task) in tasks.iter().enumerate() {
+        if index > 0 {
+            builder = builder.separator();
+        }
+        let status = MenuItem::new(app, timer_status_label(task), false, None::<&str>)
+            .map_err(|error| error.to_string())?;
+        builder = builder.item(&status).text(
+            format!("{CANCEL_COUNTDOWN}{}", task.id),
+            format!("取消 {}", task.message),
+        );
+        statuses.push((task.id, status));
+    }
+    Ok((
+        Some(builder.build().map_err(|error| error.to_string())?),
+        statuses,
+    ))
+}
+
+fn timer_status_label(task: &TaskView) -> String {
+    format!(
+        "{} · {} · 剩余 {}",
+        task.message,
+        task.at_local,
+        format_remaining(task.remaining_seconds)
+    )
+}
+
+pub(crate) fn refresh_countdown_menu(
+    app: &AppHandle,
+    tasks: &[TaskView],
+    structurally_changed: bool,
 ) -> Result<(), String> {
+    if structurally_changed {
+        update_tray_menu(app)?;
+    }
     let state = app.state::<Menus>();
-    if matches!(change, Change::Lifecycle) {
-        clear_timer_menu_items(&state);
-        return update_tray_menu(app);
-    }
-    let (tray_item, pet_item) = {
+    let items: Vec<_> = {
         let items = state.0.lock().map_err(|_| "menu items lock poisoned")?;
-        (
-            items.tray_timer_status.clone(),
-            items.pet_timer_status.clone(),
-        )
+        items
+            .tray_timers
+            .iter()
+            .chain(&items.pet_timers)
+            .cloned()
+            .collect()
     };
-    let label = timer_status_label(countdown);
-    if let Some(item) = tray_item {
-        item.set_text(&label).map_err(|err| err.to_string())?;
-    }
-    if let Some(item) = pet_item {
-        item.set_text(&label).map_err(|err| err.to_string())?;
+    for (id, item) in items {
+        if let Some(task) = tasks.iter().find(|task| task.id == id) {
+            item.set_text(timer_status_label(task))
+                .map_err(|error| error.to_string())?;
+        }
     }
     Ok(())
 }
 
 pub(crate) fn handle_menu_event(app: &AppHandle, event_id: &str) {
     if remember::handle_menu_event(app, event_id) {
+        return;
+    }
+    if let Some(id) = event_id
+        .strip_prefix(CANCEL_COUNTDOWN)
+        .and_then(|value| value.parse().ok())
+    {
+        if let Err(error) = countdown::cancel(app, id) {
+            let _ = crate::notifications::dispatch(
+                app,
+                None,
+                error,
+                crate::notifications::PetNotificationTone::Error,
+            );
+        }
         return;
     }
     match event_id {
@@ -251,37 +244,22 @@ pub(crate) fn handle_menu_event(app: &AppHandle, event_id: &str) {
             remember::cancel_paste();
             app.exit(0);
         }
-        "start_countdown" => {
-            if let Ok(minutes) = countdown::configured_minutes(app) {
-                let _ = countdown::start(app, minutes, refresh_countdown_menu);
-            }
-        }
-        "cancel_countdown" => {
-            let _ = countdown::cancel(app, refresh_countdown_menu);
-        }
         _ => {}
     }
 }
 
 fn format_remaining(seconds: u64) -> String {
-    let minutes = seconds / 60;
+    const DAY: u64 = 86_400;
+    const HOUR: u64 = 3600;
+    let days = seconds / DAY;
+    let hours = seconds % DAY / HOUR;
+    let minutes = seconds % HOUR / 60;
     let seconds = seconds % 60;
-    format!("{minutes:02}:{seconds:02}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timer_status_label_matches_countdown_format() {
-        let countdown = CountdownSnapshot {
-            is_running: true,
-            minutes: Some(30),
-            duration_seconds: 1500,
-            remaining_seconds: 754,
-            ends_at_ms: Some(1),
-        };
-        assert_eq!(timer_status_label(&countdown), "倒计时：12:34");
+    if days > 0 {
+        format!("{days} 天 {hours:02}:{minutes:02}:{seconds:02}")
+    } else if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
     }
 }

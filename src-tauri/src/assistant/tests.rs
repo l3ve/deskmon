@@ -13,6 +13,181 @@ use std::{
 };
 use tools::CANCELLED;
 
+#[tokio::test]
+async fn dialogue_reads_local_time_and_manages_parallel_reminders_across_relaunch() {
+    use crate::countdown::{Clock, Schedule};
+    use chrono::NaiveDateTime;
+
+    let clock = |local: &str, utc: &str| Clock {
+        local: local.parse::<NaiveDateTime>().unwrap(),
+        utc: utc.parse().unwrap(),
+    };
+    let initial = clock("2026-12-14T09:29:40", "2026-12-14T01:29:40Z");
+    let reopened = clock("2026-12-14T09:31:00", "2026-12-14T01:31:00Z");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("reminders.json");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        let names: Vec<_> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        for name in [
+            "get_local_time",
+            "create_countdown",
+            "list_countdowns",
+            "cancel_countdown",
+        ] {
+            assert!(names.contains(&name));
+        }
+        assert!(request["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("本轮开始时的 Mac 本地时间"));
+        reply(
+            socket,
+            reminder_calls([
+                ("get_local_time", json!({})),
+                (
+                    "create_countdown",
+                    json!({"at_local":"2026-12-14 09:30","message":"开会"}),
+                ),
+                (
+                    "create_countdown",
+                    json!({"after_minutes":25,"message":"喝水"}),
+                ),
+                ("create_countdown", json!({"at_local":"2026-12-14 09:29"})),
+            ]),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        let results = reminder_results(&request);
+        assert_eq!(results[0], json!({"local_time":"2026-12-14 09:29:40"}));
+        assert_eq!(
+            results[1],
+            json!({"id":1,"message":"开会","at_local":"2026-12-14 09:30","remaining_seconds":20})
+        );
+        assert_eq!(
+            results[2],
+            json!({"id":2,"message":"喝水","at_local":"2026-12-14 09:54","remaining_seconds":1500})
+        );
+        assert_eq!(results[3]["error"], "到点时间已过，请提供一个未来的时间");
+        reply(socket, json!({"content":"已设好两项提醒。"}), "stop");
+
+        let (socket, _) = recv_request(&listener);
+        reply(
+            socket,
+            reminder_calls([
+                ("list_countdowns", json!({})),
+                ("cancel_countdown", json!({"id":2})),
+                ("list_countdowns", json!({})),
+            ]),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        let results = reminder_results(&request);
+        assert_eq!(
+            results[0],
+            json!([{"id":2,"message":"喝水","at_local":"2026-12-14 09:54","remaining_seconds":1420}])
+        );
+        assert_eq!(results[1], json!({"id":2,"cancelled":true}));
+        assert_eq!(results[2], json!([]));
+        reply(socket, json!({"content":"喝水提醒已取消。"}), "stop");
+    });
+
+    let schedule = Mutex::new(Schedule::open(path.clone(), initial).unwrap());
+    run_reminder_dialogue(
+        &client,
+        &schedule,
+        initial,
+        "现在几点几秒？9:30 提醒我开会，25 分钟后提醒我喝水。",
+    )
+    .await;
+    drop(schedule);
+
+    let mut restored = Schedule::open(path.clone(), reopened).unwrap();
+    let expired = restored.next_delivery().unwrap();
+    assert_eq!(expired.id(), 1);
+    assert_eq!(
+        expired.content(reopened),
+        (
+            "任务已过期",
+            "原定时间：12 月 14 日 09:30\n事项：开会".into()
+        )
+    );
+    restored.mark_delivered(expired.id()).unwrap();
+    let schedule = Mutex::new(restored);
+    run_reminder_dialogue(
+        &client,
+        &schedule,
+        reopened,
+        "我还剩哪些提醒？取消喝水提醒。",
+    )
+    .await;
+    let final_state = Schedule::open(path, reopened).unwrap();
+    assert!(final_state.next_delivery().is_none());
+    assert!(final_state.list(reopened).is_empty());
+    server.join().unwrap();
+}
+
+fn reminder_calls<const N: usize>(calls: [(&str, Value); N]) -> Value {
+    let calls: Vec<_> = calls
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, arguments))| {
+            json!({"index":index,"id":format!("reminder_{index}"),"type":"function",
+            "function":{"name":name,"arguments":arguments.to_string()}})
+        })
+        .collect();
+    json!({"tool_calls":calls})
+}
+
+fn reminder_results(request: &Value) -> Vec<Value> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| serde_json::from_str(message["content"].as_str().unwrap()).unwrap())
+        .collect()
+}
+
+async fn run_reminder_dialogue(
+    client: &ChatClient,
+    schedule: &Mutex<crate::countdown::Schedule>,
+    now: crate::countdown::Clock,
+    text: &str,
+) {
+    let context = Session::default()
+        .begin_reply(text.into(), default_system_prompt())
+        .unwrap();
+    turn::complete_turn(
+        client,
+        "sk-test",
+        context,
+        |_| {},
+        |call, _| async move {
+            tools::reminders::prepare(&call)
+                .expect("countdown tool")?
+                .execute(
+                    || now,
+                    |request| request.apply(&mut schedule.lock().unwrap(), now),
+                )
+        },
+    )
+    .await
+    .unwrap();
+}
+
 fn add_completed_turn(state: &mut Session, user: &str, assistant: &str) {
     let turn = state.begin_reply(user.into(), "提示".into()).unwrap();
     state.append_reply(turn.id, assistant).unwrap();
@@ -2307,7 +2482,6 @@ async fn a_folder_request_starts_an_ordinary_chat_turn() {
     let text = "帮我整理下载文件夹";
     let server = thread::spawn(move || {
         let (socket, body) = recv_request(&listener);
-        assert_eq!(body["tools"].as_array().unwrap().len(), 6);
         assert_eq!(body["tools"][3]["function"]["name"], "read_dir");
         assert_eq!(body["tools"][4]["function"]["name"], "run_bash");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
@@ -2315,15 +2489,17 @@ async fn a_folder_request_starts_an_ordinary_chat_turn() {
             body["tools"][0]["function"]["parameters"]["oneOf"],
             json!([{"required":["path"]},{"required":["attachment"]}])
         );
-        assert_eq!(
-            body["messages"],
-            json!([
-                {"role":"system", "content":format!("{}{}{}",crate::assistant::DEFAULT_SYSTEM_PROMPT, turn::REPLY_CHART_PROMPT, tools::web_search::PROMPT)},
-                {"role":"user", "content":"你好"},
-                {"role":"assistant", "content":"有什么可以帮你？"},
-                {"role":"user", "content":text},
-            ])
-        );
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.starts_with(crate::assistant::DEFAULT_SYSTEM_PROMPT));
+        assert!(system.contains(turn::REPLY_CHART_PROMPT));
+        assert!(system.ends_with(tools::web_search::PROMPT));
+        assert_eq!(messages[1..], [
+            json!({"role":"user", "content":"你好"}),
+            json!({"role":"assistant", "content":"有什么可以帮你？"}),
+            json!({"role":"user", "content":text}),
+        ]);
         reply(socket, json!({"content":"我可以提供整理建议。"}), "stop");
     });
 
@@ -2373,7 +2549,6 @@ async fn reads_the_user_path_after_a_fragmented_tool_call_and_preserves_the_turn
     let server = thread::spawn(move || {
         let (socket, body) = recv_request(&listener);
         let definitions = &body["tools"];
-        assert_eq!(definitions.as_array().unwrap().len(), 6);
         assert_eq!(definitions[0]["function"]["name"], "read_file");
         assert_eq!(definitions[1]["function"]["name"], "edit_file");
         assert_eq!(definitions[2]["function"]["name"], "search_file");

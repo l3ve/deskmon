@@ -4,13 +4,11 @@ export interface ReminderPayload {
   title: string | null;
   text: string;
   tone: PetNotificationTone;
+  countdownId?: number;
 }
 
-export interface ReminderItem {
+export interface ReminderItem extends ReminderPayload {
   id: number;
-  title: string | null;
-  text: string;
-  tone: PetNotificationTone;
   count: number;
   lastReceivedAt: number;
   revealedAt: number | null;
@@ -63,7 +61,10 @@ export function normalizeReminder(
 ): ReminderPayload | null {
   const title = truncateGraphemes(normalizeInline(payload.title ?? ""), titleLimit) || null;
   const text = truncateGraphemes(normalizeBody(payload.text), bodyLimit);
-  return text ? { title, text, tone: payload.tone === "error" ? "error" : "normal" } : null;
+  if (!text) return null;
+  const { countdownId } = payload;
+  const tone = payload.tone === "error" ? "error" : "normal";
+  return countdownId === undefined ? { title, text, tone } : { title, text, tone, countdownId };
 }
 
 export function enqueueReminder(
@@ -76,8 +77,13 @@ export function enqueueReminder(
     return { state, accepted: false };
   }
 
+  const countdownId = normalized.countdownId;
+  if (countdownId !== undefined && state.items.some(item => item.countdownId === countdownId)) {
+    return { state, accepted: false };
+  }
   const duplicateIndex = state.items.findIndex(
     (item) =>
+      countdownId === undefined && item.countdownId === undefined &&
       item.title === normalized.title &&
       item.text === normalized.text &&
       item.tone === normalized.tone &&
@@ -94,16 +100,17 @@ export function enqueueReminder(
   } else {
     items.push({
       id: nextId,
-      title: normalized.title,
-      text: normalized.text,
-      tone: normalized.tone,
+      ...normalized,
       count: 1,
       lastReceivedAt: now,
       revealedAt: null,
     });
     nextId += 1;
-    if (items.length > maxItems) {
-      items.splice(state.presenting ? 1 : 0, items.length - maxItems);
+    if (countdownId === undefined && items.filter(item => item.countdownId === undefined).length > maxItems) {
+      const oldestPending = items.findIndex(
+        (item, index) => item.countdownId === undefined && (!state.presenting || index > 0),
+      );
+      if (oldestPending >= 0) items.splice(oldestPending, 1);
     }
   }
 

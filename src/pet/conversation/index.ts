@@ -13,6 +13,7 @@ import {
 import type { DraftPart } from "../../assistant/draft";
 import type { Dimensions, Point } from "../../geometry";
 import { clampPointToRect } from "../geometry";
+import { normalizeReminder, type ReminderPayload } from "../reminderPresentation/state";
 import { PetConversationContext } from "./context";
 import {
   conversationLayout, conversationWorkspace, type ConversationMonitor,
@@ -50,6 +51,8 @@ interface PetWindowReset {
 interface PetConversationOptions {
   root: HTMLElement;
   canvas: HTMLCanvasElement;
+  onCountdownWaiting?(payload: ReminderPayload): void;
+  onCountdownPresented?(id: number): void;
   onVisibilityChanged(open: boolean, tracked?: TrackedPetPosition): void | Promise<void>;
 }
 
@@ -70,6 +73,9 @@ class PetConversation {
   private readonly send = document.createElement("button");
   private readonly feedback = document.createElement("div");
   private readonly countdownHint = document.createElement("div");
+  private readonly countdownTitle = document.createElement("strong");
+  private readonly countdownText = document.createElement("span");
+  private readonly countdownHints: ReminderPayload[] = [];
   private readonly referencePopup = document.createElement("div");
   private readonly editor = new DraftComposer(
     previous => this.onDraftChanged(previous),
@@ -160,6 +166,7 @@ class PetConversation {
     this.countdownHint.className = "pet-conversation-countdown-hint";
     this.countdownHint.setAttribute("role", "status");
     this.countdownHint.hidden = true;
+    this.countdownHint.append(this.countdownTitle, this.countdownText);
     this.panel.append(this.reply.root, this.approval.root, this.composerBar, this.referencePopup, this.feedback, this.countdownHint);
     options.root.append(this.panel);
     if (typeof ResizeObserver === "function") {
@@ -262,18 +269,33 @@ class PetConversation {
     if (active) this.nativeFocused = false;
   }
 
-  showCountdownFinished(): void {
+  showCountdownFinished(payload: ReminderPayload): void {
     if (!this.isOpen) return;
-    this.countdownHint.hidden = false;
-    this.countdownHint.textContent = "倒计时结束";
-    window.clearTimeout(this.countdownHintTimer);
-    this.countdownHintTimer = window.setTimeout(() => this.clearCountdownHint(), 3200);
+    const reminder = normalizeReminder(payload);
+    if (!reminder) return;
+    this.countdownHints.push(reminder);
+    if (this.countdownHints.length === 1) this.renderCountdownHint();
   }
 
-  private clearCountdownHint(): void {
+  private renderCountdownHint(): void {
+    const reminder = this.countdownHints[0];
+    this.countdownHint.hidden = !reminder;
+    this.countdownTitle.textContent = reminder?.title ?? "";
+    this.countdownText.textContent = reminder?.text ?? "";
+    if (reminder) {
+      if (reminder.countdownId !== undefined) this.options.onCountdownPresented?.(reminder.countdownId);
+      this.countdownHintTimer = window.setTimeout(() => {
+        this.countdownHints.shift();
+        this.renderCountdownHint();
+      }, 3200);
+    }
+  }
+
+  private closeCountdownHints(): void {
     window.clearTimeout(this.countdownHintTimer);
-    this.countdownHint.hidden = true;
-    this.countdownHint.textContent = "";
+    const [, ...waiting] = this.countdownHints.splice(0);
+    this.renderCountdownHint();
+    for (const reminder of waiting) this.options.onCountdownWaiting?.(reminder);
   }
 
   sampleCursor(time: number): void {
@@ -393,7 +415,7 @@ class PetConversation {
   private async hide(): Promise<void> {
     this.panel.hidden = true;
     this.context.close();
-    this.clearCountdownHint();
+    this.closeCountdownHints();
     this.nativeReady = false;
     this.focusPending = null;
     this.dragging = false;

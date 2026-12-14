@@ -30,7 +30,6 @@ pub fn run() {
         .manage(screenshot::shortcut::ScreenshotShortcut::default())
         .manage(assistant::document_collection::Runtime::default())
         .manage(assistant::memory::desktop::Runtime::default())
-        .manage(countdown::desktop::CountdownDesktop::default())
         .manage(pet::PetDesktop::default())
         .manage(menus::Menus::default())
         .setup(|app| {
@@ -53,8 +52,10 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
+            countdown::desktop::initialize(app.handle());
             pet::create_window(app)?;
             menus::create_tray(app)?;
+            countdown::desktop::start_worker(app.handle().clone());
 
             notifications::spawn_cli_listener(app.handle())?;
             app.on_menu_event(|app, event| {
@@ -117,6 +118,8 @@ pub fn run() {
             assistant::desktop::assistant_set_log_enabled,
             assistant::desktop::assistant_open_log_directory,
             pet::get_bootstrap,
+            countdown::desktop::countdown_presentation_ready,
+            countdown::desktop::countdown_presented,
             app_preferences::get_desktop_snapshot,
             pet::get_pet_window_frame,
             pet::conversation_desktop::get_pet_conversation_frame,

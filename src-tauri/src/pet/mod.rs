@@ -2,7 +2,7 @@ pub(crate) mod conversation_desktop;
 pub(crate) mod geometry;
 
 use crate::{
-    countdown::{self, CountdownSnapshot},
+    countdown::desktop::{self as countdown, CountdownSnapshot},
     platform::{now_ms, on_main_thread},
     settings::PreferencesState,
 };
@@ -186,7 +186,7 @@ pub(crate) fn get_bootstrap(
     let settings = state.read_pet(Clone::clone)?;
     Ok(PetBootstrapPayload {
         layout: layout(&app, &settings)?,
-        countdown: countdown::desktop::snapshot(&app),
+        countdown: countdown::snapshot(&app),
         settings: PetWindowPreferences {
             activity_level: settings.activity_level,
             always_on_top: settings.always_on_top,

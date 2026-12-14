@@ -209,10 +209,18 @@
 .pet-conversation-countdown-hint {
   flex: 0 0 auto;
   align-self: end;
+  max-width: 100%;
   padding: 3px 9px;
   border: 1px solid var(--assistant-border);
   border-radius: 9px;
   color: var(--assistant-accent);
   background: var(--assistant-panel);
   font-size: 12px;
+}
+
+.pet-conversation-countdown-hint strong,
+.pet-conversation-countdown-hint span {
+  display: block;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }

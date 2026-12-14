@@ -4,7 +4,6 @@ import type { ActivityLevel, PetSize } from "../pet/types";
 import { ActivityAreaPanel } from "./activityAreaPanel";
 import { AssistantSettingsPanel } from "./assistantPanel";
 import { CliSettingsPanel } from "./cliPanel";
-import { createCountdownPanel } from "./countdownPanel";
 import { ModelServicePanel } from "./modelServicePanel";
 import { ScreenshotSettingsPanel } from "./screenshotPanel";
 import { element } from "./dom";
@@ -157,7 +156,6 @@ class SettingsController {
       this.summaryItem("尺寸", sizeLabels[settings.petSize]),
       this.summaryItem("活跃", activityLabels[settings.activityLevel]),
       this.summaryItem("置顶", settings.alwaysOnTop ? "开启" : "关闭"),
-      this.summaryItem("倒计时", `${settings.countdown.minutes} 分钟`),
       this.summaryItem("截图", settings.screenshot.saveDirectory ? "自定义" : "桌面"),
       this.summaryItem("命令", this.cliPanel.summary()),
       this.summaryItem("区域", this.activityAreaPanel.summary()),
@@ -187,14 +185,7 @@ class SettingsController {
     );
     controls.append(fields);
 
-    const countdownPanel = createCountdownPanel(
-      settings.countdown,
-      this.bootstrap.countdownMinutesRange,
-      minutes => void this.save({ countdown: { minutes } }),
-      message => this.activityAreaPanel.setStatus(message, "error"),
-    );
-
-    this.generalFields.replaceChildren(controls, countdownPanel);
+    this.generalFields.replaceChildren(controls);
     if (!this.tabPanels.general.hidden) this.activityAreaPanel.draw();
   }
 

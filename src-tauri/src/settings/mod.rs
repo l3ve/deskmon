@@ -3,7 +3,6 @@ pub(crate) mod window;
 
 use crate::{
     assistant::{AssistantPreferences, ToolPermissionsPatch},
-    countdown::CountdownPreferences,
     model::ModelPreferences,
     pet::{
         geometry::{Point, Rect},
@@ -98,22 +97,11 @@ pub(crate) fn model_preferences(app: &AppHandle) -> Result<ModelPreferences, Str
         .map_err(|_| "无法读取模型服务设置".into())
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LegacyFocusTimerPreferences {
-    #[serde(default)]
-    focus_minutes: Vec<u64>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Settings {
     #[serde(flatten)]
     pub(crate) pet: PetPreferences,
-    #[serde(default)]
-    pub(crate) countdown: CountdownPreferences,
-    #[serde(default, rename = "focusTimer", skip_serializing)]
-    legacy_focus_timer: Option<LegacyFocusTimerPreferences>,
     #[serde(default)]
     pub(crate) screenshot: ScreenshotPreferences,
     #[serde(default)]
@@ -126,8 +114,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             pet: PetPreferences::default(),
-            countdown: CountdownPreferences::default(),
-            legacy_focus_timer: None,
             screenshot: ScreenshotPreferences::default(),
             model: ModelPreferences::default(),
             assistant: AssistantPreferences::default(),
@@ -144,7 +130,6 @@ pub(crate) struct UserPreferencesPatch {
     pub(crate) pet_size: Option<PetSize>,
     pub(crate) activity_level: Option<ActivityLevel>,
     pub(crate) always_on_top: Option<bool>,
-    pub(crate) countdown: Option<CountdownPreferences>,
     pub(crate) screenshot: Option<ScreenshotPreferencesPatch>,
     #[serde(default, deserialize_with = "nullable_patch")]
     pub(crate) custom_activity_area: Option<Option<Rect>>,
@@ -184,9 +169,6 @@ pub(crate) fn apply_preferences_patch(
     if let Some(value) = patch.always_on_top {
         updated.pet.always_on_top = value;
     }
-    if let Some(value) = patch.countdown {
-        updated.countdown = value.validated()?;
-    }
     if let Some(value) = patch.custom_activity_area {
         updated.pet.custom_activity_area = value;
     }
@@ -204,7 +186,6 @@ pub(crate) fn apply_preferences_patch(
 
 #[cfg(test)]
 mod tests {
-    use super::storage::migrate_legacy_countdown;
     use super::*;
     use crate::{
         assistant::DEFAULT_SYSTEM_PROMPT,
@@ -402,11 +383,6 @@ mod tests {
     }
 
     #[test]
-    fn countdown_defaults_to_thirty_minutes() {
-        assert_eq!(CountdownPreferences::default().minutes, 30);
-    }
-
-    #[test]
     fn screenshot_legacy_directory_has_no_shortcut_and_new_binding_round_trips() {
         let legacy: ScreenshotPreferences = serde_json::from_value(serde_json::json!({
             "saveDirectory": "/tmp/captures"
@@ -456,7 +432,8 @@ mod tests {
             "petSize": "medium",
             "activityLevel": "standard",
             "alwaysOnTop": true,
-            "countdown": CountdownPreferences::default(),
+            "countdown": {"minutes": 30},
+            "focusTimer": {"focusMinutes": [45, 10, 25]},
             "petVisible": true,
             "movementPaused": false,
             "customActivityArea": null,
@@ -468,67 +445,6 @@ mod tests {
         assert_eq!(settings.screenshot, ScreenshotPreferences::default());
         assert!(!settings.assistant.trace_enabled);
         assert_eq!(settings.assistant.system_prompt, DEFAULT_SYSTEM_PROMPT);
-    }
-
-    #[test]
-    fn countdown_limits_sent_to_settings_match_accepted_values() {
-        let limits = serde_json::to_value(crate::countdown::MINUTES_RANGE).unwrap();
-        assert_eq!(limits, serde_json::json!({"min": 1, "max": 180}));
-        let min = limits["min"].as_u64().unwrap();
-        let max = limits["max"].as_u64().unwrap();
-        let current = Settings::default();
-        let save_minutes = |minutes| {
-            let patch = UserPreferencesPatch {
-                countdown: Some(CountdownPreferences { minutes }),
-                ..Default::default()
-            };
-            apply_preferences_patch(&current, patch)
-        };
-        assert_eq!(save_minutes(min).unwrap().countdown.minutes, min);
-        assert_eq!(save_minutes(max).unwrap().countdown.minutes, max);
-        assert!(save_minutes(min - 1).is_err());
-        assert!(save_minutes(max + 1).is_err());
-    }
-
-    #[test]
-    fn legacy_focus_timer_uses_the_sorted_middle_value() {
-        let legacy = serde_json::json!({
-            "petSize": "medium",
-            "activityLevel": "standard",
-            "alwaysOnTop": true,
-            "focusTimer": {
-                "focusMinutes": [45, 10, 25],
-                "breakMinutes": 5,
-                "focusFinishedMessage": "ignored",
-                "breakFinishedMessage": "ignored",
-                "breakSoundEnabled": true
-            },
-            "petVisible": true,
-            "movementPaused": false,
-            "customActivityArea": null,
-            "lastPosition": null
-        });
-        let mut settings: Settings =
-            serde_json::from_value(legacy).expect("legacy settings should load");
-        settings.countdown = migrate_legacy_countdown(
-            settings
-                .legacy_focus_timer
-                .take()
-                .expect("legacy timer should be present"),
-        );
-
-        assert_eq!(settings.countdown.minutes, 25);
-        let serialized = serde_json::to_value(&settings).expect("settings should serialize");
-        assert!(serialized.get("focusTimer").is_none());
-        assert_eq!(serialized["countdown"]["minutes"], 25);
-    }
-
-    #[test]
-    fn invalid_legacy_values_fall_back_to_thirty_minutes() {
-        let migrated = migrate_legacy_countdown(LegacyFocusTimerPreferences {
-            focus_minutes: vec![0, 181],
-        });
-        assert_eq!(migrated.minutes, 30);
     }
 
     #[test]

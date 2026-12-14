@@ -3,7 +3,7 @@
 ## Key Files
 
 - `docs/agents/`：Deskmon 工程 Skill 的 GitHub Issue、分类标签和领域文档配置。
-- `src/pet/index.ts`: 桌宠控制器，负责拖拽、移动循环、单次倒计时 mood、统一提醒事件接入和原生小菜单。
+- `src/pet/index.ts`: 桌宠控制器，负责拖拽、移动循环、按时长倒计时 mood、统一提醒事件接入和原生小菜单。
 - `src/pet/activityCadence.ts`: 桌宠活动节奏策略，集中管理安静/标准/活泼的速度、run 概率、休息窗口、到达阈值和状态切换节奏常量。
 - `src/pet/cursorInteraction.ts`: 鼠标互动纯逻辑状态机，负责快速移动判定、注意、短追逐、观察、冷却、边界和阻塞规则。
 - `src/pet/geometry.ts`: 桌宠前端坐标、插值、移动和矩形 clamp 工具。
@@ -12,12 +12,12 @@
 - `src/pet/reminderPresentation/dialog.ts`: 会话内部 DOM Adapter，负责最终正文高度测量、呈现、交互事件和实时悬停状态。
 - `src/pet/reminderPresentation/frame.ts`: 会话内部动态像素 SVG 外框、尖角和叠卡几何。
 - `src/pet/reminderPresentation/layout.ts`: 会话内部布局 Implementation，保持桌宠锚点并按右、左、下选择位置。
-- `src/settings/`: 设置窗口入口编排面板和保存队列，独立面板负责助手、截图、CLI、倒计时和活动区域交互。
+- `src/settings/`: 设置窗口入口编排面板和保存队列，独立面板负责助手、截图、CLI 和活动区域交互。
 - `src/pet/slime.ts`: 默认史莱姆 sprite sheet 加载、逐帧裁剪、锚点归一化和代码绘制兜底。
 - `src/assets/slime/*.png`: 默认史莱姆 7 个状态的 sprite sheet 素材。
 - `src-tauri/src/lib.rs`: Tauri 启动、状态注册、事件与命令注册。
 - `src-tauri/src/pet/mod.rs`、`menus.rs`: 桌宠窗口和原生菜单。
-- `src-tauri/src/countdown/mod.rs` 和 `countdown/desktop.rs`: 单次倒计时状态规则、运行 worker 和事件发布。
+- `src-tauri/src/countdown/`: 并行倒计时任务、原子存储、唤醒与跨重启恢复，以及桌宠的投递确认。
 - `src-tauri/src/pet/geometry.rs`: 桌宠屏幕、活动区域、物理尺寸和可见工作区 clamp 逻辑。
 - `src-tauri/src/screenshot/mod.rs` 和 `screenshot/desktop.rs`: 区域截图会话、窗口、Tauri 命令、原生截图、识别编排和 PNG 保存。
 - `src-tauri/src/notifications/mod.rs`: 统一提醒路由、CLI 监听启动和 Tauri 命令。
@@ -61,7 +61,7 @@
 - `docs/prds/008-screenshot-annotation-editor.md`: 区域截图标注编辑器 V1 PRD，覆盖强制编辑、五项工具、保存时落盘和关闭丢弃规则。
 - `docs/prds/009-local-pet-notification-cli.md`: 本地宠物提醒 CLI PRD，覆盖本机调用契约、中央 RPG 对话提醒、最多三条并发和 macOS CLI 安装边界。
 - `docs/prds/010-cursor-chase-interaction.md`: 鼠标追逐互动 PRD，覆盖快速移动触发、点击安全圈、短追逐、观察冷却和状态优先级边界。
-- `docs/prds/011-unified-pet-dialog-notifications.md`: 当前提醒、消息队列、通知路由与单次倒计时的权威 PRD，已实现并合并。
+- `docs/prds/011-unified-pet-dialog-notifications.md`: 统一提醒、消息队列、通知路由与旧版单次倒计时的 PRD。
 - `docs/prds/012-memory-chain.md`: 「回忆」与记忆链的顺序粘贴、退场规则和验收条件。
 - `docs/prds/013-ai-file-tool-permissions.md`: AI 文件工具权限等级、作用范围、审批与撤销的需求和验收条件。
 - `docs/prds/014-screenshot-ai-text-extraction.md`: 截图文字识别、无损上传、完整原文复制、通知预览和取消规则。
@@ -75,6 +75,7 @@
 - `docs/prds/021-ai-document-collection.md`：资料集产品规格，涵盖递归目录、本地 SQLite/FTS5、按轮固定索引版本、证据引用和已确认的功能边界。
 - `docs/prds/022-ai-document-collection-semantic-search.md`：资料集语义检索规格，涵盖本地模型按需下载、混合检索、按版本发布和验收。
 - `docs/prds/023-pet-conversation.md`：桌宠对话需求，定义紧凑输入、按需展开、附件和资料集操作，以及与完整对话和统一提醒的衔接。
+- `docs/prds/024-agent-local-time-and-countdown-reminders.md`：Agent 本地时钟、并行倒计时、菜单管理与过期提示的规格。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
 - `.ai/logs/`: 按日期保存工程日志；历史日志保持原貌。
@@ -114,7 +115,7 @@
 - 桌宠动画优化的下一步边界是先调代码节奏：以标准档为主手感，同步校准安静/活泼，不新增状态、不改 PNG 素材、不加新设置。
 - 桌宠活动档位参数从 `pet.ts` 移到 `src/pet/activityCadence.ts`；到达目标后的休息会保留本轮选中的 `idle`/`sleep`，避免 `sleep` 只闪一帧。
 - 桌宠前端保持 Module 边界：`pet.ts` 只传提醒、锚点和暂停事件；统一提醒完整会话放在 `reminderPresentation/`。
-- `lib.rs` 负责 Tauri 组装；桌宠模块负责窗口状态和活动区域约束。`get_bootstrap` 返回桌宠所需的只读快照，`get_desktop_snapshot` 返回设置页的只读快照。倒计时范围和活动区域最小尺寸由后端提供。
+- `lib.rs` 负责 Tauri 组装；桌宠模块负责窗口状态和活动区域约束。`get_bootstrap` 返回桌宠所需的只读快照，`get_desktop_snapshot` 返回设置页的只读快照。活动区域最小尺寸由后端提供。
 - `src-tauri/icons` 只保留 `tauri.conf.json` 的 `bundle.icon` 声明项：`32x32.png`、`128x128.png`、`128x128@2x.png`、`icon.icns`、`icon.ico`。
 - `idle/sleep/timer-waiting/celebrate/dragged` 当前按 6x1 切帧，`walk/run` 按 6x2 切帧。
 - `walk/run` 的 6x2 帧表按方向分行播放：walk 第 0 行向左、第 1 行向右；run 第 0 行向右、第 1 行向左，不能把两行当连续 12 帧循环。
@@ -136,13 +137,11 @@
 - 对话框悬停不能只依赖 `pointerleave`；呈现帧要用实时 `:hover` 校准，避免窗口变化或遮罩导致暂停残留。
 - 统一提醒扩展与恢复常态窗口共用单条串行投影通道；过期中间布局合并，最终恢复不能被旧请求覆盖。
 - 对话框候选位置要先 clamp 到 work area，再按与宠物保持 14px 间距筛选；屏幕下沿允许左右对话框纵向上移，不能因原始矩形越界误退到下方。
-- 单次倒计时只保留未运行/运行中，默认 30 分钟、范围 1-180；自然结束提示，取消和退出保持安静。
 - 旧 `focusTimer.focusMinutes` 只在迁移时读取，排序后的中间值成为新的 `countdown.minutes`。
-- 倒计时运行时锁定本轮分钟数；设置变化只影响下一轮，系统休眠按真实结束时间计算。
 - 设置页串行提交偏好字段 patch，后端合并最新设置；显式 null 清除可空字段，缺失字段保留。失败的热键不能混入后续目录保存，外部修复目录也不能被页面旧快照覆盖。
 - settings.json 通过同目录临时文件、sync_all 和 rename 原子替换；截图原热键保留至新配置落盘成功。持久化成功后的窗口或托盘刷新失败不能反向报告保存失败。
 - 设置页 UX 使用左侧摘要栏 + 右侧行为/活动区域面板；`settings-workspace/sidebar/panel` 结构需要对应样式，不要只改 TS 结构。
-- 设置窗口默认内尺寸为 920x720，用于容纳桌宠行为、倒计时和活动区域；设置页摘要只在 700px 以下切到顶部堆叠。
+- 设置窗口默认内尺寸为 920x720，用于容纳桌宠行为和活动区域；设置页摘要只在 700px 以下切到顶部堆叠。
 - 设置页右侧内容区必须是纵向可滚动列表，不能用固定三段 grid 轨道压缩卡片；活动区域只作为列表项提供有限 canvas 高度。
 - 个性记忆弹窗的双栏网格需显式约束行高度。长列表在栏内滚动，撤销栏单独占位。窄窗口采用整窗滚动。
 - 设置页深色主题的标签、分组按钮和开关轨道由 `src/styles.css` 统一定义。Agent 专属输入控件在 `src/settings/assistantPanel.css` 同时适配深色底与占位符，避免浅字叠在浅底上。
@@ -237,6 +236,7 @@
 - PRD 011 的倒计时默认 30 分钟、范围 1-180 分钟；旧用户迁移排序后的中间快捷时长，运行中修改设置只影响下一轮。
 - PRD 011 的菜单未运行时直接显示 `XX 分钟倒计时`，运行中显示 `倒计时：MM:SS` 和 `取消倒计时`；不提供暂停、追加或自动重复。
 - PRD 011 的倒计时自然完成后立即回到未运行，并生成普通消息 `XX 分钟倒计时结束啦`；取消安静结束，退出应用不恢复。
+- PRD 024 由 Agent 独占创建入口，支持本地到点时间和相对时长，允许多个任务并行并跨重启恢复。错过到点的任务逐项提示原定时间与事项。桌宠提示实际呈现后确认投递，应用重开可继续补发未呈现的任务。
 - PRD 011 中对话存在时仍允许拖动宠物与对话组；拖拽、悬停和截图期间暂停或延迟展示，松手后才换边并持久化新的宠物锚点。
 - PRD 011 中宠物可见时只显示宠物对话，临时置顶但不聚焦；宠物隐藏时改发 macOS 系统通知，消息不在重新显示后重播。
 - PRD 011 不新增随机说话、消息历史、已读状态、跨重启恢复、通知设置开关或新声音；应用未运行时 `deskmon notify` 继续静默成功。
@@ -246,7 +246,7 @@
 - 鼠标追逐只在普通桌面状态响应附近的快速移动；外圈先做短暂意图判断，进入点击安全内圈或发生 pointer 交互时立即取消。
 - 单次追逐复用 `run`，短时间实时更新目标，约 1.2 秒或 200px 达上限后停住观察；观察后冷却 2 秒。
 - 鼠标互动状态应作为独立纯逻辑模块，控制器只负责采样、状态优先级、窗口移动和 mood 映射。
-- 暂停移动、单次倒计时、拖拽、截图和统一提醒期间禁用或中断追逐，不补播旧互动。
+- 暂停移动、按时长的倒计时、拖拽、截图和统一提醒期间禁用或中断追逐，不补播旧互动。
 - 鼠标追逐第一版静音，不新增设置、菜单、权限、sprite 或左键单击反馈；安静/标准/活泼只轻微影响追逐速度。
 - 鼠标位置复用 `get_pet_window_frame`，普通状态约每 100ms 采样；控制器用 epoch 丢弃状态切换前发出的异步旧采样。
 - 鼠标追逐首轮实机调校为 3.5 倍窗口宽外圈、90px/400ms 快速阈值、100ms 注意判断；点击安全内圈仍保持 1.2 倍窗口宽。
@@ -278,11 +278,11 @@
 - 不要在 clamp 前仅用完整包含判断淘汰提醒候选；屏幕边缘应先平移候选，再检查是否与宠物相交。
 - 不要再用 CSS `clip-path` 近似像素通知外框，也不要只在浏览器里验收；必须以共享 SVG 和已安装 Tauri 窗口抓拍为准。
 - 不要用包含彩纸、沙漏等特效的整帧边界决定宠物主体大小，否则状态切换时会产生视觉缩小。
-- 不要把 PRD 011 的单次倒计时重新扩成多预设、休息、暂停、自动重复、统计或任务管理功能。
+- 倒计时提醒保持一次性，范围见 PRD 024。
 - 不要把“记忆中”默认持久化；只有用户主动“记住它”的内容才能写入加密存储。
 - 宠物右键只提供取用入口，新增和编辑留在「回忆」窗口。
 - 不要用纯文本相等判断剪贴板是否被用户改写。记忆链的内容不应参与搜索、菜单预览、通知或「记忆中」临时历史。
 - 不要重新提交未被 `bundle.icon` 引用的 `icon.png`、`Square*Logo.png`、`StoreLogo.png` 或 `src-tauri/icons/variants`。
 - 不要把带圆角背景的应用 icon 直接设置为 `icon_as_template(true)` 的菜单栏图标，否则 macOS 会按 alpha mask 渲染成白色方块。
-- 不要让鼠标追逐在点击安全内圈、pointer 交互、单次倒计时、截图或临时展示期间继续移动宠物。
+- 不要让鼠标追逐在点击安全内圈、pointer 交互、按时长的倒计时、截图或临时展示期间继续移动宠物。
 - 不要给设置页 canvas 写死与 `.canvas-wrap` 不一致的内联宽高，否则 `overflow: hidden` 会裁掉预览底部。

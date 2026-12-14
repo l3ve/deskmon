@@ -75,6 +75,7 @@ interface ReminderPresentationAdapters {
 interface CreateReminderPresentationSessionOptions {
   canvas: HTMLCanvasElement;
   onStatusChanged(status: ReminderPresentationStatus): void;
+  onCountdownPresented?(id: number): void;
   root: HTMLElement;
 }
 
@@ -102,6 +103,7 @@ export function createReminderPresentationSession(
   let projectionInFlight: Promise<void> | null = null;
   let suspendedForConversation = false;
   let state: ReminderState = createReminderState();
+  let lastPresentedCountdown: number | undefined;
   let status: ReminderPresentationStatus = { active: false, tone: null };
   const pauseReasons = new Set<ReminderPauseReason>();
 
@@ -240,11 +242,14 @@ export function createReminderPresentationSession(
 
   function render(time: number): void {
     if (pauseReasons.has("conversation")) return;
-    dialog.render(
-      state.items[0] ?? null,
-      reminderLayerCount(state),
-      state.pausedAt ?? time,
-    );
+    const current = state.items[0];
+    const revealTime = state.pausedAt ?? time;
+    dialog.render(current ?? null, reminderLayerCount(state), revealTime);
+    if (current?.countdownId !== undefined && current.countdownId !== lastPresentedCountdown &&
+        reminderRevealComplete(current, revealTime)) {
+      lastPresentedCountdown = current.countdownId;
+      options.onCountdownPresented?.(current.countdownId);
+    }
   }
 
   function syncPresentation(): void {
