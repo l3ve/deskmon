@@ -34,10 +34,17 @@ struct Presentation {
     screenshot: bool,
     ready: bool,
     sent: Option<Projection>,
-    measured: Option<(u64, f64, f64)>,
+    measured: Option<Measurement>,
     expanded: Option<u64>,
     retry_window_after: u64,
     renderer_deadline: u64,
+}
+
+struct Measurement {
+    id: u64,
+    width: f64,
+    height: f64,
+    outline: Vec<[f64; 2]>,
 }
 
 #[cfg(target_os = "macos")]
@@ -143,12 +150,17 @@ pub(super) fn finish_screenshot(app: &AppHandle) {
 fn project(app: &AppHandle) {
     let clock = now();
     let has_host = app.get_webview_window(WINDOW).is_some();
-    let work_area = panel::work_area();
+    let work_area = if update(app, |state| state.screenshot).unwrap_or(true) {
+        None
+    } else {
+        panel::work_area()
+    };
     let work = update(app, |state| {
         let available = !state.screenshot && work_area.is_some();
         let card = state.queue.presentation(clock, available);
         let Some((card, area)) = card.zip(work_area) else {
             panel::hide();
+            state.renderer_deadline = clock.saturating_add(5_000);
             if !state.queue.has_work() {
                 state.sent = None;
                 state.measured = None;
@@ -204,22 +216,23 @@ fn project(app: &AppHandle) {
             state.sent = Some(projection);
         }
 
-        if let Some((_, width, height)) = state
-            .measured
-            .filter(|(measured_id, _, _)| *measured_id == id)
-        {
+        if let Some(measurement) = state.measured.as_ref().filter(|measured| measured.id == id) {
             let position = app
                 .state::<PreferencesState>()
                 .read(|settings| settings.notification_position)
                 .unwrap_or_default();
-            let (visible, hovered) = panel::present(area, position, width, height);
+            let (visible, hovered) = panel::present(area, position, measurement);
             state
                 .queue
                 .set_engaged(id, hovered || state.expanded == Some(id), clock);
             if visible {
                 state.queue.began(id, clock);
+                state.renderer_deadline = clock.saturating_add(5_000);
             } else {
                 state.queue.awaiting_presentation(clock);
+                if clock >= state.renderer_deadline {
+                    return WindowWork::Rebuild;
+                }
             }
         } else if clock >= state.renderer_deadline {
             return WindowWork::Rebuild;
@@ -277,6 +290,7 @@ pub(crate) fn notification_layout(
     id: u64,
     width: f64,
     height: f64,
+    outline: Vec<[f64; 2]>,
 ) -> Result<(), String> {
     for_card(&window, |state| {
         if state.sent.as_ref().is_some_and(|sent| sent.card.id == id)
@@ -284,8 +298,17 @@ pub(crate) fn notification_layout(
             && height.is_finite()
             && width > 0.0
             && height > 0.0
+            && (3..=24).contains(&outline.len())
+            && outline
+                .iter()
+                .all(|[x, y]| (0.0..=width).contains(x) && (0.0..=height).contains(y))
         {
-            state.measured = Some((id, width.ceil(), height.ceil()));
+            state.measured = Some(Measurement {
+                id,
+                width: width.ceil(),
+                height: height.ceil(),
+                outline,
+            });
         }
     })
 }
@@ -308,13 +331,24 @@ pub(crate) fn notification_engaged(
 
 #[tauri::command]
 pub(crate) fn notification_close(window: WebviewWindow, id: u64) -> Result<(), String> {
-    for_card(&window, |state| state.queue.dismiss(id))
+    for_card(&window, |state| state.queue.close_from_card(id, now()))
 }
 
 #[tauri::command]
-pub(crate) fn notification_open_request(window: WebviewWindow, id: u64) -> Result<(), String> {
-    if let Some(target) = for_card(&window, |state| state.queue.request_for_action(id))? {
-        assistant::desktop::open_notification_request(window.app_handle().clone(), target);
+pub(crate) async fn notification_open_request(
+    window: WebviewWindow,
+    id: u64,
+) -> Result<(), String> {
+    let target = for_card(&window, |state| {
+        let target = state.queue.request_for_action(id);
+        if target.is_some() {
+            state.queue.began(id, now());
+        }
+        target
+    })?;
+    if let Some(target) = target {
+        assistant::desktop::open_notification_request(window.app_handle(), target).await?;
+        for_card(&window, |state| state.queue.request_opened(id))?;
     }
     Ok(())
 }

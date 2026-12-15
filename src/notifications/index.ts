@@ -29,16 +29,19 @@ function button(label: string, className = ""): HTMLButtonElement {
   return element;
 }
 
-function drawFrame(path: SVGPathElement, width: number, height: number, inset: number): void {
+function drawFrame(polygon: SVGPolygonElement, width: number, height: number, inset: number): number[][] {
   const x = inset;
   const y = inset;
   const right = width - inset;
   const bottom = height - inset;
-  path.setAttribute("d", [
-    `M ${x + 8} ${y} H ${right - 6} L ${right} ${y + 6}`,
-    `V ${bottom - 8} H ${right - 3} V ${bottom - 4} H ${right - 7} V ${bottom}`,
-    `H ${x + 6} L ${x} ${bottom - 6} V ${y + 8} H ${x + 3} V ${y + 4} H ${x + 7} V ${y} Z`,
-  ].join(" "));
+  const outline = [
+    [x + 8, y], [right - 6, y], [right, y + 6], [right, bottom - 8],
+    [right - 3, bottom - 8], [right - 3, bottom - 4], [right - 7, bottom - 4], [right - 7, bottom],
+    [x + 6, bottom], [x, bottom - 6], [x, y + 8], [x + 3, y + 8],
+    [x + 3, y + 4], [x + 7, y + 4], [x + 7, y],
+  ];
+  polygon.setAttribute("points", outline.map(point => point.join(",")).join(" "));
+  return outline;
 }
 
 export async function mountGlobalNotification(root: HTMLElement): Promise<void> {
@@ -49,8 +52,8 @@ export async function mountGlobalNotification(root: HTMLElement): Promise<void> 
   const svg = document.createElementNS(svgNamespace, "svg");
   svg.classList.add("global-notification-frame");
   svg.setAttribute("aria-hidden", "true");
-  const outer = document.createElementNS(svgNamespace, "path");
-  const inner = document.createElementNS(svgNamespace, "path");
+  const outer = document.createElementNS(svgNamespace, "polygon");
+  const inner = document.createElementNS(svgNamespace, "polygon");
   svg.append(outer, inner);
 
   const heading = document.createElement("header");
@@ -67,7 +70,11 @@ export async function mountGlobalNotification(root: HTMLElement): Promise<void> 
   const open = button("查看请求");
   const expand = button("展开全文");
   expand.setAttribute("aria-controls", body.id);
-  footer.append(open, expand);
+  const status = document.createElement("p");
+  status.className = "global-notification-status";
+  status.setAttribute("role", "status");
+  status.hidden = true;
+  footer.append(status, open, expand);
   article.append(svg, heading, body, footer);
   root.append(article);
 
@@ -83,9 +90,9 @@ export async function mountGlobalNotification(root: HTMLElement): Promise<void> 
     const width = Math.ceil(article.getBoundingClientRect().width);
     const height = Math.ceil(article.getBoundingClientRect().height);
     svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-    drawFrame(outer, width, height, 1);
+    const outline = drawFrame(outer, width, height, 1);
     drawFrame(inner, width, height, 4);
-    call("notification_layout", { width, height });
+    call("notification_layout", { width, height, outline });
   }
 
   function render(): void {
@@ -94,6 +101,8 @@ export async function mountGlobalNotification(root: HTMLElement): Promise<void> 
     article.dataset.tone = current.tone;
     title.hidden = !current.title;
     title.textContent = current.title ?? "";
+    title.classList.remove("global-notification-title-expanded");
+    title.style.removeProperty("max-height");
     count.hidden = current.count === 1;
     count.textContent = count.hidden ? "" : `×${current.count}`;
     count.setAttribute("aria-label", `${current.count} 条相同通知`);
@@ -102,7 +111,8 @@ export async function mountGlobalNotification(root: HTMLElement): Promise<void> 
     body.textContent = current.text;
     body.style.removeProperty("max-height");
     body.classList.add("global-notification-preview");
-    const overflow = body.scrollHeight > body.clientHeight + 1;
+    const longTitle = !title.hidden && title.scrollWidth > title.clientWidth + 1;
+    const overflow = longTitle || body.scrollHeight > body.clientHeight + 1;
     expand.hidden = !overflow;
     expand.textContent = expanded ? "收起" : "展开全文";
     expand.setAttribute("aria-expanded", String(expanded));
@@ -110,6 +120,8 @@ export async function mountGlobalNotification(root: HTMLElement): Promise<void> 
     footer.hidden = open.hidden && expand.hidden;
     body.classList.toggle("global-notification-preview", !expanded);
     if (expanded) {
+      title.classList.add("global-notification-title-expanded");
+      title.style.maxHeight = `${Math.max(28, maxHeight * 0.3)}px`;
       const otherHeight = article.offsetHeight - body.offsetHeight;
       body.style.maxHeight = `${Math.max(20, maxHeight - otherHeight)}px`;
       body.scrollTop = previousScroll;
@@ -118,7 +130,27 @@ export async function mountGlobalNotification(root: HTMLElement): Promise<void> 
   }
 
   close.addEventListener("click", () => call("notification_close"));
-  open.addEventListener("click", () => call("notification_open_request"));
+  open.addEventListener("click", async () => {
+    if (!current) return;
+    const { id } = current;
+    open.disabled = true;
+    status.hidden = true;
+    call("notification_engaged", { engaged: true });
+    try {
+      await invoke("notification_open_request", { id });
+    } catch {
+      if (current?.id === id) {
+        status.textContent = "无法打开请求，请重试";
+        status.hidden = false;
+        render();
+      }
+    } finally {
+      if (current?.id === id) {
+        open.disabled = false;
+        call("notification_engaged", { engaged: expanded });
+      }
+    }
+  });
   expand.addEventListener("click", () => {
     expanded = !expanded;
     call("notification_engaged", { engaged: expanded });
@@ -129,6 +161,8 @@ export async function mountGlobalNotification(root: HTMLElement): Promise<void> 
     if (payload.card.id !== current?.id) {
       expanded = false;
       body.scrollTop = 0;
+      status.hidden = true;
+      open.disabled = false;
     }
     current = payload.card;
     maxHeight = payload.maxHeight;

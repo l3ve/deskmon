@@ -1,12 +1,6 @@
-use super::{desktop_became_unavailable, NotificationPosition, WINDOW};
+use super::{desktop_became_unavailable, Measurement, NotificationPosition, WINDOW};
 use block2::RcBlock;
-use core_foundation::{
-    base::{CFType, TCFType},
-    dictionary::CFDictionary,
-    number::CFNumber,
-    string::CFString,
-};
-use core_graphics::{display::CGDisplay, window as quartz};
+use core_graphics::display::CGDisplay;
 use objc2::{rc::Retained, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSFloatingWindowLevel, NSPanel, NSScreen,
@@ -24,6 +18,7 @@ use tauri::{AppHandle, WebviewUrl, WebviewWindowBuilder};
 
 thread_local! {
     static PANEL: RefCell<Option<Retained<NSPanel>>> = const { RefCell::new(None) };
+    static OUTLINE: RefCell<Vec<[f64; 2]>> = const { RefCell::new(Vec::new()) };
     static DESKTOP_PAUSES: Cell<u8> = const { Cell::new(0) };
 }
 
@@ -128,85 +123,38 @@ pub(super) fn work_area() -> Option<WorkArea> {
     {
         return None;
     }
-    let screen = NSScreen::screens(mtm).firstObject()?;
-    if obstructed_by_fullscreen() {
-        return None;
-    }
-    Some(WorkArea(screen.visibleFrame()))
-}
-
-fn obstructed_by_fullscreen() -> bool {
     let frontmost = NSWorkspace::sharedWorkspace().frontmostApplication();
     if frontmost
-        .as_ref()
         .and_then(|app| app.bundleIdentifier())
         .is_some_and(|id| {
             id == NSString::from_str("com.apple.loginwindow")
                 || id == NSString::from_str("com.apple.ScreenSaver.Engine")
         })
     {
-        return true;
+        return None;
     }
-    let Some(list) = quartz::copy_window_info(
-        quartz::kCGWindowListOptionOnScreenOnly | quartz::kCGWindowListExcludeDesktopElements,
-        quartz::kCGNullWindowID,
-    ) else {
-        return true;
-    };
-    let list: core_foundation::array::CFArray<CFDictionary<CFString, CFType>> =
-        unsafe { TCFType::wrap_under_get_rule(list.as_concrete_TypeRef()) };
-    let layer_key = unsafe { CFString::wrap_under_get_rule(quartz::kCGWindowLayer) };
-    let pid_key = unsafe { CFString::wrap_under_get_rule(quartz::kCGWindowOwnerPID) };
-    let bounds_key = unsafe { CFString::wrap_under_get_rule(quartz::kCGWindowBounds) };
-    let display = CGDisplay::main().bounds();
-    let coordinates = ["X", "Y", "Width", "Height"].map(CFString::new);
-    for window in list.iter() {
-        if number(&window, &layer_key) != Some(0.0)
-            || number(&window, &pid_key) == Some(std::process::id() as f64)
-        {
-            continue;
-        }
-        let Some(bounds) = window
-            .find(&bounds_key)
-            .and_then(|value| value.downcast::<CFDictionary>())
-        else {
-            continue;
-        };
-        let bounds: CFDictionary<CFString, CFType> =
-            unsafe { TCFType::wrap_under_get_rule(bounds.as_concrete_TypeRef()) };
-        let [Some(x), Some(y), Some(width), Some(height)] =
-            coordinates.each_ref().map(|key| number(&bounds, key))
-        else {
-            continue;
-        };
-        // A native full-screen application covers the entire screen, including
-        // the areas an ordinary zoomed window leaves to the menu bar and Dock.
-        if (x - display.origin.x).abs() <= 1.0
-            && (y - display.origin.y).abs() <= 1.0
-            && (width - display.size.width).abs() <= 1.0
-            && (height - display.size.height).abs() <= 1.0
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn number(dictionary: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<f64> {
-    dictionary.find(key)?.downcast::<CFNumber>()?.to_f64()
+    // AppKit decides whether the panel can join the current Space. Window
+    // dimensions alone cannot distinguish native full screen from a borderless
+    // window on an ordinary desktop.
+    let screen = NSScreen::screens(mtm).firstObject()?;
+    Some(WorkArea(screen.visibleFrame()))
 }
 
 pub(super) fn present(
     area: WorkArea,
     position: NotificationPosition,
-    width: f64,
-    height: f64,
+    measurement: &Measurement,
 ) -> (bool, bool) {
+    OUTLINE.with_borrow_mut(|outline| {
+        if *outline != measurement.outline {
+            outline.clone_from(&measurement.outline);
+        }
+    });
     PANEL.with_borrow(|panel| {
         let Some(panel) = panel.as_ref() else {
             return (false, false);
         };
-        let frame = area.frame(position, width, height);
+        let frame = area.frame(position, measurement.width, measurement.height);
         if panel.frame() != frame {
             panel.setFrame_display(frame, true);
         }
@@ -228,12 +176,17 @@ fn refresh_pointer(panel: &NSPanel) -> bool {
     let frame = panel.frame();
     let pointer = NSEvent::mouseLocation();
     let x = pointer.x - frame.origin.x;
-    let y = pointer.y - frame.origin.y;
-    // The card's clipped corners are inset from the enclosing window. Keep
-    // those transparent pixels, and the outside of the panel, click-through.
-    let edge_x = x.min(frame.size.width - x);
-    let edge_y = y.min(frame.size.height - y);
-    let accepts_mouse = edge_x >= 0.0 && edge_y >= 0.0 && edge_x + edge_y >= 8.0;
+    let y = frame.origin.y + frame.size.height - pointer.y;
+    let accepts_mouse = OUTLINE.with_borrow(|outline| {
+        // Hit the same polygon emitted by the WebView, in top-left coordinates.
+        let mut inside = false;
+        for ([x1, y1], [x2, y2]) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+            if (y < *y1) != (y < *y2) && x < x1 + (x2 - x1) * (y - y1) / (y2 - y1) {
+                inside = !inside;
+            }
+        }
+        inside
+    });
     if panel.ignoresMouseEvents() == accepts_mouse {
         panel.setIgnoresMouseEvents(!accepts_mouse);
     }
@@ -301,15 +254,28 @@ pub(super) fn observe_desktop(app: &AppHandle) {
             )
         };
     }
-    let mouse_moved = RcBlock::new(|_: NonNull<NSEvent>| {
-        PANEL.with_borrow(|panel| {
-            if let Some(panel) = panel.as_ref().filter(|panel| panel.isVisible()) {
-                refresh_pointer(panel);
-            }
-        });
-    });
+    let mouse_moved = RcBlock::new(|_: NonNull<NSEvent>| update_pointer());
     let _ = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
         NSEventMask::MouseMoved,
         &mouse_moved,
     );
+    let local_mouse_moved = RcBlock::new(|event: NonNull<NSEvent>| {
+        update_pointer();
+        event.as_ptr()
+    });
+    // Global monitors only receive events sent to other apps.
+    let _ = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            NSEventMask::MouseMoved,
+            &local_mouse_moved,
+        )
+    };
+}
+
+fn update_pointer() {
+    PANEL.with_borrow(|panel| {
+        if let Some(panel) = panel.as_ref().filter(|panel| panel.isVisible()) {
+            refresh_pointer(panel);
+        }
+    });
 }

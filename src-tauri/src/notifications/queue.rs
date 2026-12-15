@@ -74,6 +74,69 @@ mod tests {
         queue.synchronize_requests(&[request], true, 8);
         assert!(queue.presentation(9, true).is_none());
     }
+
+    #[test]
+    fn a_card_waiting_for_its_window_still_counts_toward_capacity() {
+        let mut queue = Queue::default();
+        queue.submit(
+            Notice::ordinary(Source::Cli, None, "first".into(), Tone::Normal),
+            0,
+        );
+        assert_eq!(queue.presentation(1, true).unwrap().text, "first");
+        for index in 1..=20 {
+            queue.submit(
+                Notice::ordinary(Source::Cli, None, index.to_string(), Tone::Normal),
+                2,
+            );
+        }
+        assert_eq!(queue.presentation(3, true).unwrap().text, "1");
+    }
+
+    #[test]
+    fn a_failed_window_and_failed_save_leave_the_countdown_recoverable() {
+        use crate::countdown::{Clock, Create, Schedule};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("countdowns.json");
+        let start = Clock::fixed(
+            "2026-12-15T13:00:00".parse().unwrap(),
+            "2026-12-15T05:00:00Z".parse().unwrap(),
+        );
+        let due = Clock::fixed(
+            "2026-12-15T13:02:00".parse().unwrap(),
+            "2026-12-15T05:02:00Z".parse().unwrap(),
+        );
+        let mut schedule = Schedule::open(path.clone(), start).unwrap();
+        let request: Create =
+            serde_json::from_value(serde_json::json!({ "after_minutes": 1, "message": "喝水" }))
+                .unwrap();
+        let task = schedule.create(request, start).unwrap();
+        schedule.advance(due, None).unwrap();
+        let (title, body) = schedule.next_delivery().unwrap().content(due);
+        let mut queue = Queue::default();
+        queue.submit(Notice::countdown(task.id, title, body), 0);
+        let card = queue.presentation(1, true).unwrap();
+        queue.awaiting_presentation(2);
+        assert!(!queue.countdown_presented(task.id));
+
+        let backup = directory.path().join("saved-delivery.json");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(queue.presentation(501, true).unwrap().id, card.id);
+        queue.close_from_card(card.id, 502);
+        assert!(queue.countdown_presented(task.id));
+        assert!(schedule.mark_delivered(task.id).is_err());
+        assert!(queue.presentation(503, true).is_none());
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(backup, &path).unwrap();
+        let mut restarted = Schedule::open(path.clone(), due).unwrap();
+        assert_eq!(
+            restarted.next_delivery().unwrap().content(due),
+            ("倒计时提醒", "喝水".into())
+        );
+        restarted.mark_delivered(task.id).unwrap();
+        assert!(Schedule::open(path, due).unwrap().next_delivery().is_none());
+    }
 }
 use super::RequestNotificationTarget;
 use serde::Serialize;
@@ -232,8 +295,18 @@ impl Queue {
             }
             return;
         }
-        if ordinary && self.waiting.iter().filter(|entry| entry.ordinary()).count() >= MAX_WAITING {
-            if let Some(index) = self.waiting.iter().position(Entry::ordinary) {
+        let unseen_current = self
+            .current
+            .as_ref()
+            .is_some_and(|entry| entry.ordinary() && !entry.started);
+        if ordinary
+            && self.waiting.iter().filter(|entry| entry.ordinary()).count()
+                + usize::from(unseen_current)
+                >= MAX_WAITING
+        {
+            if unseen_current {
+                self.finish();
+            } else if let Some(index) = self.waiting.iter().position(Entry::ordinary) {
                 self.waiting.remove(index);
             }
         }
@@ -344,7 +417,18 @@ impl Queue {
         }
     }
 
-    pub(super) fn request_for_action(&mut self, id: u64) -> Option<RequestNotificationTarget> {
+    pub(super) fn close_from_card(&mut self, id: u64, now: u64) {
+        // A click can arrive between orderFront and the next visibility poll.
+        self.began(id, now);
+        if self.current.as_ref().is_some_and(|entry| {
+            entry.id == id && !entry.started && matches!(entry.notice.kind, Kind::Countdown(_))
+        }) {
+            return;
+        }
+        self.dismiss(id);
+    }
+
+    pub(super) fn request_for_action(&self, id: u64) -> Option<RequestNotificationTarget> {
         let current = self
             .current
             .as_ref()
@@ -353,15 +437,18 @@ impl Queue {
                 Kind::Request(target) => Some(target),
                 _ => None,
             });
-        let target = current.or_else(|| {
+        current.or_else(|| {
             self.last_request
                 .filter(|(card_id, _)| *card_id == id)
                 .map(|(_, target)| target)
-        })?;
-        self.shown_requests.insert(target);
+        })
+    }
+
+    pub(super) fn request_opened(&mut self, id: u64) {
         self.dismiss(id);
-        self.last_request = None;
-        Some(target)
+        if self.last_request.is_some_and(|(card_id, _)| card_id == id) {
+            self.last_request = None;
+        }
     }
 
     pub(super) fn countdown_presented(&self, id: u64) -> bool {

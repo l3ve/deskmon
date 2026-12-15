@@ -195,9 +195,6 @@ impl Schedule {
         for task in &mut data.waiting {
             task.anchor_duration(now);
         }
-        for delivery in &mut data.deliveries {
-            delivery.expired = true;
-        }
         Ok(Self {
             path,
             data,

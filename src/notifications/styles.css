@@ -7,6 +7,7 @@
   position: relative;
   isolation: isolate;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   width: max-content;
   padding: 13px 16px 14px;
   gap: 4px;
@@ -24,8 +25,8 @@
   stroke-width: 1.5;
 }
 
-.global-notification-frame path:first-child { fill: #faf7f1; stroke: #655286; }
-.global-notification-frame path:last-child { fill: none; stroke: #c1b0dc; }
+.global-notification-frame polygon:first-child { fill: #faf7f1; stroke: #655286; }
+.global-notification-frame polygon:last-child { fill: none; stroke: #c1b0dc; }
 
 .global-notification-card header {
   display: flex;
@@ -50,6 +51,11 @@
 }
 
 .global-notification-card[data-tone="error"] h1 { color: #825063; }
+.global-notification-card .global-notification-title-expanded {
+  white-space: pre-wrap;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
 .global-notification-count { color: #655286; font-size: 11px; white-space: nowrap; }
 
 .global-notification-body {
@@ -90,6 +96,7 @@
 
 .global-notification-card button:hover { background: #e4d8f2; }
 .global-notification-card button:focus-visible, .global-notification-body:focus-visible { outline: 2px solid #8069a0; }
+.global-notification-status { margin: auto 0 auto auto; color: #825063; font-size: 12px; }
 
 .global-notification-card .global-notification-close {
   position: absolute;

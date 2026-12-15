@@ -47,6 +47,7 @@ class SettingsController {
     (notificationPosition, onError) => this.save({ notificationPosition }, onError),
   );
   private saveVersion = 0;
+  private areaStatusVersion = 0;
   private saveQueue: Promise<PreferencesSavePayload | null> = Promise.resolve(null);
   private readonly assistantPanel = new AssistantSettingsPanel(
     async patch => (await this.save(patch))?.settings ?? null,
@@ -243,6 +244,7 @@ class SettingsController {
     const areaTouched = Object.prototype.hasOwnProperty.call(patch, "customActivityArea");
     const notificationTouched = patch.notificationPosition !== undefined;
     const version = ++this.saveVersion;
+    const areaStatusVersion = notificationTouched ? null : ++this.areaStatusVersion;
     if (!notificationTouched) this.activityAreaPanel.setStatus("保存中");
     this.saveQueue = this.saveQueue
       .then(() =>
@@ -252,15 +254,15 @@ class SettingsController {
       )
       .then((saved) => {
         this.applySavedPreferences(saved);
-        if (version === this.saveVersion) {
+        if (areaStatusVersion === this.areaStatusVersion) {
           this.activityAreaPanel.acceptSavedArea(saved.settings.customActivityArea);
           if (areaTouched && patch.customActivityArea && !saved.settings.customActivityArea) {
             this.activityAreaPanel.setStatus("区域超出可用工作区，已恢复默认区域", "warning");
-          } else if (!notificationTouched) {
+          } else {
             this.activityAreaPanel.setStatus(areaTouched ? this.activityAreaPanel.savedAreaMessage() : "已保存", "success");
           }
-          this.renderGeneralSettings();
         }
+        if (version === this.saveVersion) this.renderGeneralSettings();
         return saved;
       })
       .catch(async (error) => {
@@ -268,7 +270,7 @@ class SettingsController {
         // become the base of another queued change.
         await this.refreshSavedPreferences();
         const message = String(error);
-        if (!notificationTouched) this.activityAreaPanel.setStatus(message, "error");
+        if (areaStatusVersion === this.areaStatusVersion) this.activityAreaPanel.setStatus(message, "error");
         onError?.(message);
         return null;
       });

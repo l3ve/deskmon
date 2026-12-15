@@ -137,7 +137,7 @@ enum Reveal {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum RequestKind {
+enum RequestKind {
     Approval,
     Conflict,
 }
@@ -179,16 +179,26 @@ pub(crate) fn open_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn open_request(app: AppHandle, kind: RequestKind, id: u64, scope: u64) {
-    route_later(app, Reveal::Request { kind, id, scope });
-}
-
-pub(crate) fn open_notification_request(app: AppHandle, target: RequestNotificationTarget) {
+pub(crate) async fn open_notification_request(
+    app: &AppHandle,
+    target: RequestNotificationTarget,
+) -> Result<(), String> {
     let kind = match target.kind {
         RequestNotificationKind::Approval => RequestKind::Approval,
         RequestNotificationKind::AttachmentConflict => RequestKind::Conflict,
     };
-    open_request(app, kind, target.id, target.scope_id);
+    route(
+        app,
+        Presentation::Full,
+        Reveal::Request {
+            kind,
+            id: target.id,
+            scope: target.scope_id,
+        },
+        None,
+        None,
+    )
+    .await
 }
 
 pub(crate) fn handle_window_event(window: &Window, event: &WindowEvent) {
