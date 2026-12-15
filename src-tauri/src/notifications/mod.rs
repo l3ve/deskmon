@@ -1,5 +1,7 @@
 mod cli;
 pub(crate) mod desktop;
+mod inbox;
+pub(crate) mod message_window;
 mod queue;
 mod requests;
 
@@ -39,6 +41,10 @@ pub(crate) struct PetReminder {
 
 pub(crate) fn start(app: &AppHandle) {
     desktop::start(app);
+}
+
+pub(crate) fn finish(app: &AppHandle) {
+    desktop::flush_inbox(app);
 }
 
 pub(crate) fn spawn_cli_listener(app: &AppHandle) -> Result<(), String> {

@@ -1,4 +1,6 @@
 use super::{
+    inbox::{Inbox, Row},
+    message_window,
     queue::{Card, Notice, Queue},
     NotificationPosition, RequestNotificationTarget,
 };
@@ -31,6 +33,7 @@ pub(crate) struct Desktop(Mutex<Presentation>);
 #[derive(Default)]
 struct Presentation {
     queue: Queue,
+    inbox: Inbox,
     screenshot: bool,
     ready: bool,
     sent: Option<Projection>,
@@ -68,8 +71,46 @@ fn update<T>(app: &AppHandle, f: impl FnOnce(&mut Presentation) -> T) -> Result<
     Ok(f(&mut state))
 }
 
+fn wall_time() -> i64 {
+    (platform::now_ms() / 1_000) as i64
+}
+
+impl Presentation {
+    fn card(&mut self, clock: u64, available: bool) -> Option<Card> {
+        let card = self.queue.presentation(clock, available);
+        if self.queue.take_elapsed() {
+            self.inbox.collect_staged(wall_time());
+        }
+        card
+    }
+
+    fn began(&mut self, id: u64, clock: u64) {
+        if let Some(message) = self.queue.starting_message(id) {
+            self.inbox.stage(message);
+        }
+        self.queue.began(id, clock);
+    }
+
+    fn close(&mut self, id: u64, clock: u64) -> Result<(), String> {
+        if !self.queue.is_current(id) {
+            return Ok(());
+        }
+        self.began(id, clock);
+        self.inbox.dismiss_staged()?;
+        self.queue.close_from_card(id, clock);
+        Ok(())
+    }
+}
+
 pub(super) fn submit(app: &AppHandle, notice: Notice) -> Result<(), String> {
-    update(app, |state| state.queue.submit(notice, now()))
+    update(app, |state| {
+        if !notice
+            .countdown_id()
+            .is_some_and(|id| state.inbox.countdown_presented(id))
+        {
+            state.queue.submit(notice, now());
+        }
+    })
 }
 
 pub(super) fn forward_pet_reminders(
@@ -98,31 +139,112 @@ pub(super) fn synchronize_requests(
     closed: bool,
 ) -> Result<(), String> {
     update(app, |state| {
-        state.queue.synchronize_requests(pending, closed, now())
+        if state.queue.synchronize_requests(pending, closed, now()) {
+            state.inbox.clear_staged();
+        }
+        state.inbox.retain_requests(pending);
     })
 }
 
 pub(super) fn countdown_presented(app: &AppHandle, id: u64) -> bool {
-    update(app, |state| state.queue.countdown_presented(id)).unwrap_or(false)
+    update(app, |state| state.inbox.countdown_presented(id)).unwrap_or(false)
 }
 
 pub(super) fn countdown_saved(app: &AppHandle, id: u64) {
-    let _ = update(app, |state| state.queue.countdown_saved(id));
+    let _ = update(app, |state| {
+        state.inbox.countdown_saved(id);
+        state.queue.countdown_saved(id);
+    });
+}
+
+pub(super) fn messages(app: &AppHandle) -> Result<Vec<Row>, String> {
+    update(app, |state| state.inbox.rows())
+}
+
+pub(super) fn read_messages(app: &AppHandle) -> Result<(), String> {
+    update(app, |state| state.inbox.mark_read())
+}
+
+pub(super) fn delete_message(app: &AppHandle, id: &str) -> Result<(), String> {
+    update(app, |state| state.inbox.delete(id))?
+}
+
+pub(super) fn message_request(
+    app: &AppHandle,
+    id: &str,
+) -> Result<Option<RequestNotificationTarget>, String> {
+    update(app, |state| state.inbox.request(id))
+}
+
+pub(super) fn flush_inbox(app: &AppHandle) {
+    if let Err(error) = update(app, |state| state.inbox.flush()).and_then(|result| result) {
+        eprintln!("无法保存通知消息：{error}");
+    }
 }
 
 pub(super) fn start(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
+        let inbox = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| e.to_string())
+            .and_then(|dir| {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                Inbox::open(dir.join("notification-messages.json"), wall_time())
+            });
+        match inbox {
+            Ok(inbox) => {
+                let _ = update(app, |state| state.inbox = inbox);
+            }
+            Err(error) => eprintln!("无法读取通知消息：{error}"),
+        }
         panel::observe_desktop(app);
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
+            let mut tick = 70;
+            let mut published_revision = None;
+            let mut badge = None;
+            let mut retry_store_after = 0;
+            let mut expire_after = 0;
             loop {
-                tokio::time::sleep(Duration::from_millis(70)).await;
+                tokio::time::sleep(Duration::from_millis(tick)).await;
                 let needs_projection =
                     update(&app, |state| state.queue.has_work() || state.sent.is_some())
                         .unwrap_or(false);
-                if needs_projection {
-                    let _ = platform::on_main_thread(app.clone(), |app| project(&app)).await;
+                let animating = needs_projection
+                    && platform::on_main_thread(app.clone(), |app| project(&app))
+                        .await
+                        .unwrap_or(false);
+                tick = if animating { 16 } else { 70 };
+
+                let clock = now();
+                let Ok((revision, unread, stored)) = update(&app, |state| {
+                    if clock >= expire_after {
+                        state.inbox.expire(wall_time());
+                        expire_after = clock.saturating_add(1_000);
+                    }
+                    let stored = (clock >= retry_store_after).then(|| state.inbox.flush());
+                    (state.inbox.revision, state.inbox.has_unread(), stored)
+                }) else {
+                    continue;
+                };
+                if let Some(Err(error)) = stored {
+                    eprintln!("无法保存通知消息：{error}");
+                    retry_store_after = clock.saturating_add(1_000);
+                }
+                if published_revision != Some(revision) {
+                    message_window::notify_changed(&app);
+                    published_revision = Some(revision);
+                }
+                if badge != Some(unread) {
+                    let result = platform::on_main_thread(app.clone(), move |app| {
+                        crate::menus::set_message_badge(&app, unread)
+                    })
+                    .await;
+                    if matches!(result, Ok(Ok(()))) {
+                        badge = Some(unread);
+                    }
                 }
             }
         });
@@ -138,7 +260,7 @@ pub(super) fn pause_for_screenshot(app: &AppHandle) -> Result<(), String> {
     panel::hide_for_capture()?;
     update(app, |state| {
         state.screenshot = true;
-        state.queue.presentation(now(), false);
+        state.card(now(), false);
     })
 }
 
@@ -147,7 +269,7 @@ pub(super) fn finish_screenshot(app: &AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
-fn project(app: &AppHandle) {
+fn project(app: &AppHandle) -> bool {
     let clock = now();
     let has_host = app.get_webview_window(WINDOW).is_some();
     let work_area = if update(app, |state| state.screenshot).unwrap_or(true) {
@@ -155,9 +277,10 @@ fn project(app: &AppHandle) {
     } else {
         panel::work_area()
     };
+    let mut animating = false;
     let work = update(app, |state| {
         let available = !state.screenshot && work_area.is_some();
-        let card = state.queue.presentation(clock, available);
+        let card = state.card(clock, available);
         let Some((card, area)) = card.zip(work_area) else {
             panel::hide();
             state.renderer_deadline = clock.saturating_add(5_000);
@@ -221,18 +344,21 @@ fn project(app: &AppHandle) {
                 .state::<PreferencesState>()
                 .read(|settings| settings.notification_position)
                 .unwrap_or_default();
-            let (visible, hovered) = panel::present(area, position, measurement);
+            let Some((visible, hovered, moving)) = panel::present(area, position, measurement)
+            else {
+                return WindowWork::Rebuild;
+            };
+            animating = moving;
             state
                 .queue
                 .set_engaged(id, hovered || state.expanded == Some(id), clock);
             if visible {
-                state.queue.began(id, clock);
+                state.began(id, clock);
                 state.renderer_deadline = clock.saturating_add(5_000);
             } else {
+                // A live AppKit panel can be occluded by a different Space.
+                // Wait for visibility instead of tearing down its WebView.
                 state.queue.awaiting_presentation(clock);
-                if clock >= state.renderer_deadline {
-                    return WindowWork::Rebuild;
-                }
             }
         } else if clock >= state.renderer_deadline {
             return WindowWork::Rebuild;
@@ -247,7 +373,7 @@ fn project(app: &AppHandle) {
             }
         }
         WindowWork::Rebuild => {
-            panel::discard();
+            panel::hide();
             let _ = update(app, |state| {
                 state.queue.awaiting_presentation(clock);
                 state.ready = false;
@@ -257,11 +383,16 @@ fn project(app: &AppHandle) {
                 state.expanded = None;
             });
             if let Some(host) = app.get_webview_window(WINDOW) {
-                let _ = host.destroy();
+                if panel::exists() {
+                    let _ = host.reload();
+                } else {
+                    let _ = host.destroy();
+                }
             }
         }
         WindowWork::Idle => {}
     }
+    animating
 }
 
 fn for_card<T>(
@@ -331,7 +462,7 @@ pub(crate) fn notification_engaged(
 
 #[tauri::command]
 pub(crate) fn notification_close(window: WebviewWindow, id: u64) -> Result<(), String> {
-    for_card(&window, |state| state.queue.close_from_card(id, now()))
+    for_card(&window, |state| state.close(id, now()))?
 }
 
 #[tauri::command]
@@ -342,13 +473,18 @@ pub(crate) async fn notification_open_request(
     let target = for_card(&window, |state| {
         let target = state.queue.request_for_action(id);
         if target.is_some() {
-            state.queue.began(id, now());
+            state.began(id, now());
         }
         target
     })?;
     if let Some(target) = target {
         assistant::desktop::open_notification_request(window.app_handle(), target).await?;
-        for_card(&window, |state| state.queue.request_opened(id))?;
+        for_card(&window, |state| {
+            if state.queue.is_current(id) {
+                state.inbox.clear_staged();
+            }
+            state.queue.request_opened(id);
+        })?;
     }
     Ok(())
 }
@@ -367,5 +503,75 @@ pub(crate) fn preview_global_notification(app: AppHandle) -> Result<(), String> 
 #[cfg(target_os = "macos")]
 fn desktop_became_unavailable(app: &AppHandle) {
     panel::hide();
-    let _ = update(app, |state| state.queue.presentation(now(), false));
+    let _ = update(app, |state| state.card(now(), false));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_started_countdowns_survive_restart_and_closing_suppresses_collection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("messages.json");
+        let mut state = Presentation {
+            inbox: Inbox::open(path.clone(), 100).unwrap(),
+            ..Presentation::default()
+        };
+        state
+            .queue
+            .submit(Notice::countdown(42, "倒计时结束", "喝水".into()), 0);
+        let card = state.card(0, true).unwrap();
+        assert!(Inbox::open(path.clone(), 100).unwrap().rows().is_empty());
+        state.began(card.id, 1);
+        assert!(!state.inbox.countdown_presented(42));
+        state.inbox.flush().unwrap();
+
+        let restored = Inbox::open(path.clone(), 100).unwrap();
+        assert!(restored.countdown_presented(42));
+        assert_eq!(restored.rows().len(), 1);
+
+        state.close(card.id, 2).unwrap();
+        let restored = Inbox::open(path, 100).unwrap();
+        assert!(restored.countdown_presented(42));
+        assert!(restored.rows().is_empty());
+        assert!(state.card(3, true).is_none());
+    }
+
+    #[test]
+    fn a_temporary_hide_waits_until_the_countdown_reaches_its_display_limit() {
+        let mut state = Presentation::default();
+        state
+            .queue
+            .submit(Notice::countdown(42, "倒计时结束", "喝水".into()), 0);
+        let card = state.card(0, true).unwrap();
+        state.began(card.id, 0);
+        assert!(state.card(3_000, false).is_none());
+        assert!(state.inbox.rows().is_empty());
+        assert_eq!(state.card(80_000, true).unwrap().id, card.id);
+        state.began(card.id, 80_000);
+        assert_eq!(state.card(86_999, true).unwrap().id, card.id);
+        assert!(state.inbox.rows().is_empty());
+        assert!(state.card(87_000, true).is_none());
+        assert_eq!(state.inbox.rows().len(), 1);
+        assert!(state.inbox.has_unread());
+    }
+
+    #[test]
+    fn daily_feedback_does_not_enter_messages() {
+        let mut state = Presentation::default();
+        state.queue.submit(
+            Notice::ordinary(
+                super::super::Source::Cli,
+                None,
+                "完成".into(),
+                super::super::Tone::Normal,
+            ),
+            0,
+        );
+        let card = state.card(0, true).unwrap();
+        state.began(card.id, 0);
+        assert!(state.card(10_000, true).is_none());
+        assert!(state.inbox.rows().is_empty());
+    }
 }

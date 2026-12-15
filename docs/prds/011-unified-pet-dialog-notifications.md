@@ -7,7 +7,7 @@
 发布状态：已发布到 GitHub issue #21：https://github.com/l3ve/deskmon/issues/21
 当前关系：统一提醒、消息队列和通知路由的基础需求。[PRD 023](023-pet-conversation.md) 规定桌宠对话可见时普通提醒排队，倒计时结束改在输入条旁提示。
 
-[PRD 025 全局通知](025-global-notifications.md) 实现后，桌宠收起时和独立事件的通知改走全局浮窗，该浮窗使用 PRD 025 的队列、生命周期和投递规则。
+[PRD 025 全局通知](025-global-notifications.md) 实现后，桌宠收起时和独立事件的通知改走全局浮窗。全局浮窗的队列、生命周期、投递及菜单栏「消息」的回看范围由 PRD 025 规定。
 
 [PRD 024](024-agent-local-time-and-countdown-reminders.md) 替换单任务、菜单启动、默认时长、退出即取消和完成文案。下文保留旧版单次倒计时方案。
 

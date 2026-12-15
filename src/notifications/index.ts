@@ -1,6 +1,7 @@
 import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { drawFrame, svgNamespace } from "./frame";
 
 export type NotificationPosition = "topLeft" | "topCenter" | "topRight" | "bottomLeft" | "bottomRight";
 
@@ -19,29 +20,12 @@ interface Projection {
   maxHeight: number;
 }
 
-const svgNamespace = "http://www.w3.org/2000/svg";
-
 function button(label: string, className = ""): HTMLButtonElement {
   const element = document.createElement("button");
   element.type = "button";
   element.className = className;
   element.textContent = label;
   return element;
-}
-
-function drawFrame(polygon: SVGPolygonElement, width: number, height: number, inset: number): number[][] {
-  const x = inset;
-  const y = inset;
-  const right = width - inset;
-  const bottom = height - inset;
-  const outline = [
-    [x + 8, y], [right - 6, y], [right, y + 6], [right, bottom - 8],
-    [right - 3, bottom - 8], [right - 3, bottom - 4], [right - 7, bottom - 4], [right - 7, bottom],
-    [x + 6, bottom], [x, bottom - 6], [x, y + 8], [x + 3, y + 8],
-    [x + 3, y + 4], [x + 7, y + 4], [x + 7, y],
-  ];
-  polygon.setAttribute("points", outline.map(point => point.join(",")).join(" "));
-  return outline;
 }
 
 export async function mountGlobalNotification(root: HTMLElement): Promise<void> {
@@ -60,7 +44,8 @@ export async function mountGlobalNotification(root: HTMLElement): Promise<void> 
   const title = document.createElement("h1");
   const count = document.createElement("span");
   count.className = "global-notification-count";
-  const close = button("关闭", "global-notification-close");
+  const close = button("×", "global-notification-close");
+  close.setAttribute("aria-label", "关闭通知");
   heading.append(title, count, close);
   const body = document.createElement("div");
   body.className = "global-notification-body";
@@ -117,7 +102,7 @@ export async function mountGlobalNotification(root: HTMLElement): Promise<void> 
     expand.textContent = expanded ? "收起" : "展开全文";
     expand.setAttribute("aria-expanded", String(expanded));
     open.hidden = !current.hasRequest;
-    footer.hidden = open.hidden && expand.hidden;
+    footer.hidden = open.hidden && expand.hidden && status.hidden;
     body.classList.toggle("global-notification-preview", !expanded);
     if (expanded) {
       title.classList.add("global-notification-title-expanded");
@@ -129,7 +114,28 @@ export async function mountGlobalNotification(root: HTMLElement): Promise<void> 
     measure();
   }
 
-  close.addEventListener("click", () => call("notification_close"));
+  async function dismiss(): Promise<void> {
+    if (!current || close.disabled) return;
+    const { id } = current;
+    close.disabled = true;
+    try {
+      await invoke("notification_close", { id });
+    } catch {
+      if (current?.id === id) {
+        status.textContent = "无法关闭通知，请重试";
+        status.hidden = false;
+        close.disabled = false;
+        render();
+      }
+    }
+  }
+
+  close.addEventListener("click", () => void dismiss());
+  article.addEventListener("dblclick", event => {
+    if (event.button === 0 && event.target instanceof Element && !event.target.closest("button")) {
+      void dismiss();
+    }
+  });
   open.addEventListener("click", async () => {
     if (!current) return;
     const { id } = current;
@@ -163,10 +169,11 @@ export async function mountGlobalNotification(root: HTMLElement): Promise<void> 
       body.scrollTop = 0;
       status.hidden = true;
       open.disabled = false;
+      close.disabled = false;
     }
     current = payload.card;
     maxHeight = payload.maxHeight;
-    article.style.maxWidth = `${payload.maxWidth}px`;
+    article.style.setProperty("--notification-max-width", `${payload.maxWidth}px`);
     render();
   });
   await invoke("notification_ready");

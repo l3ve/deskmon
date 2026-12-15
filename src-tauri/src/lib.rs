@@ -53,9 +53,9 @@ pub fn run() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             countdown::desktop::initialize(app.handle());
-            notifications::start(app.handle());
             pet::create_window(app)?;
             menus::create_tray(app)?;
+            notifications::start(app.handle());
             countdown::desktop::start_worker(app.handle().clone());
 
             notifications::spawn_cli_listener(app.handle())?;
@@ -68,6 +68,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             screenshot::desktop::handle_window_event(window, event);
             assistant::desktop::handle_window_event(window, event);
+            notifications::message_window::handle_window_event(window, event);
         })
         .invoke_handler(tauri::generate_handler![
             assistant::desktop::assistant_snapshot,
@@ -138,6 +139,10 @@ pub fn run() {
             notifications::desktop::notification_close,
             notifications::desktop::notification_open_request,
             notifications::desktop::preview_global_notification,
+            notifications::message_window::notification_messages,
+            notifications::message_window::notification_delete_message,
+            notifications::message_window::notification_open_message,
+            notifications::message_window::notification_hide_messages,
             screenshot::desktop::choose_screenshot_directory,
             screenshot::desktop::screenshot_claim_selection,
             screenshot::desktop::screenshot_release_selection,
@@ -159,5 +164,9 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
-    app.run(|_, _| {});
+    app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            notifications::finish(app);
+        }
+    });
 }

@@ -14,7 +14,7 @@ mod tests {
         assert_eq!(card.text, "休息一下");
         assert_eq!(queue.began(card.id, 3), Some(42));
         assert_eq!(queue.began(card.id, 4), None);
-        assert!(queue.presentation(5_004, true).is_none());
+        assert!(queue.presentation(10_004, true).is_none());
     }
 
     #[test]
@@ -49,8 +49,8 @@ mod tests {
         assert_eq!(queue.presentation(70_000, true).unwrap().id, card.id);
         queue.began(card.id, 70_000);
         queue.set_engaged(card.id, false, 71_000);
-        assert_eq!(queue.presentation(74_999, true).unwrap().id, card.id);
-        assert!(queue.presentation(75_000, true).is_none());
+        assert_eq!(queue.presentation(81_999, true).unwrap().id, card.id);
+        assert!(queue.presentation(82_000, true).is_none());
     }
 
     #[test]
@@ -138,7 +138,10 @@ mod tests {
         assert!(Schedule::open(path, due).unwrap().next_delivery().is_none());
     }
 }
-use super::RequestNotificationTarget;
+use super::{
+    inbox::{Key, Message},
+    RequestNotificationTarget,
+};
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
 
@@ -180,6 +183,13 @@ pub(super) struct Notice {
 }
 
 impl Notice {
+    pub(super) fn countdown_id(&self) -> Option<u64> {
+        match self.kind {
+            Kind::Countdown(id) => Some(id),
+            _ => None,
+        }
+    }
+
     pub(super) fn ordinary(
         source: Source,
         title: Option<String>,
@@ -262,6 +272,7 @@ pub(super) struct Queue {
     shown_countdowns: HashSet<u64>,
     shown_requests: HashSet<RequestNotificationTarget>,
     last_request: Option<(u64, RequestNotificationTarget)>,
+    elapsed: bool,
 }
 
 impl Queue {
@@ -312,9 +323,9 @@ impl Queue {
         }
         self.next_id += 1;
         let remaining = if notice.tone == Tone::Error {
-            8_000
+            15_000
         } else {
-            5_000
+            10_000
         };
         self.waiting.push_back(Entry {
             id: self.next_id,
@@ -332,12 +343,13 @@ impl Queue {
         pending: &[RequestNotificationTarget],
         both_closed: bool,
         now: u64,
-    ) {
+    ) -> bool {
         self.shown_requests
             .retain(|target| pending.contains(target));
         let obsolete = |entry: &Entry| matches!(entry.notice.kind, Kind::Request(target) if !both_closed || !pending.contains(&target));
         self.waiting.retain(|entry| !obsolete(entry));
-        if self.current.as_ref().is_some_and(obsolete) {
+        let withdrawn = self.current.as_ref().is_some_and(obsolete);
+        if withdrawn {
             self.finish();
         }
         if both_closed {
@@ -345,6 +357,7 @@ impl Queue {
                 self.submit(Notice::request(*target), now);
             }
         }
+        withdrawn
     }
 
     pub(super) fn presentation(&mut self, now: u64, available: bool) -> Option<Card> {
@@ -357,6 +370,7 @@ impl Queue {
                     && !entry.started
                     && now.saturating_sub(entry.last_received) >= WAIT_LIMIT_MS)
         }) {
+            self.elapsed = self.current.as_ref().is_some_and(|entry| entry.started);
             self.finish();
         }
         if !available {
@@ -368,6 +382,31 @@ impl Queue {
         }
         self.resume_clock(now);
         self.current.as_ref().map(Entry::card)
+    }
+
+    pub(super) fn take_elapsed(&mut self) -> bool {
+        std::mem::take(&mut self.elapsed)
+    }
+
+    pub(super) fn is_current(&self, id: u64) -> bool {
+        self.current.as_ref().is_some_and(|entry| entry.id == id)
+    }
+
+    pub(super) fn starting_message(&self, id: u64) -> Option<Message> {
+        let entry = self
+            .current
+            .as_ref()
+            .filter(|entry| self.displayable && entry.id == id && !entry.started)?;
+        let (key, title) = match entry.notice.kind {
+            Kind::Countdown(id) => (Key::Countdown(id), entry.notice.title.clone()?),
+            Kind::Request(target) => (Key::Request(target), "待处理请求".into()),
+            Kind::Ordinary(_) => return None,
+        };
+        Some(Message {
+            key,
+            title,
+            text: entry.notice.text.clone(),
+        })
     }
 
     pub(super) fn began(&mut self, id: u64, now: u64) -> Option<u64> {
@@ -451,7 +490,8 @@ impl Queue {
         }
     }
 
-    pub(super) fn countdown_presented(&self, id: u64) -> bool {
+    #[cfg(test)]
+    fn countdown_presented(&self, id: u64) -> bool {
         self.shown_countdowns.contains(&id)
     }
 

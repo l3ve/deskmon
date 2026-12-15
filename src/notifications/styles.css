@@ -9,8 +9,10 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   width: max-content;
-  padding: 13px 16px 14px;
-  gap: 4px;
+  min-width: min(340px, var(--notification-max-width, 440px));
+  max-width: var(--notification-max-width, 440px);
+  padding: 16px 18px 17px;
+  gap: 5px;
 }
 
 .global-notification-card [hidden] { display: none; }
@@ -22,11 +24,10 @@
   width: 100%;
   height: 100%;
   pointer-events: none;
-  stroke-width: 1.5;
 }
 
-.global-notification-frame polygon:first-child { fill: #faf7f1; stroke: #655286; }
-.global-notification-frame polygon:last-child { fill: none; stroke: #c1b0dc; }
+.global-notification-frame polygon:first-child { fill: #faf7f1; stroke: #50366e; stroke-width: 2; }
+.global-notification-frame polygon:last-child { fill: none; stroke: #b19cce; stroke-width: 1.5; }
 
 .global-notification-card header {
   display: flex;
@@ -63,7 +64,7 @@
   overflow-wrap: anywhere;
   overscroll-behavior: contain;
   white-space: pre-wrap;
-  font-size: 15px;
+  font-size: 16px;
   line-height: 1.48;
 }
 
@@ -100,13 +101,102 @@
 
 .global-notification-card .global-notification-close {
   position: absolute;
-  right: 13px;
-  top: 9px;
-  padding: 2px 3px;
-  border-color: transparent;
+  right: 12px;
+  top: 10px;
+  display: grid;
+  width: 29px;
+  height: 29px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  font-size: 20px;
+  line-height: 1;
   background: transparent;
-  opacity: 0;
 }
 
-.global-notification-card:hover .global-notification-close,
-.global-notification-card:focus-within .global-notification-close { opacity: 1; }
+.global-notification-card .global-notification-close:hover { background: #e9dff2; }
+
+.notification-messages-root {
+  width: 100%;
+  height: 100%;
+  color: #2d243b;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+}
+
+.notification-messages-panel {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 7px 5px;
+}
+
+.notification-messages-panel [hidden] { display: none; }
+
+.notification-messages-panel h1 {
+  margin: 0;
+  padding: 9px 14px 10px;
+  border-bottom: 1px solid #e5dbee;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.notification-messages-list {
+  margin: 0 12px;
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+
+.notification-messages-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 0;
+}
+
+.notification-messages-list li + li { border-top: 1px solid #e5dbee; }
+
+.notification-message-content {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  padding: 6px 4px;
+  border: 0;
+  border-radius: 5px;
+  text-align: left;
+  background: transparent;
+  font-size: 14px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.notification-message-heading { color: #625172; font-size: 12px; font-weight: 600; }
+
+.notification-message-delete {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  color: #685481;
+  background: transparent;
+}
+
+button.notification-message-content, .notification-message-delete { cursor: pointer; }
+button.notification-message-content:hover, .notification-message-delete:hover { background: #ede4f4; }
+.notification-messages-panel button:focus-visible { outline: 2px solid #8069a0; outline-offset: -2px; }
+
+.notification-messages-empty, .notification-messages-status {
+  margin: 0;
+  padding: 12px 15px;
+  color: #625172;
+  font-size: 13px;
+}
+
+.notification-messages-status { color: #825063; }

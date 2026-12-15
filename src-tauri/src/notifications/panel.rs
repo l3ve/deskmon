@@ -13,6 +13,7 @@ use objc2_foundation::{NSNotification, NSOperationQueue, NSPoint, NSRect, NSSize
 use std::{
     cell::{Cell, RefCell},
     ptr::NonNull,
+    time::Instant,
 };
 use tauri::{AppHandle, WebviewUrl, WebviewWindowBuilder};
 
@@ -20,6 +21,13 @@ thread_local! {
     static PANEL: RefCell<Option<Retained<NSPanel>>> = const { RefCell::new(None) };
     static OUTLINE: RefCell<Vec<[f64; 2]>> = const { RefCell::new(Vec::new()) };
     static DESKTOP_PAUSES: Cell<u8> = const { Cell::new(0) };
+    static MOTION: Cell<Motion> = const { Cell::new(Motion { card: 0, started: None }) };
+}
+
+#[derive(Clone, Copy)]
+struct Motion {
+    card: u64,
+    started: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +105,8 @@ pub(super) fn create(app: &AppHandle) -> Result<(), String> {
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
         panel.setCanBecomeVisibleWithoutLogin(false);
+        // The retained Rust owner controls the panel's lifetime.
+        unsafe { panel.setReleasedWhenClosed(false) };
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
         panel.setHasShadow(true);
@@ -106,6 +116,7 @@ pub(super) fn create(app: &AppHandle) -> Result<(), String> {
         PANEL.with_borrow_mut(|old| {
             if let Some(old) = old.replace(panel) {
                 old.orderOut(None);
+                old.close();
             }
         });
         Ok(())
@@ -144,31 +155,63 @@ pub(super) fn present(
     area: WorkArea,
     position: NotificationPosition,
     measurement: &Measurement,
-) -> (bool, bool) {
+) -> Option<(bool, bool, bool)> {
     OUTLINE.with_borrow_mut(|outline| {
         if *outline != measurement.outline {
             outline.clone_from(&measurement.outline);
         }
     });
     PANEL.with_borrow(|panel| {
-        let Some(panel) = panel.as_ref() else {
-            return (false, false);
-        };
-        let frame = area.frame(position, measurement.width, measurement.height);
+        let panel = panel.as_ref()?;
+        let ordered = panel.isVisible();
+        let visible = ordered
+            && panel
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible);
+        let (opacity, offset, moving) = MOTION.with(|state| {
+            let mut motion = state.get();
+            if motion.card != measurement.id {
+                motion = Motion {
+                    card: measurement.id,
+                    started: None,
+                };
+            }
+            if visible && motion.started.is_none() {
+                motion.started = Some(Instant::now());
+            }
+            state.set(motion);
+            let progress = motion.started.map_or(0.0, |start| {
+                (start.elapsed().as_secs_f64() / 0.180).min(1.0)
+            });
+            let remaining = (1.0 - progress).powi(2);
+            (
+                1.0 - remaining * 0.82,
+                remaining * 8.0,
+                !ordered || (visible && progress < 1.0),
+            )
+        });
+
+        let mut frame = area.frame(position, measurement.width, measurement.height);
+        match position {
+            NotificationPosition::TopLeft | NotificationPosition::BottomLeft => {
+                frame.origin.x -= offset
+            }
+            NotificationPosition::TopRight | NotificationPosition::BottomRight => {
+                frame.origin.x += offset
+            }
+            NotificationPosition::TopCenter => frame.origin.y += offset,
+        }
         if panel.frame() != frame {
             panel.setFrame_display(frame, true);
         }
-        let hovered = refresh_pointer(panel);
-        if !panel.isVisible() {
-            panel.orderFrontRegardless();
-            return (false, hovered);
+        if panel.alphaValue() != opacity {
+            panel.setAlphaValue(opacity);
         }
-        (
-            panel
-                .occlusionState()
-                .contains(NSWindowOcclusionState::Visible),
-            hovered,
-        )
+        let hovered = refresh_pointer(panel);
+        if !ordered {
+            panel.orderFrontRegardless();
+        }
+        Some((visible, hovered, moving))
     })
 }
 
@@ -207,13 +250,8 @@ pub(super) fn hide_for_capture() -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn discard() {
-    hide();
-    PANEL.with_borrow_mut(|panel| {
-        if let Some(panel) = panel.take() {
-            panel.setContentView(None);
-        }
-    });
+pub(super) fn exists() -> bool {
+    PANEL.with_borrow(Option::is_some)
 }
 
 pub(super) fn observe_desktop(app: &AppHandle) {
@@ -261,7 +299,8 @@ pub(super) fn observe_desktop(app: &AppHandle) {
     );
     let local_mouse_moved = RcBlock::new(|event: NonNull<NSEvent>| {
         update_pointer();
-        event.as_ptr()
+        unsafe { Retained::retain(event.as_ptr()) }
+            .map_or(std::ptr::null_mut(), Retained::autorelease_return)
     });
     // Global monitors only receive events sent to other apps.
     let _ = unsafe {

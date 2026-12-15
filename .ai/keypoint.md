@@ -20,7 +20,7 @@
 - `src-tauri/src/countdown/`: 并行倒计时任务、原子存储、唤醒与跨重启恢复，以及桌宠的投递确认。
 - `src-tauri/src/pet/geometry.rs`: 桌宠屏幕、活动区域、物理尺寸和可见工作区 clamp 逻辑。
 - `src-tauri/src/screenshot/mod.rs` 和 `screenshot/desktop.rs`: 区域截图会话、窗口、Tauri 命令、原生截图、识别编排和 PNG 保存。
-- `src-tauri/src/notifications/`: 统一提醒路由、CLI、全局通知队列与独立 macOS 浮窗。`src/notifications/` 呈现卡片，设置页管理通知位置。
+- `src-tauri/src/notifications/`: 统一提醒路由、CLI、全局通知队列与独立 macOS 浮窗。`inbox.rs` 管收录和原子持久化，`message_window.rs` 管菜单栏消息窗口。`src/notifications/` 呈现卡片和消息列表，设置页管理通知位置。
 - `src-tauri/src/notifications/cli.rs`: `deskmon notify` 参数、本地 Unix Socket、端点权限和 CLI 安装归属管理。
 - `src-tauri/src/settings/`: 私有偏好状态和事务提交；`storage.rs` 管设置文件及迁移，`window.rs` 管设置窗口。`app_preferences.rs` 编排跨功能设置保存和设置页快照。
 - `src-tauri/src/screenshot/shortcut.rs`: 截图热键绑定事务、录入暂停/恢复和原生回调。
@@ -130,7 +130,10 @@
 - `move_pet_window` 只负责移动窗口和更新内存中的 `last_position`；磁盘持久化要低频 debounce 或通过 `persist_pet_position` 在拖拽结束/进入休息点显式触发。
 - 统一提醒使用 `set_pet_temporary_presentation` 扩展同一窗口容纳对话框，但宠物屏幕锚点和逻辑尺寸保持不变。
 - PRD 025 规定独立事件、收起桌宠后的提醒及两处对话均收起时的待处理请求走全局浮窗。其他桌宠提醒在桌宠可见时走 `deskmon-pet-notification`。
+- PRD 025 的菜单栏「消息」回看倒计时通知和仍有效的待处理请求。自然收起或显示期间退出时收录，点「×」或双击浮窗非按钮区域时跳过收录。倒计时消息保留 7 天。
+- 倒计时卡片开始呈现后，通知模块先持久化待收录消息和投递凭据，再向倒计时确认。重启时用该凭据接续确认，避免重复浮窗。待处理请求以当前 Agent 会话有效集合为准。
 - 全局浮窗由不激活前台应用的 AppKit 面板承载，Tauri WebView 负责渲染和 IPC。通知模块拥有队列、最近呈现状态和位置规则，业务模块持有待处理请求或持久待投递记录。倒计时在卡片开始呈现后按任务 ID 确认。
+- 原生全屏期间 AppKit 可能暂时遮挡仍正常运行的通知面板。面板已收到 WebView 的布局时，等待重新可见后恢复投递。就绪或布局超时的 WebView 在原面板内重载，面板生命周期由 Rust 持有的引用管理。
 - 普通消息严格 FIFO，当前消息不被打断；队列最多 20 条，超限保留当前并淘汰最早待播，视觉最多 4 层。
 - 普通/成功消息 4 秒并使用常态尺寸 `celebrate`，错误 8 秒并保持 `idle`；所有正文使用逐字动画。
 - 统一提醒先用完整最终正文测量一次目标高度，再播放逐字动画；高度按 4px 像素栅格扩展且最小保持 152px，避免逐字过程抖动和多行截断。

@@ -8,6 +8,7 @@
     "remember",
     "assistant",
     "global-notification",
+    "notification-messages",
     "screenshot-*"
   ],
   "permissions": [
