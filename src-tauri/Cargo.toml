@@ -42,7 +42,6 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2-z
 rusqlite = { version = "0.38", features = ["bundled"] }
 rustix = { version = "1", features = ["fs"] }
 tauri-plugin-dialog = "2"
-tauri-plugin-notification = "2"
 tauri-plugin-global-shortcut = "2.4.1"
 tauri-plugin-opener = "2"
 
@@ -53,10 +52,9 @@ dispatch2 = "0.3"
 core-graphics = { version = "0.25", features = ["elcapitan"] }
 libc = "0.2"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSEvent", "NSPasteboard", "NSRunningApplication", "NSScreen", "NSWindow", "NSWorkspace", "libc"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSColor", "NSEvent", "NSGraphics", "NSPanel", "NSPasteboard", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "NSWorkspace", "libc"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSData", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "block2"] }
 objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["PDFDocument", "PDFPage"] }
-objc2-user-notifications = { version = "0.3", default-features = false, features = ["UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter", "block2"] }
 security-framework = "3"
 # Load the signed application runtime only when semantic encoding is requested.
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "load-dynamic", "api-19"] }

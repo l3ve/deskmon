@@ -1,5 +1,6 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { mountAssistant } from "./assistant";
+import { mountGlobalNotification } from "./notifications";
 import { mountPet } from "./pet";
 import { mountRemember } from "./remember";
 import { mountScreenshot } from "./screenshot";
@@ -23,6 +24,8 @@ if (route === "settings") {
   mountRemember(root);
 } else if (route === "screenshot") {
   mountScreenshot(root);
+} else if (route === "global-notification") {
+  void mountGlobalNotification(root).catch(console.error);
 } else {
   mountPet(root);
 }

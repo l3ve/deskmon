@@ -3,7 +3,7 @@ use super::{
     ScreenshotCoordinator,
 };
 use crate::{
-    notifications::{self, PetNotificationTone},
+    notifications::{self, Source, Tone},
     platform,
     settings::{model_preferences, window::WINDOW as SETTINGS_WINDOW, PreferencesState},
 };
@@ -182,13 +182,16 @@ pub(crate) fn start_region_screenshot(app: &AppHandle) {
     if !state.screenshot.try_begin() {
         return;
     }
+    if notifications::pause_for_screenshot(app).is_err() {
+        state.screenshot.finish();
+        show_screenshot_failure_notification(app, "请重试区域截图。");
+        return;
+    }
     let _ = app.emit("deskmon-screenshot-state-changed", true);
     if let Err(error) = create_screenshot_windows(app) {
         eprintln!("failed to create screenshot overlays: {error}");
-        state.screenshot.finish();
-        let _ = app.emit("deskmon-screenshot-state-changed", false);
-        close_screenshot_windows(app);
-        show_screenshot_failure_notification(app, &error);
+        finish_screenshot_task(app, &state.screenshot);
+        show_screenshot_failure_notification(app, "请重试区域截图。");
     }
 }
 
@@ -270,6 +273,7 @@ fn close_screenshot_windows(app: &AppHandle) {
 fn finish_screenshot_task(app: &AppHandle, coordinator: &ScreenshotCoordinator) {
     coordinator.finish();
     close_screenshot_windows(app);
+    notifications::finish_screenshot(app);
     let _ = app.emit("deskmon-screenshot-state-changed", false);
 }
 
@@ -394,9 +398,10 @@ pub(crate) async fn extract_screenshot_text(
             finish_screenshot_task(&app, &coordinator);
             let _ = notifications::dispatch(
                 &app,
+                Source::Screenshot,
                 Some("文字已复制".into()),
-                screenshot_success_message(&text),
-                PetNotificationTone::Normal,
+                "按 ⌘V 粘贴".into(),
+                Tone::Normal,
             );
         }
         result
@@ -418,14 +423,6 @@ fn copy_recognized_text(text: &str) -> Result<(), String> {
 #[cfg(not(target_os = "macos"))]
 fn copy_recognized_text(text: &str) -> Result<(), String> {
     platform::clipboard::copy_text(text).map_err(|_| "无法写入系统剪贴板，请重试".into())
-}
-
-fn screenshot_success_message(text: &str) -> String {
-    const PREVIEW_CHARACTERS: usize = 80;
-    match text.char_indices().nth(PREVIEW_CHARACTERS) {
-        Some((end, _)) => format!("{}…\n按 ⌘V 粘贴", &text[..end]),
-        None => format!("{text}\n按 ⌘V 粘贴"),
-    }
 }
 
 #[tauri::command]
@@ -484,9 +481,10 @@ pub(crate) async fn save_screenshot_png(
     finish_screenshot_task(&app, &coordinator);
     let _ = notifications::dispatch(
         &app,
+        Source::Screenshot,
         Some("截图已保存".into()),
         filename.clone(),
-        PetNotificationTone::Normal,
+        Tone::Normal,
     );
     Ok(ScreenshotSavePayload { filename })
 }
@@ -547,30 +545,9 @@ fn show_screenshot_permission_prompt(app: &AppHandle) {
 fn show_screenshot_failure_notification(app: &AppHandle, message: &str) {
     let _ = notifications::dispatch(
         app,
+        Source::Screenshot,
         Some("区域截图失败".into()),
         message.into(),
-        PetNotificationTone::Error,
+        Tone::Error,
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn screenshot_success_notification_shows_text_and_truncates_after_80_characters() {
-        assert_eq!(
-            screenshot_success_message("第一行\n第二行"),
-            "第一行\n第二行\n按 ⌘V 粘贴"
-        );
-        let preview = "字".repeat(80);
-        assert_eq!(
-            screenshot_success_message(&preview),
-            format!("{preview}\n按 ⌘V 粘贴")
-        );
-        assert_eq!(
-            screenshot_success_message(&format!("{preview}尾")),
-            format!("{preview}…\n按 ⌘V 粘贴")
-        );
-    }
 }

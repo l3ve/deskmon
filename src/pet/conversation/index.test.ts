@@ -65,7 +65,7 @@ function mockConversation(
       case "assistant_complete_presentation_handoff":
         publish({ presentation: "closed", presentationRevision: snapshot.presentationRevision + 1 });
         break;
-      case "countdown_presentation_ready":
+      case "get_countdown_snapshot":
         return { durationActive: false } as never;
       case "assistant_snapshot":
         return snapshot as never;
@@ -344,7 +344,7 @@ describe("桌宠对话", () => {
     }
   });
 
-  it("shows each inline countdown hint while typing and resumes the ordinary reminder", async () => {
+  it("keeps ordinary pet reminders queued while typing and shows them after conversation closes", async () => {
     const { listeners, publish } = mockConversation();
     const root = document.body.appendChild(document.createElement("div"));
     const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(0);
@@ -352,62 +352,38 @@ describe("桌宠对话", () => {
       mountPet(root);
       const input = root.querySelector<HTMLElement>('[role="textbox"]')!;
       input.setAttribute("contenteditable", "true");
-      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("assistant_snapshot", { loadKey: false }));
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_countdown_snapshot"));
       publish({ presentation: "pet", presentationRevision: 1 });
       await vi.waitFor(() => expect(document.activeElement).toBe(input));
 
-      const notify = listeners.get("deskmon-pet-notification")!;
       const reminder = root.querySelector<HTMLElement>('[aria-label="Deskmon 提醒"]')!;
-      const hint = root.querySelector<HTMLElement>(".pet-conversation-countdown-hint")!;
-      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("countdown_presentation_ready"));
-      const message = { title: "Deskmon", text: "1 分钟倒计时结束啦", tone: "normal" };
-      notify(message);
-      expect(hint.hidden).toBe(true);
+      listeners.get("deskmon-pet-notification")!({ title: "Deskmon", text: "普通提醒", tone: "normal" });
       expect(reminder.hidden).toBe(true);
-
-      vi.useFakeTimers();
-      notify({ title: "倒计时提醒", text: "开会", tone: "normal", source: "countdownFinished", countdownId: 1 });
-      notify({ title: "任务已过期", text: "原定时间：12 月 15 日 09:30\n事项：开会", tone: "normal", source: "countdownFinished", countdownId: 2 });
-      expect(hint.hidden).toBe(false);
-      expect(hint.textContent).toBe("倒计时提醒开会");
-      expect(invokeMock).toHaveBeenCalledWith("countdown_presented", { id: 1 });
-      expect(invokeMock).not.toHaveBeenCalledWith("countdown_presented", { id: 2 });
       expect(document.activeElement).toBe(input);
-      vi.advanceTimersByTime(3200);
-      expect(hint.textContent).toBe("任务已过期原定时间：12 月 15 日 09:30\n事项：开会");
-      expect(invokeMock).toHaveBeenCalledWith("countdown_presented", { id: 2 });
-      expect(document.activeElement).toBe(input);
-      expect(reminder.hidden).toBe(true);
-      vi.useRealTimers();
 
       publish({ presentation: "closed", presentationRevision: 2 });
       await vi.waitFor(() => expect(reminder.hidden).toBe(false));
-      expect(reminder.querySelector("article")?.getAttribute("aria-label")).toBe("Deskmon，1 分钟倒计时结束啦");
-      expect(hint.hidden).toBe(true);
+      expect(reminder.querySelector("article")?.getAttribute("aria-label")).toBe("Deskmon，普通提醒");
     } finally {
-      vi.useRealTimers();
       frame.mockRestore();
     }
   });
 
-  it("carries a queued countdown into the desktop conversation while ordinary reminders wait", async () => {
-    const { listeners, publish } = mockConversation();
+  it("forwards waiting pet reminders when the user hides the pet", async () => {
+    const { listeners } = mockConversation();
     const root = document.body.appendChild(document.createElement("div"));
     const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(0);
     try {
       mountPet(root);
-      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("countdown_presentation_ready"));
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_countdown_snapshot"));
       const notify = listeners.get("deskmon-pet-notification")!;
-      notify({ title: "Deskmon", text: "普通提醒", tone: "normal" });
-      notify({ title: "倒计时提醒", text: "喝水", tone: "normal", source: "countdownFinished", countdownId: 8 });
-      expect(invokeMock).not.toHaveBeenCalledWith("countdown_presented", { id: 8 });
+      const waiting = { title: "Deskmon", text: "稍后呈现的提醒", tone: "normal" };
+      notify({ title: "Deskmon", text: "正在显示的提醒", tone: "normal" });
+      notify(waiting);
 
-      publish({ presentation: "pet", presentationRevision: 1 });
-      const hint = root.querySelector<HTMLElement>(".pet-conversation-countdown-hint")!;
-      await vi.waitFor(() => expect(hint.textContent).toBe("倒计时提醒喝水"));
-      expect(invokeMock).toHaveBeenCalledWith("countdown_presented", { id: 8 });
-      const reminder = root.querySelector<HTMLElement>('[aria-label="Deskmon 提醒"]')!;
-      expect(reminder.hidden).toBe(true);
+      listeners.get("deskmon-visibility-changed")!(false);
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("forward_pet_reminders", { reminders: [waiting] }));
+      expect(root.querySelector<HTMLElement>('[aria-label="Deskmon 提醒"]')?.hidden).toBe(true);
     } finally {
       frame.mockRestore();
     }

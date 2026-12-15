@@ -1,21 +1,20 @@
 use super::{Clock, Create, Schedule, TaskView};
-use crate::{menus, notifications, pet};
+use crate::{menus, notifications};
 use serde::Serialize;
 use std::{
+    collections::HashSet,
     fs,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub(crate) struct CountdownDesktop {
     schedule: Mutex<Result<Schedule, String>>,
-    pet_generation: AtomicU64,
-    pet_presented: AtomicU64,
     sleep: Arc<Mutex<Sleep>>,
 }
 
@@ -58,8 +57,6 @@ pub(crate) fn initialize(app: &AppHandle) {
     observe_sleep(&sleep);
     app.manage(CountdownDesktop {
         schedule: Mutex::new(schedule),
-        pet_generation: AtomicU64::new(0),
-        pet_presented: AtomicU64::new(0),
         sleep,
     });
 }
@@ -69,9 +66,7 @@ pub(crate) fn start_worker(app: AppHandle) {
         let mut published = snapshot(&app);
         let mut menu_tasks: Option<Vec<TaskView>> = None;
         let menu_retry = Arc::new(AtomicBool::new(false));
-        let mut submitted = None;
-        let mut delivered = None;
-        let mut retry_delivery = None::<(u64, Instant)>;
+        let mut submitted = HashSet::new();
         loop {
             thread::sleep(Duration::from_millis(200));
             let state = app.state::<CountdownDesktop>();
@@ -126,45 +121,8 @@ pub(crate) fn start_worker(app: AppHandle) {
                 state.with_schedule(|schedule| Ok(schedule.next_delivery()))
             {
                 let id = pending.id();
-                if delivered != Some(id) {
-                    if state.pet_presented.load(Ordering::Acquire) != id {
-                        let generation = state.pet_generation.load(Ordering::Acquire);
-                        let desktop_visible = pet::is_visible(&app) != Ok(false);
-                        if submitted == Some((id, generation)) && desktop_visible {
-                            break;
-                        }
-                        if !desktop_visible
-                            && retry_delivery.is_some_and(|(failed_id, after)| {
-                                failed_id == id && Instant::now() < after
-                            })
-                        {
-                            break;
-                        }
-                        let (title, text) = pending.content(now);
-                        match notifications::dispatch_countdown_finished(
-                            &app,
-                            id,
-                            title,
-                            text,
-                            generation != 0,
-                        ) {
-                            Ok(notifications::DeliveryRoute::Desktop) => {
-                                submitted = Some((id, generation));
-                                break;
-                            }
-                            Ok(notifications::DeliveryRoute::System) => {}
-                            Ok(notifications::DeliveryRoute::Waiting) => break,
-                            Err(error) => {
-                                if !retry_delivery.is_some_and(|(failed_id, _)| failed_id == id) {
-                                    eprintln!("无法投递倒计时提醒 {id}：{error}");
-                                }
-                                retry_delivery =
-                                    Some((id, Instant::now() + Duration::from_secs(5)));
-                                break;
-                            }
-                        }
-                    }
-                    delivered = Some(id);
+                if !notifications::countdown_presented(&app, id) {
+                    break;
                 }
                 if state
                     .with_schedule(|schedule| schedule.mark_delivered(id))
@@ -172,9 +130,30 @@ pub(crate) fn start_worker(app: AppHandle) {
                 {
                     break;
                 }
-                submitted = None;
-                delivered = None;
-                retry_delivery = None;
+                submitted.remove(&id);
+                notifications::countdown_saved(&app, id);
+            }
+            let notices = state.with_schedule(|schedule| {
+                Ok(schedule
+                    .pending_deliveries()
+                    .iter()
+                    .filter_map(|delivery| {
+                        let id = delivery.id();
+                        if submitted.contains(&id) {
+                            return None;
+                        }
+                        let (title, text) = delivery.content(now);
+                        Some((id, title, text))
+                    })
+                    .collect::<Vec<_>>())
+            });
+            if let Ok(notices) = notices {
+                for (id, title, text) in notices {
+                    if notifications::dispatch_countdown_finished(&app, id, title, text).is_err() {
+                        break;
+                    }
+                    submitted.insert(id);
+                }
             }
         }
     });
@@ -206,35 +185,8 @@ pub(crate) fn snapshot(app: &AppHandle) -> CountdownSnapshot {
 }
 
 #[tauri::command]
-pub(crate) fn countdown_presentation_ready(
-    window: WebviewWindow,
-) -> Result<CountdownSnapshot, String> {
-    if window.label() != pet::WINDOW {
-        return Err("倒计时提示由桌宠窗口接收".into());
-    }
-    let app = window.app_handle();
-    app.state::<CountdownDesktop>()
-        .pet_generation
-        .fetch_add(1, Ordering::AcqRel);
-    Ok(snapshot(app))
-}
-
-#[tauri::command]
-pub(crate) fn countdown_presented(window: WebviewWindow, id: u64) -> Result<(), String> {
-    if window.label() != pet::WINDOW {
-        return Err("倒计时提示由桌宠窗口接收".into());
-    }
-    let state = window.state::<CountdownDesktop>();
-    state.with_schedule(|schedule| {
-        if schedule
-            .next_delivery()
-            .is_some_and(|pending| pending.id() == id)
-        {
-            state.pet_presented.store(id, Ordering::Release);
-            return schedule.mark_delivered(id);
-        }
-        Ok(())
-    })
+pub(crate) fn get_countdown_snapshot(app: AppHandle) -> CountdownSnapshot {
+    snapshot(&app)
 }
 
 #[cfg(target_os = "macos")]

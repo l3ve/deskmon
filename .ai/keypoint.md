@@ -20,7 +20,7 @@
 - `src-tauri/src/countdown/`: 并行倒计时任务、原子存储、唤醒与跨重启恢复，以及桌宠的投递确认。
 - `src-tauri/src/pet/geometry.rs`: 桌宠屏幕、活动区域、物理尺寸和可见工作区 clamp 逻辑。
 - `src-tauri/src/screenshot/mod.rs` 和 `screenshot/desktop.rs`: 区域截图会话、窗口、Tauri 命令、原生截图、识别编排和 PNG 保存。
-- `src-tauri/src/notifications/mod.rs`: 统一提醒路由、CLI 监听启动和 Tauri 命令。
+- `src-tauri/src/notifications/`: 统一提醒路由、CLI、全局通知队列与独立 macOS 浮窗。`src/notifications/` 呈现卡片，设置页管理通知位置。
 - `src-tauri/src/notifications/cli.rs`: `deskmon notify` 参数、本地 Unix Socket、端点权限和 CLI 安装归属管理。
 - `src-tauri/src/settings/`: 私有偏好状态和事务提交；`storage.rs` 管设置文件及迁移，`window.rs` 管设置窗口。`app_preferences.rs` 编排跨功能设置保存和设置页快照。
 - `src-tauri/src/screenshot/shortcut.rs`: 截图热键绑定事务、录入暂停/恢复和原生回调。
@@ -76,6 +76,7 @@
 - `docs/prds/022-ai-document-collection-semantic-search.md`：资料集语义检索规格，涵盖本地模型按需下载、混合检索、按版本发布和验收。
 - `docs/prds/023-pet-conversation.md`：桌宠对话需求，定义紧凑输入、按需展开、附件和资料集操作，以及与完整对话和统一提醒的衔接。
 - `docs/prds/024-agent-local-time-and-countdown-reminders.md`：Agent 本地时钟、并行倒计时、菜单管理与过期提示的规格。
+- `docs/prds/025-global-notifications.md`：全局通知的路由、独立置顶浮窗、主显示器五个位置、队列与投递确认的规格。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
 - `.ai/logs/`: 按日期保存工程日志；历史日志保持原貌。
@@ -128,7 +129,8 @@
 - 宠物移动坐标按 native 物理像素处理；`petDimensions` 用于逻辑窗口/canvas 尺寸，`petWindowDimensions` 用于活动区域边界和拖拽/移动 clamp。
 - `move_pet_window` 只负责移动窗口和更新内存中的 `last_position`；磁盘持久化要低频 debounce 或通过 `persist_pet_position` 在拖拽结束/进入休息点显式触发。
 - 统一提醒使用 `set_pet_temporary_presentation` 扩展同一窗口容纳对话框，但宠物屏幕锚点和逻辑尺寸保持不变。
-- 可见宠物提醒走 `deskmon-pet-notification`；隐藏宠物直接走 macOS 通知，不自动显示也不补播。
+- PRD 025 规定独立事件、收起桌宠后的提醒及两处对话均收起时的待处理请求走全局浮窗。其他桌宠提醒在桌宠可见时走 `deskmon-pet-notification`。
+- 全局浮窗由不激活前台应用的 AppKit 面板承载，Tauri WebView 负责渲染和 IPC。通知模块拥有队列、最近呈现状态和位置规则，业务模块持有待处理请求或持久待投递记录。倒计时在卡片开始呈现后按任务 ID 确认。
 - 普通消息严格 FIFO，当前消息不被打断；队列最多 20 条，超限保留当前并淘汰最早待播，视觉最多 4 层。
 - 普通/成功消息 4 秒并使用常态尺寸 `celebrate`，错误 8 秒并保持 `idle`；所有正文使用逐字动画。
 - 统一提醒先用完整最终正文测量一次目标高度，再播放逐字动画；高度按 4px 像素栅格扩展且最小保持 152px，避免逐字过程抖动和多行截断。
@@ -237,7 +239,7 @@
 - PRD 011 的菜单未运行时直接显示 `XX 分钟倒计时`，运行中显示 `倒计时：MM:SS` 和 `取消倒计时`；不提供暂停、追加或自动重复。
 - PRD 011 的倒计时自然完成后立即回到未运行，并生成普通消息 `XX 分钟倒计时结束啦`；取消安静结束，退出应用不恢复。
 - PRD 024 由 Agent 独占创建入口，支持本地到点时间和相对时长，允许多个任务并行并跨重启恢复。错过到点的任务逐项提示原定时间与事项。桌宠提示实际呈现后确认投递，应用重开可继续补发未呈现的任务。
-- 倒计时提醒等到 macOS 接受通知后才清除系统投递记录。桌宠对话打开时接续未呈现的倒计时提醒，普通提醒继续按原规则暂停。按时长的倒计时使用休眠期间仍推进的单调时钟，重开时从已保存的到点时间恢复。
+- 按时长的倒计时使用休眠期间仍推进的单调时钟，重开时从已保存的到点时间恢复。PRD 025 的全局卡片实际开启呈现后清除已送达任务的投递记录。
 - PRD 011 中对话存在时仍允许拖动宠物与对话组；拖拽、悬停和截图期间暂停或延迟展示，松手后才换边并持久化新的宠物锚点。
 - PRD 011 中宠物可见时只显示宠物对话，临时置顶但不聚焦；宠物隐藏时改发 macOS 系统通知，消息不在重新显示后重播。
 - PRD 011 不新增随机说话、消息历史、已读状态、跨重启恢复、通知设置开关或新声音；应用未运行时 `deskmon notify` 继续静默成功。

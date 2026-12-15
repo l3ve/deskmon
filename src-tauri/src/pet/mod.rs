@@ -275,6 +275,7 @@ pub(crate) async fn set_pet_temporary_presentation(
     let compact = logical_position == Some(true);
     let apply = move |app: AppHandle| {
         let mut tracked = None;
+        let visible = visible && is_visible(&app)?;
         if let Some(window) = app.get_webview_window(WINDOW) {
             let relinquish_focus =
                 focusable == Some(false) && window.is_focused().map_err(|err| err.to_string())?;
@@ -336,11 +337,7 @@ pub(crate) async fn set_pet_temporary_presentation(
         }
         Ok(tracked)
     };
-    if compact {
-        on_main_thread(app, apply).await?
-    } else {
-        apply(app)
-    }
+    on_main_thread(app, apply).await?
 }
 
 #[tauri::command]

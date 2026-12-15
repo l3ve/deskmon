@@ -21,7 +21,6 @@ pub fn run_cli_if_requested() -> Option<i32> {
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(screenshot::desktop::ScreenshotDesktop::new(
@@ -31,6 +30,7 @@ pub fn run() {
         .manage(assistant::document_collection::Runtime::default())
         .manage(assistant::memory::desktop::Runtime::default())
         .manage(pet::PetDesktop::default())
+        .manage(notifications::Desktop::default())
         .manage(menus::Menus::default())
         .setup(|app| {
             let preferences = PreferencesState::load(app.handle());
@@ -53,6 +53,7 @@ pub fn run() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             countdown::desktop::initialize(app.handle());
+            notifications::start(app.handle());
             pet::create_window(app)?;
             menus::create_tray(app)?;
             countdown::desktop::start_worker(app.handle().clone());
@@ -118,8 +119,7 @@ pub fn run() {
             assistant::desktop::assistant_set_log_enabled,
             assistant::desktop::assistant_open_log_directory,
             pet::get_bootstrap,
-            countdown::desktop::countdown_presentation_ready,
-            countdown::desktop::countdown_presented,
+            countdown::desktop::get_countdown_snapshot,
             app_preferences::get_desktop_snapshot,
             pet::get_pet_window_frame,
             pet::conversation_desktop::get_pet_conversation_frame,
@@ -131,6 +131,13 @@ pub fn run() {
             screenshot::desktop::set_screenshot_shortcut_recording,
             notifications::get_cli_installation_state,
             notifications::set_cli_installed,
+            notifications::forward_pet_reminders,
+            notifications::desktop::notification_ready,
+            notifications::desktop::notification_layout,
+            notifications::desktop::notification_engaged,
+            notifications::desktop::notification_close,
+            notifications::desktop::notification_open_request,
+            notifications::desktop::preview_global_notification,
             screenshot::desktop::choose_screenshot_directory,
             screenshot::desktop::screenshot_claim_selection,
             screenshot::desktop::screenshot_release_selection,
@@ -152,11 +159,5 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
-    if let Err(error) = notifications::init_pending_request_notifications(
-        app.handle(),
-        assistant::desktop::open_notification_request,
-    ) {
-        eprintln!("无法初始化待处理请求的系统通知: {error}");
-    }
     app.run(|_, _| {});
 }

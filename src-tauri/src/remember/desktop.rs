@@ -1,6 +1,6 @@
 use super::{clipboard_monitor::ClipboardMonitor, storage::ChainStorage, RememberState};
 use crate::{
-    notifications::{self, PetNotificationTone},
+    notifications::{self, Source, Tone},
     platform::{clipboard, dialogs::confirm_dialog, show_window_in_front},
 };
 use std::{sync::Mutex, thread, time::Duration};
@@ -62,9 +62,10 @@ pub(crate) fn handle_menu_event(app: &AppHandle, event_id: &str) -> bool {
         if let Err(error) = remember_use_chain(app.clone(), state, id.to_owned()) {
             let _ = notifications::dispatch(
                 app,
+                Source::MemoryChain,
                 Some("记忆链".into()),
                 error,
-                PetNotificationTone::Error,
+                Tone::Error,
             );
         }
         return true;

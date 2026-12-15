@@ -1,91 +1,44 @@
 mod cli;
-#[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod desktop;
+mod queue;
 mod requests;
 
 use crate::pet;
 pub(crate) use cli::{cli_installation_state, run_cli_if_requested, CliInstallationState};
 use cli::{ExternalNotificationRequest, NotificationDisposition};
-pub(crate) use requests::{
-    RequestNotificationKind, RequestNotificationPolicy, RequestNotificationTarget,
-};
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_notification::NotificationExt;
+pub(crate) use desktop::Desktop;
+pub(crate) use queue::{Source, Tone};
+pub(crate) use requests::{RequestNotificationKind, RequestNotificationTarget};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
-const PET_NOTIFICATION_EVENT: &str = "deskmon-pet-notification";
-
-type OpenNotificationRequest =
-    fn(AppHandle, Option<RequestNotificationTarget>) -> Result<(), String>;
-
-pub(crate) fn init_pending_request_notifications(
-    app: &AppHandle,
-    open_request: OpenNotificationRequest,
-) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    macos::register(app, open_request)?;
-    #[cfg(not(target_os = "macos"))]
-    let _ = (app, open_request);
-    Ok(())
-}
-
-pub(crate) fn notify_pending_request(
-    app: &AppHandle,
-    target: RequestNotificationTarget,
-) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    app.run_on_main_thread(move || macos::post(target))
-        .map_err(|error| error.to_string())?;
-    #[cfg(not(target_os = "macos"))]
-    let _ = (app, target);
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum PetNotificationTone {
-    Normal,
-    Error,
+pub(crate) enum NotificationPosition {
+    TopLeft,
+    TopCenter,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum PetNotificationSource {
-    CountdownFinished,
+pub(crate) fn deserialize_position<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NotificationPosition, D::Error> {
+    let stored = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(stored).unwrap_or_default())
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PetNotificationPayload {
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct PetReminder {
     title: Option<String>,
     text: String,
-    tone: PetNotificationTone,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source: Option<PetNotificationSource>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    countdown_id: Option<u64>,
+    tone: Tone,
 }
 
-impl PetNotificationPayload {
-    fn ordinary(title: Option<String>, text: String, tone: PetNotificationTone) -> Self {
-        Self {
-            title,
-            text,
-            tone,
-            source: None,
-            countdown_id: None,
-        }
-    }
-
-    fn countdown_finished(id: u64, title: &str, text: String) -> Self {
-        Self {
-            title: Some(title.into()),
-            text,
-            tone: PetNotificationTone::Normal,
-            source: Some(PetNotificationSource::CountdownFinished),
-            countdown_id: Some(id),
-        }
-    }
+pub(crate) fn start(app: &AppHandle) {
+    desktop::start(app);
 }
 
 pub(crate) fn spawn_cli_listener(app: &AppHandle) -> Result<(), String> {
@@ -100,28 +53,49 @@ fn publish_external(
     if request.text.trim().is_empty() {
         return Ok(NotificationDisposition::Ignored);
     }
-    dispatch(
-        app,
-        request.title,
-        request.text,
-        PetNotificationTone::Normal,
-    )?;
+    dispatch(app, Source::Cli, request.title, request.text, Tone::Normal)?;
     Ok(NotificationDisposition::Accepted)
 }
 
 pub(crate) fn dispatch(
     app: &AppHandle,
+    source: Source,
     title: Option<String>,
     text: String,
-    tone: PetNotificationTone,
+    tone: Tone,
 ) -> Result<(), String> {
-    dispatch_payload(app, PetNotificationPayload::ordinary(title, text, tone))
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    if source == Source::Pet && pet::is_visible(app)? {
+        return app
+            .emit_to(
+                pet::WINDOW,
+                "deskmon-pet-notification",
+                PetReminder { title, text, tone },
+            )
+            .map_err(|error| error.to_string());
+    }
+    desktop::submit(app, queue::Notice::ordinary(source, title, text, tone))
 }
 
-pub(crate) enum DeliveryRoute {
-    Desktop,
-    System,
-    Waiting,
+#[tauri::command]
+pub(crate) fn forward_pet_reminders(
+    window: WebviewWindow,
+    reminders: Vec<PetReminder>,
+) -> Result<(), String> {
+    if window.label() != pet::WINDOW {
+        return Err("此操作由桌宠窗口接收".into());
+    }
+    desktop::forward_pet_reminders(window.app_handle(), reminders)
+}
+
+pub(crate) fn synchronize_requests(
+    app: &AppHandle,
+    pending: &[RequestNotificationTarget],
+    both_closed: bool,
+) -> Result<(), String> {
+    desktop::synchronize_requests(app, pending, both_closed)
 }
 
 pub(crate) fn dispatch_countdown_finished(
@@ -129,45 +103,24 @@ pub(crate) fn dispatch_countdown_finished(
     id: u64,
     title: &str,
     text: String,
-    pet_ready: bool,
-) -> Result<DeliveryRoute, String> {
-    let payload = PetNotificationPayload::countdown_finished(id, title, text);
-    dispatch_when_ready(app, payload, pet_ready)
+) -> Result<(), String> {
+    desktop::submit(app, queue::Notice::countdown(id, title, text))
 }
 
-fn dispatch_payload(app: &AppHandle, payload: PetNotificationPayload) -> Result<(), String> {
-    dispatch_when_ready(app, payload, true).map(|_| ())
+pub(crate) fn countdown_presented(app: &AppHandle, id: u64) -> bool {
+    desktop::countdown_presented(app, id)
 }
 
-fn dispatch_when_ready(
-    app: &AppHandle,
-    payload: PetNotificationPayload,
-    pet_ready: bool,
-) -> Result<DeliveryRoute, String> {
-    if !pet::is_visible(app)? {
-        #[cfg(target_os = "macos")]
-        if let Some(id) = payload.countdown_id {
-            macos::post_countdown(id, payload.title.as_deref().unwrap_or("Deskmon"), &payload.text)?;
-            return Ok(DeliveryRoute::System);
-        }
-        return app
-            .notification()
-            .builder()
-            .title(payload.title.unwrap_or_else(|| "Deskmon".into()))
-            .body(payload.text)
-            .show()
-            .map(|_| DeliveryRoute::System)
-            .map_err(|error| error.to_string());
-    }
-    if !pet_ready {
-        return Ok(DeliveryRoute::Waiting);
-    }
-    if app.get_webview_window(pet::WINDOW).is_none() {
-        return Err("pet window is not available".into());
-    }
-    app.emit_to(pet::WINDOW, PET_NOTIFICATION_EVENT, payload)
-        .map_err(|error| error.to_string())?;
-    Ok(DeliveryRoute::Desktop)
+pub(crate) fn countdown_saved(app: &AppHandle, id: u64) {
+    desktop::countdown_saved(app, id);
+}
+
+pub(crate) fn pause_for_screenshot(app: &AppHandle) -> Result<(), String> {
+    desktop::pause_for_screenshot(app)
+}
+
+pub(crate) fn finish_screenshot(app: &AppHandle) {
+    desktop::finish_screenshot(app);
 }
 
 #[tauri::command]
@@ -189,51 +142,14 @@ pub(crate) async fn set_cli_installed(
     })
     .await
     .map_err(|error| error.to_string())??;
-
     if installed {
-        let _ = publish_external(
+        let _ = dispatch(
             &app,
-            ExternalNotificationRequest {
-                title: Some("Deskmon".into()),
-                text: "命令行工具已安装".into(),
-            },
+            Source::CliInstallation,
+            Some("Deskmon".into()),
+            "命令行工具已安装".into(),
+            Tone::Normal,
         );
     }
     Ok(cli_installation_state())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{PetNotificationPayload, PetNotificationTone};
-    use serde_json::{json, to_value};
-
-    #[test]
-    fn pet_notification_event_distinguishes_countdown_completion_from_matching_text() {
-        let text = "1 分钟倒计时结束啦".to_string();
-        let countdown = PetNotificationPayload::countdown_finished(42, "Deskmon", text.clone());
-        let ordinary = PetNotificationPayload::ordinary(
-            Some("Deskmon".into()),
-            text,
-            PetNotificationTone::Normal,
-        );
-
-        assert_eq!(
-            to_value(countdown).unwrap(),
-            json!({
-                "title": "Deskmon",
-                "text": "1 分钟倒计时结束啦",
-                "tone": "normal",
-                "source": "countdownFinished",
-                "countdownId": 42,
-            })
-        );
-        assert_eq!(
-            to_value(ordinary).unwrap(),
-            json!({
-                "title": "Deskmon",
-                "text": "1 分钟倒计时结束啦",
-                "tone": "normal",
-            })
-        );
-    }
 }

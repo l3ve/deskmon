@@ -246,9 +246,10 @@ pub(crate) fn handle_menu_event(app: &AppHandle, event_id: &str) {
         if let Err(error) = countdown::cancel(app, id) {
             let _ = crate::notifications::dispatch(
                 app,
+                crate::notifications::Source::Menu,
                 None,
                 error,
-                crate::notifications::PetNotificationTone::Error,
+                crate::notifications::Tone::Error,
             );
         }
         return;

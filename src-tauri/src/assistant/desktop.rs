@@ -16,10 +16,7 @@ use super::{
 };
 use crate::{
     model::{ChatClient, ChatMessage, Provider, ToolCall},
-    notifications::{
-        notify_pending_request, RequestNotificationKind, RequestNotificationPolicy,
-        RequestNotificationTarget,
-    },
+    notifications::{synchronize_requests, RequestNotificationKind, RequestNotificationTarget},
     pet,
     platform::{
         clipboard,
@@ -67,7 +64,6 @@ pub(crate) struct Assistant {
 
 struct DesktopState {
     session: Session,
-    request_notifications: RequestNotificationPolicy,
 }
 
 impl Assistant {
@@ -75,7 +71,6 @@ impl Assistant {
         Self {
             state: Mutex::new(DesktopState {
                 session: Session::new(document_collection_enabled),
-                request_notifications: RequestNotificationPolicy::default(),
             }),
             key_access: Mutex::default(),
             trace_access: Mutex::default(),
@@ -139,7 +134,6 @@ enum Reveal {
         id: u64,
         scope: u64,
     },
-    ExpiredRequest,
 }
 
 #[derive(Clone, Copy)]
@@ -152,7 +146,6 @@ impl Reveal {
     fn target(self, state: &Session) -> Option<ConversationTarget> {
         let (kind, id) = match self {
             Self::Simple(target) => return target,
-            Self::ExpiredRequest => (TargetKind::ExpiredRequest, None),
             Self::Request { kind, id, scope } => {
                 let snapshot = state.snapshot();
                 let request = match kind {
@@ -190,24 +183,12 @@ pub(crate) fn open_request(app: AppHandle, kind: RequestKind, id: u64, scope: u6
     route_later(app, Reveal::Request { kind, id, scope });
 }
 
-pub(crate) fn open_stale_request(app: AppHandle) {
-    route_later(app, Reveal::ExpiredRequest);
-}
-
-pub(crate) fn open_notification_request(
-    app: AppHandle,
-    target: Option<RequestNotificationTarget>,
-) -> Result<(), String> {
-    if let Some(target) = target {
-        let kind = match target.kind {
-            RequestNotificationKind::Approval => RequestKind::Approval,
-            RequestNotificationKind::AttachmentConflict => RequestKind::Conflict,
-        };
-        open_request(app, kind, target.id, target.scope_id);
-    } else {
-        open_stale_request(app);
-    }
-    Ok(())
+pub(crate) fn open_notification_request(app: AppHandle, target: RequestNotificationTarget) {
+    let kind = match target.kind {
+        RequestNotificationKind::Approval => RequestKind::Approval,
+        RequestNotificationKind::AttachmentConflict => RequestKind::Conflict,
+    };
+    open_request(app, kind, target.id, target.scope_id);
 }
 
 pub(crate) fn handle_window_event(window: &Window, event: &WindowEvent) {
@@ -516,11 +497,11 @@ fn update<T>(
     app: &AppHandle,
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let (result, snapshot, grants_changed, request_notifications) = {
+    let (result, snapshot, grants_changed) = {
         let shared = app.state::<Assistant>();
         let mut state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
         let (result, snapshot, grants_changed) = state.session.update(f)?;
-        let pending = [
+        let pending: Vec<_> = [
             snapshot
                 .approval
                 .as_ref()
@@ -536,11 +517,14 @@ fn update<T>(
             scope_id: snapshot.scope_id,
             kind,
             id,
-        });
-        let notifications = state
-            .request_notifications
-            .update(snapshot.presentation == Presentation::Closed, pending);
-        (result, snapshot, grants_changed, notifications)
+        })
+        .collect();
+        if let Err(error) =
+            synchronize_requests(app, &pending, snapshot.presentation == Presentation::Closed)
+        {
+            eprintln!("无法更新待处理请求的全局通知：{error}");
+        }
+        (result, snapshot, grants_changed)
     };
     if let Some(permissions) = grants_changed {
         let _ = app.emit_to(
@@ -551,11 +535,6 @@ fn update<T>(
     }
     let _ = app.emit_to(WINDOW, STATE_EVENT, &snapshot);
     let _ = app.emit_to(pet::WINDOW, STATE_EVENT, &snapshot);
-    for target in request_notifications {
-        if let Err(error) = notify_pending_request(app, target) {
-            eprintln!("无法发送待处理请求的系统通知: {error}");
-        }
-    }
     Ok(result)
 }
 

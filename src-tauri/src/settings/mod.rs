@@ -4,6 +4,7 @@ pub(crate) mod window;
 use crate::{
     assistant::{AssistantPreferences, ToolPermissionsPatch},
     model::ModelPreferences,
+    notifications::{self, NotificationPosition},
     pet::{
         geometry::{Point, Rect},
         ActivityLevel, PetPreferences, PetSize,
@@ -100,6 +101,8 @@ pub(crate) fn model_preferences(app: &AppHandle) -> Result<ModelPreferences, Str
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Settings {
+    #[serde(default, deserialize_with = "notifications::deserialize_position")]
+    pub(crate) notification_position: NotificationPosition,
     #[serde(flatten)]
     pub(crate) pet: PetPreferences,
     #[serde(default)]
@@ -113,6 +116,7 @@ pub(crate) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            notification_position: NotificationPosition::default(),
             pet: PetPreferences::default(),
             screenshot: ScreenshotPreferences::default(),
             model: ModelPreferences::default(),
@@ -124,6 +128,7 @@ impl Default for Settings {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UserPreferencesPatch {
+    pub(crate) notification_position: Option<NotificationPosition>,
     #[serde(default, deserialize_with = "nullable_patch")]
     pub(crate) assistant_system_prompt: Option<Option<String>>,
     pub(crate) assistant_tool_permissions: Option<ToolPermissionsPatch>,
@@ -154,6 +159,9 @@ pub(crate) fn apply_preferences_patch(
     updated: &mut Settings,
     patch: UserPreferencesPatch,
 ) -> Result<(), String> {
+    if let Some(position) = patch.notification_position {
+        updated.notification_position = position;
+    }
     if let Some(patch) = patch.assistant_tool_permissions {
         patch.apply(&mut updated.assistant.tool_permissions)?;
     }

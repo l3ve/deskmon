@@ -7,6 +7,8 @@
 发布状态：已发布到 GitHub issue #15：https://github.com/l3ve/deskmon/issues/15
 当前关系：本 PRD 定义区域截图的框选、标注和保存流程，沿用 PRD 007 的保存目录、命名、权限和任务互斥规则。
 
+[PRD 025 全局通知](025-global-notifications.md) 实现后，截图完成与全局失败提示改走独立浮窗，截图开始前暂停并收起该浮窗。
+
 2026-12-01 更新。[PRD 014 截图 AI 文字提取](014-screenshot-ai-text-extraction.md)扩展工具栏、提取时的取消规则和完成路径。通过新入口提取成功时，复制的是识别文字。常规截图保存与原地标注继续沿用本 PRD。
 
 2026-11-23 更新：[统一快捷键设计](../superpowers/specs/2026-11-23-global-shortcuts-design.md)增加设置页可配置的全局启动入口；初始不绑定，截图编辑阶段的工具与快捷键边界继续沿用本 PRD。

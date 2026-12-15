@@ -320,6 +320,10 @@ impl Schedule {
         self.data.deliveries.first().cloned()
     }
 
+    pub(crate) fn pending_deliveries(&self) -> &[Delivery] {
+        &self.data.deliveries
+    }
+
     pub(crate) fn mark_delivered(&mut self, id: u64) -> Result<(), String> {
         if self
             .data

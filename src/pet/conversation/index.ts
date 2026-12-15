@@ -13,7 +13,6 @@ import {
 import type { DraftPart } from "../../assistant/draft";
 import type { Dimensions, Point } from "../../geometry";
 import { clampPointToRect } from "../geometry";
-import { normalizeReminder, type ReminderPayload } from "../reminderPresentation/session";
 import { PetConversationContext } from "./context";
 import {
   conversationLayout, conversationWorkspace, type ConversationMonitor,
@@ -51,8 +50,6 @@ interface PetWindowReset {
 interface PetConversationOptions {
   root: HTMLElement;
   canvas: HTMLCanvasElement;
-  onCountdownWaiting?(payload: ReminderPayload): void;
-  onCountdownPresented?(id: number): void;
   onVisibilityChanged(open: boolean, tracked?: TrackedPetPosition): void | Promise<void>;
 }
 
@@ -72,10 +69,6 @@ class PetConversation {
   private readonly expandDraft = document.createElement("button");
   private readonly send = document.createElement("button");
   private readonly feedback = document.createElement("div");
-  private readonly countdownHint = document.createElement("div");
-  private readonly countdownTitle = document.createElement("strong");
-  private readonly countdownText = document.createElement("span");
-  private readonly countdownHints: ReminderPayload[] = [];
   private readonly referencePopup = document.createElement("div");
   private readonly editor = new DraftComposer(
     previous => this.onDraftChanged(previous),
@@ -114,7 +107,6 @@ class PetConversation {
   private nativeReady = false;
   private localFeedback = "";
   private attachmentKey = "";
-  private countdownHintTimer = 0;
 
   constructor(private readonly options: PetConversationOptions) {
     this.panel.className = "pet-conversation";
@@ -163,11 +155,7 @@ class PetConversation {
     this.feedback.className = "pet-conversation-feedback";
     this.feedback.dataset.petHitRegion = "";
     this.feedback.setAttribute("role", "status");
-    this.countdownHint.className = "pet-conversation-countdown-hint";
-    this.countdownHint.setAttribute("role", "status");
-    this.countdownHint.hidden = true;
-    this.countdownHint.append(this.countdownTitle, this.countdownText);
-    this.panel.append(this.reply.root, this.approval.root, this.composerBar, this.referencePopup, this.feedback, this.countdownHint);
+    this.panel.append(this.reply.root, this.approval.root, this.composerBar, this.referencePopup, this.feedback);
     options.root.append(this.panel);
     if (typeof ResizeObserver === "function") {
       new ResizeObserver(() => void this.project()).observe(this.panel);
@@ -269,36 +257,6 @@ class PetConversation {
     if (active) this.nativeFocused = false;
   }
 
-  showCountdownFinished(payload: ReminderPayload): void {
-    if (!this.isOpen) return;
-    const reminder = normalizeReminder(payload);
-    if (!reminder) return;
-    if (reminder.countdownId !== undefined &&
-        this.countdownHints.some(item => item.countdownId === reminder.countdownId)) return;
-    this.countdownHints.push(reminder);
-    if (this.countdownHints.length === 1) this.renderCountdownHint();
-  }
-
-  private renderCountdownHint(): void {
-    const reminder = this.countdownHints[0];
-    this.countdownHint.hidden = !reminder;
-    this.countdownTitle.textContent = reminder?.title ?? "";
-    this.countdownText.textContent = reminder?.text ?? "";
-    if (reminder) {
-      if (reminder.countdownId !== undefined) this.options.onCountdownPresented?.(reminder.countdownId);
-      this.countdownHintTimer = window.setTimeout(() => {
-        this.countdownHints.shift();
-        this.renderCountdownHint();
-      }, 3200);
-    }
-  }
-
-  private closeCountdownHints(): void {
-    window.clearTimeout(this.countdownHintTimer);
-    const [, ...waiting] = this.countdownHints.splice(0);
-    this.renderCountdownHint();
-    for (const reminder of waiting) this.options.onCountdownWaiting?.(reminder);
-  }
 
   sampleCursor(time: number): void {
     if (this.screenshotActive || this.dragging || !this.isOpen || !this.nativeReady || this.projection || this.cursorSampleInFlight ||
@@ -417,7 +375,6 @@ class PetConversation {
   private async hide(): Promise<void> {
     this.panel.hidden = true;
     this.context.close();
-    this.closeCountdownHints();
     this.nativeReady = false;
     this.focusPending = null;
     this.dragging = false;

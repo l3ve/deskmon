@@ -7,10 +7,10 @@
     "settings",
     "remember",
     "assistant",
+    "global-notification",
     "screenshot-*"
   ],
   "permissions": [
-    "core:default",
-    "notification:default"
+    "core:default"
   ]
 }
