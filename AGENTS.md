@@ -4,6 +4,7 @@
 
 - 只改和当前任务直接相关的文件。
 - 对不确定性较大的任务，先读取 `.ai/keypoint.md`。
+- Deskmon 项目的所有任务尽量由主 agent 直接处理，如果要用子 agent，需要用户确认
 
 ## Code Organization
 
