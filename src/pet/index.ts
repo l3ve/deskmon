@@ -1,7 +1,6 @@
 import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
 import {
   clampPointToRect,
   cursorInsideFrame,
@@ -49,10 +48,6 @@ interface DragState {
   active: boolean;
   fromPet: boolean;
   compact: boolean;
-}
-
-interface PetNotificationPayload extends ReminderPayload {
-  source?: "countdownFinished";
 }
 
 const clickThreshold = 7;
@@ -111,7 +106,6 @@ class PetController {
     this.reminderPresentation = createReminderPresentationSession({
       root,
       canvas,
-      onCountdownPresented: acknowledgeCountdown,
       onStatusChanged: (status) => {
         const wasActive = this.reminderStatus.active;
         this.reminderStatus = status;
@@ -124,19 +118,11 @@ class PetController {
     this.conversation = createPetConversation({
       root,
       canvas,
-      onCountdownPresented: acknowledgeCountdown,
-      onCountdownWaiting: payload => this.reminderPresentation.receive(payload),
       onVisibilityChanged: async (open, tracked) => {
         this.invalidateCursorInteraction();
         if (open) {
           this.pendingMoveTarget = null;
-          const [waiting] = await Promise.all([
-            this.reminderPresentation.suspendForConversation(), this.moveInFlight,
-          ]);
-          for (const reminder of waiting) {
-            if (this.conversation.isOpen) this.conversation.showCountdownFinished(reminder);
-            else this.reminderPresentation.receive(reminder);
-          }
+          await Promise.all([this.reminderPresentation.suspendForConversation(), this.moveInFlight]);
           this.syncPresentationAnchor();
         } else {
           if (tracked) {
@@ -176,11 +162,10 @@ class PetController {
 
   async start(): Promise<void> {
     this.applyBootstrap(await invoke<PetBootstrapPayload>("get_bootstrap"));
-    void ensureNotificationPermission();
     const listeners = this.installListeners();
     await this.conversation.start();
     await listeners;
-    this.countdown = await invoke<CountdownSnapshot>("countdown_presentation_ready");
+    this.countdown = await invoke<CountdownSnapshot>("get_countdown_snapshot");
     this.resizeCanvas();
     this.pickTarget();
     requestAnimationFrame((time) => this.tick(time));
@@ -192,11 +177,7 @@ class PetController {
         this.settings.movementPaused = event.payload;
       }
     });
-    const notifications = listen<PetNotificationPayload>("deskmon-pet-notification", (event) => {
-      if (event.payload.source === "countdownFinished" && this.conversation.isOpen) {
-        this.conversation.showCountdownFinished(event.payload);
-        return;
-      }
+    const notifications = listen<ReminderPayload>("deskmon-pet-notification", (event) => {
       this.reminderPresentation.receive(event.payload);
     });
     const countdown = listen<CountdownSnapshot>("deskmon-countdown-changed", (event) => {
@@ -218,7 +199,7 @@ class PetController {
       }
       this.syncPresentationAnchor();
       if (event.payload) {
-        void invoke<CountdownSnapshot>("countdown_presentation_ready")
+        void invoke<CountdownSnapshot>("get_countdown_snapshot")
           .then(snapshot => { this.countdown = snapshot; })
           .catch(() => {});
       }
@@ -718,19 +699,5 @@ class PetController {
     ctx.scale(scale, scale);
     this.skin.draw(ctx, this.mood, time, this.facing);
     ctx.restore();
-  }
-}
-
-function acknowledgeCountdown(id: number): void {
-  void invoke("countdown_presented", { id }).catch(() => {});
-}
-
-async function ensureNotificationPermission(): Promise<void> {
-  try {
-    if (!(await isPermissionGranted())) {
-      await requestPermission();
-    }
-  } catch {
-    // Hidden-pet reminders may be unavailable when macOS permission is denied.
   }
 }

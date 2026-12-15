@@ -5,6 +5,7 @@ import { ActivityAreaPanel } from "./activityAreaPanel";
 import { AssistantSettingsPanel } from "./assistantPanel";
 import { CliSettingsPanel } from "./cliPanel";
 import { ModelServicePanel } from "./modelServicePanel";
+import { NotificationPositionPanel } from "./notificationPositionPanel";
 import { ScreenshotSettingsPanel } from "./screenshotPanel";
 import { element } from "./dom";
 import type { PreferencesPatch, PreferencesSavePayload, SettingsBootstrapPayload } from "./types";
@@ -42,7 +43,11 @@ class SettingsController {
   private readonly sidebar = element("aside", "settings-sidebar");
   private readonly generalFields = element("div", "settings-general-fields");
   private readonly activityAreaPanel = new ActivityAreaPanel(area => void this.save({ customActivityArea: area }));
+  private readonly notificationPositionPanel = new NotificationPositionPanel(
+    (notificationPosition, onError) => this.save({ notificationPosition }, onError),
+  );
   private saveVersion = 0;
+  private areaStatusVersion = 0;
   private saveQueue: Promise<PreferencesSavePayload | null> = Promise.resolve(null);
   private readonly assistantPanel = new AssistantSettingsPanel(
     async patch => (await this.save(patch))?.settings ?? null,
@@ -118,6 +123,7 @@ class SettingsController {
     const content = element("div", "settings-content");
     content.append(
       this.generalFields,
+      this.notificationPositionPanel.element,
       this.screenshotPanel.element,
       this.modelServicePanel.element,
       this.cliPanel.element,
@@ -236,8 +242,10 @@ class SettingsController {
       return Promise.resolve(null);
     }
     const areaTouched = Object.prototype.hasOwnProperty.call(patch, "customActivityArea");
+    const notificationTouched = patch.notificationPosition !== undefined;
     const version = ++this.saveVersion;
-    this.activityAreaPanel.setStatus("保存中");
+    const areaStatusVersion = notificationTouched ? null : ++this.areaStatusVersion;
+    if (!notificationTouched) this.activityAreaPanel.setStatus("保存中");
     this.saveQueue = this.saveQueue
       .then(() =>
         invoke<PreferencesSavePayload>("save_user_preferences", {
@@ -246,15 +254,15 @@ class SettingsController {
       )
       .then((saved) => {
         this.applySavedPreferences(saved);
-        if (version === this.saveVersion) {
+        if (areaStatusVersion === this.areaStatusVersion) {
           this.activityAreaPanel.acceptSavedArea(saved.settings.customActivityArea);
           if (areaTouched && patch.customActivityArea && !saved.settings.customActivityArea) {
             this.activityAreaPanel.setStatus("区域超出可用工作区，已恢复默认区域", "warning");
           } else {
             this.activityAreaPanel.setStatus(areaTouched ? this.activityAreaPanel.savedAreaMessage() : "已保存", "success");
           }
-          this.renderGeneralSettings();
         }
+        if (version === this.saveVersion) this.renderGeneralSettings();
         return saved;
       })
       .catch(async (error) => {
@@ -262,7 +270,7 @@ class SettingsController {
         // become the base of another queued change.
         await this.refreshSavedPreferences();
         const message = String(error);
-        this.activityAreaPanel.setStatus(message, "error");
+        if (areaStatusVersion === this.areaStatusVersion) this.activityAreaPanel.setStatus(message, "error");
         onError?.(message);
         return null;
       });
@@ -280,6 +288,7 @@ class SettingsController {
   }
 
   private updatePanels(bootstrap: SettingsBootstrapPayload): void {
+    this.notificationPositionPanel.update(bootstrap.settings.notificationPosition);
     this.activityAreaPanel.update(bootstrap);
     this.assistantPanel.update(bootstrap.settings);
     this.screenshotPanel.update(

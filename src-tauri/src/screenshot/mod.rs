@@ -154,7 +154,8 @@ impl ScreenshotCoordinator {
         })
     }
 
-    pub(crate) fn is_recognizing_owner(&self, label: &str) -> bool {
+    #[cfg(test)]
+    fn is_recognizing_owner(&self, label: &str) -> bool {
         self.state
             .lock()
             .map(|state| state.recognition.is_some() && state.owner_label.as_deref() == Some(label))

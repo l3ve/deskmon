@@ -1,6 +1,7 @@
 use crate::{
     assistant,
     countdown::{desktop as countdown, TaskView},
+    notifications::message_window,
     pet,
     remember::desktop as remember,
     screenshot,
@@ -59,9 +60,71 @@ pub(crate) fn update_tray_menu(app: &AppHandle) -> Result<(), String> {
     };
     let menu = build_tray_menu(app)?;
     tray.set_menu(Some(menu)).map_err(|err| err.to_string())?;
-    tray.set_title(None::<&str>)
-        .map_err(|err| err.to_string())?;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn tray_frame(app: &AppHandle) -> Option<objc2_foundation::NSRect> {
+    app.tray_by_id(TRAY_ID)?
+        .with_inner_tray_icon(|tray| {
+            let mtm = objc2::MainThreadMarker::new()?;
+            Some(tray.ns_status_item()?.button(mtm)?.window()?.frame())
+        })
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn set_message_badge(app: &AppHandle, unread: bool) -> Result<(), String> {
+    let tray = app.tray_by_id(TRAY_ID).ok_or("Deskmon 菜单栏尚未就绪")?;
+    let icon = Image::from_bytes(TRAY_ICON).map_err(|e| e.to_string())?;
+    let icon = if unread {
+        with_message_dot(&icon)
+    } else {
+        icon
+    };
+    tray.set_icon_with_as_template(Some(icon), !unread)
+        .map_err(|e| e.to_string())?;
+    let tooltip = if unread {
+        "Deskmon · 有新消息"
+    } else {
+        "Deskmon"
+    };
+    tray.set_tooltip(Some(tooltip)).map_err(|e| e.to_string())
+}
+
+fn with_message_dot(icon: &Image<'_>) -> Image<'static> {
+    let width = icon.width() as usize;
+    let height = icon.height() as usize;
+    let original = |x: usize, y: usize| icon.rgba()[(y * width + x) * 4 + 3];
+    let mut rgba = icon.rgba().to_vec();
+    let center_x = width.saturating_sub(6) as f64;
+    for y in 0..height {
+        for x in 0..width {
+            let at = (y * width + x) * 4;
+            let alpha = original(x, y);
+            let near = [
+                original(x.saturating_sub(1), y),
+                original((x + 1).min(width - 1), y),
+                original(x, y.saturating_sub(1)),
+                original(x, (y + 1).min(height - 1)),
+            ]
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+            let distance = (x as f64 - center_x).hypot(y as f64 - 6.0);
+            let pixel = if distance <= 4.3 {
+                [146, 79, 233, 255]
+            } else if distance <= 5.3 {
+                [246, 235, 255, 255]
+            } else if alpha > 0 {
+                [53, 37, 74, alpha]
+            } else {
+                [235, 226, 249, near]
+            };
+            rgba[at..at + 4].copy_from_slice(&pixel);
+        }
+    }
+    Image::new_owned(rgba, icon.width(), icon.height())
 }
 
 fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
@@ -94,6 +157,7 @@ fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
 
     builder = builder
         .separator()
+        .text("open_messages", "消息")
         .text("region_screenshot", "区域截图")
         .text("open_assistant", "AI 对话")
         .separator()
@@ -246,9 +310,10 @@ pub(crate) fn handle_menu_event(app: &AppHandle, event_id: &str) {
         if let Err(error) = countdown::cancel(app, id) {
             let _ = crate::notifications::dispatch(
                 app,
+                crate::notifications::Source::Menu,
                 None,
                 error,
-                crate::notifications::PetNotificationTone::Error,
+                crate::notifications::Tone::Error,
             );
         }
         return;
@@ -274,6 +339,17 @@ pub(crate) fn handle_menu_event(app: &AppHandle, event_id: &str) {
         }
         "open_remember" => {
             let _ = remember::open_remember_window(app.clone());
+        }
+        "open_messages" => {
+            if let Err(error) = message_window::open(app) {
+                let _ = crate::notifications::dispatch(
+                    app,
+                    crate::notifications::Source::Menu,
+                    Some("无法打开消息".into()),
+                    error,
+                    crate::notifications::Tone::Error,
+                );
+            }
         }
         "region_screenshot" => {
             screenshot::desktop::start_region_screenshot(app);

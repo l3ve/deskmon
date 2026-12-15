@@ -1,0 +1,28 @@
+.notification-position-screen {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: start;
+  gap: 18px 6px;
+  max-width: 350px;
+  margin: 8px 16px 14px;
+  padding: 12px;
+  border: 1px solid rgba(101, 128, 110, 0.44);
+  border-radius: 9px;
+  background: rgba(135, 161, 141, 0.08);
+}
+
+.notification-position-screen [data-position="bottomLeft"] { grid-column: 1; }
+.notification-position-screen [data-position="bottomRight"] { grid-column: 3; }
+
+.notification-position-screen button {
+  min-width: 0;
+  padding-inline: 4px;
+}
+
+.notification-position-screen button[aria-pressed="true"] {
+  color: white;
+  border-color: #28734f;
+  background: #28734f;
+}
+
+.notification-position-panel .settings-status:empty { display: none; }

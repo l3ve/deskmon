@@ -195,9 +195,6 @@ impl Schedule {
         for task in &mut data.waiting {
             task.anchor_duration(now);
         }
-        for delivery in &mut data.deliveries {
-            delivery.expired = true;
-        }
         Ok(Self {
             path,
             data,
@@ -318,6 +315,10 @@ impl Schedule {
 
     pub(crate) fn next_delivery(&self) -> Option<Delivery> {
         self.data.deliveries.first().cloned()
+    }
+
+    pub(crate) fn pending_deliveries(&self) -> &[Delivery] {
+        &self.data.deliveries
     }
 
     pub(crate) fn mark_delivered(&mut self, id: u64) -> Result<(), String> {

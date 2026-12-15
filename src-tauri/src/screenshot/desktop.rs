@@ -3,7 +3,7 @@ use super::{
     ScreenshotCoordinator,
 };
 use crate::{
-    notifications::{self, PetNotificationTone},
+    notifications::{self, Source, Tone},
     platform,
     settings::{model_preferences, window::WINDOW as SETTINGS_WINDOW, PreferencesState},
 };
@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::process::Command;
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
@@ -26,6 +29,7 @@ const SCREENSHOT_WINDOW_PREFIX: &str = "screenshot-";
 
 pub(crate) struct ScreenshotDesktop {
     screenshot: ScreenshotCoordinator,
+    window_generation: AtomicU64,
     on_text_copied: fn(),
 }
 
@@ -33,8 +37,18 @@ impl ScreenshotDesktop {
     pub(crate) fn new(on_text_copied: fn()) -> Self {
         Self {
             screenshot: ScreenshotCoordinator::default(),
+            window_generation: AtomicU64::new(0),
             on_text_copied,
         }
+    }
+
+    fn owns_window(&self, label: &str) -> bool {
+        let generation = self.window_generation.load(Ordering::Acquire);
+        label
+            .strip_prefix(SCREENSHOT_WINDOW_PREFIX)
+            .and_then(|suffix| suffix.split_once('-'))
+            .and_then(|(epoch, _)| epoch.parse::<u64>().ok())
+            == Some(generation)
     }
 }
 
@@ -65,7 +79,7 @@ pub(crate) fn handle_window_event(window: &Window, event: &WindowEvent) {
     }
 
     let state = window.state::<ScreenshotDesktop>();
-    if state.screenshot.is_recognizing_owner(window.label()) {
+    if state.screenshot.is_active() && state.owns_window(window.label()) {
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
         }
@@ -182,17 +196,21 @@ pub(crate) fn start_region_screenshot(app: &AppHandle) {
     if !state.screenshot.try_begin() {
         return;
     }
-    let _ = app.emit("deskmon-screenshot-state-changed", true);
-    if let Err(error) = create_screenshot_windows(app) {
-        eprintln!("failed to create screenshot overlays: {error}");
+    if notifications::pause_for_screenshot(app).is_err() {
         state.screenshot.finish();
-        let _ = app.emit("deskmon-screenshot-state-changed", false);
-        close_screenshot_windows(app);
-        show_screenshot_failure_notification(app, &error);
+        show_screenshot_failure_notification(app, "请重试区域截图。");
+        return;
+    }
+    let generation = state.window_generation.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = app.emit("deskmon-screenshot-state-changed", true);
+    if let Err(error) = create_screenshot_windows(app, generation) {
+        eprintln!("failed to create screenshot overlays: {error}");
+        finish_screenshot_task(app, &state.screenshot);
+        show_screenshot_failure_notification(app, "请重试区域截图。");
     }
 }
 
-fn create_screenshot_windows(app: &AppHandle) -> Result<(), String> {
+fn create_screenshot_windows(app: &AppHandle, generation: u64) -> Result<(), String> {
     let monitors = app
         .available_monitors()
         .map_err(|error| error.to_string())?;
@@ -212,7 +230,7 @@ fn create_screenshot_windows(app: &AppHandle) -> Result<(), String> {
     });
 
     for (index, monitor) in monitors.iter().enumerate() {
-        let label = format!("{SCREENSHOT_WINDOW_PREFIX}{index}");
+        let label = format!("{SCREENSHOT_WINDOW_PREFIX}{generation}-{index}");
         let position = monitor.position();
         let size = monitor.size();
         let scale_factor = monitor.scale_factor();
@@ -250,7 +268,7 @@ fn create_screenshot_windows(app: &AppHandle) -> Result<(), String> {
     }
 
     let focus_label = format!(
-        "{SCREENSHOT_WINDOW_PREFIX}{}",
+        "{SCREENSHOT_WINDOW_PREFIX}{generation}-{}",
         focus_index.unwrap_or_default()
     );
     if let Some(window) = app.get_webview_window(&focus_label) {
@@ -270,6 +288,7 @@ fn close_screenshot_windows(app: &AppHandle) {
 fn finish_screenshot_task(app: &AppHandle, coordinator: &ScreenshotCoordinator) {
     coordinator.finish();
     close_screenshot_windows(app);
+    notifications::finish_screenshot(app);
     let _ = app.emit("deskmon-screenshot-state-changed", false);
 }
 
@@ -278,8 +297,7 @@ pub(crate) fn screenshot_claim_selection(
     window_label: String,
     state: tauri::State<'_, ScreenshotDesktop>,
 ) -> bool {
-    window_label.starts_with(SCREENSHOT_WINDOW_PREFIX)
-        && state.screenshot.claim_selection(&window_label)
+    state.owns_window(&window_label) && state.screenshot.claim_selection(&window_label)
 }
 
 #[tauri::command]
@@ -291,8 +309,13 @@ pub(crate) fn screenshot_release_selection(
 }
 
 #[tauri::command]
-pub(crate) fn cancel_screenshot_task(app: AppHandle, state: tauri::State<'_, ScreenshotDesktop>) {
-    finish_screenshot_task(&app, &state.screenshot);
+pub(crate) fn cancel_screenshot_task(
+    window: WebviewWindow,
+    state: tauri::State<'_, ScreenshotDesktop>,
+) {
+    if state.screenshot.is_active() && state.owns_window(window.label()) {
+        finish_screenshot_task(window.app_handle(), &state.screenshot);
+    }
 }
 
 #[tauri::command]
@@ -306,63 +329,72 @@ pub(crate) async fn capture_screenshot_selection(
     if !coordinator.is_owner(&window_label) {
         return Err("截图选区已失效".into());
     }
-    let window = app
-        .get_webview_window(&window_label)
-        .ok_or_else(|| "截图窗口已关闭".to_string())?;
-    let position = window.outer_position().map_err(|error| error.to_string())?;
-    let scale_factor = window.scale_factor().map_err(|error| error.to_string())?;
-    let region = super::logical_capture_region(
-        position.x,
-        position.y,
-        scale_factor,
-        rect.x,
-        rect.y,
-        rect.width,
-        rect.height,
-    )?;
-    let cache_directory = app
-        .path()
-        .app_cache_dir()
-        .map_err(|error| error.to_string())?;
     let event_payload = ScreenshotEditingPayload {
         owner_label: window_label.clone(),
     };
-    let _ = app.emit("deskmon-screenshot-capturing", &event_payload);
-
-    let captured = tauri::async_runtime::spawn_blocking(move || {
-        super::capture_region(&cache_directory, region)
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-
-    match captured {
-        Ok(captured) => {
-            let captured = Arc::new(captured);
-            coordinator.mark_captured(&window_label, Arc::clone(&captured))?;
-            let payload = ScreenshotCapturePayload {
-                capture_id: captured.id.clone(),
-                data_url: captured.data_url(),
-                pixel_width: captured.pixel_width,
-                pixel_height: captured.pixel_height,
-                provider_name: model_preferences(&app)
-                    .and_then(|settings| settings.provider())
-                    .map(|provider| provider.name().into())
-                    .unwrap_or_else(|_| "模型服务".into()),
-            };
-            let _ = app.emit("deskmon-screenshot-editing", event_payload);
-            Ok(payload)
-        }
-        Err(error) => {
-            eprintln!("failed to capture screenshot selection: {}", error.message);
-            finish_screenshot_task(&app, &coordinator);
-            if !super::screen_capture_access_granted() {
-                show_screenshot_permission_prompt(&app);
-            } else {
-                show_screenshot_failure_notification(&app, &error.message);
-            }
-            Err(error.message)
-        }
+    let captured = async {
+        let window = app
+            .get_webview_window(&window_label)
+            .ok_or("截图窗口已关闭")?;
+        let position = window.outer_position().map_err(|error| error.to_string())?;
+        let scale_factor = window.scale_factor().map_err(|error| error.to_string())?;
+        let region = super::logical_capture_region(
+            position.x,
+            position.y,
+            scale_factor,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+        )?;
+        let cache_directory = app
+            .path()
+            .app_cache_dir()
+            .map_err(|error| error.to_string())?;
+        let _ = app.emit("deskmon-screenshot-capturing", &event_payload);
+        tauri::async_runtime::spawn_blocking(move || {
+            super::capture_region(&cache_directory, region)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.message)
     }
+    .await;
+
+    platform::on_main_thread(app, move |app| {
+        if !coordinator.is_owner(&window_label) {
+            return Err("截图任务已结束".into());
+        }
+        match captured {
+            Ok(captured) => {
+                let captured = Arc::new(captured);
+                coordinator.mark_captured(&window_label, Arc::clone(&captured))?;
+                let payload = ScreenshotCapturePayload {
+                    capture_id: captured.id.clone(),
+                    data_url: captured.data_url(),
+                    pixel_width: captured.pixel_width,
+                    pixel_height: captured.pixel_height,
+                    provider_name: model_preferences(&app)
+                        .and_then(|settings| settings.provider())
+                        .map(|provider| provider.name().into())
+                        .unwrap_or_else(|_| "模型服务".into()),
+                };
+                let _ = app.emit("deskmon-screenshot-editing", event_payload);
+                Ok(payload)
+            }
+            Err(error) => {
+                eprintln!("failed to capture screenshot selection: {error}");
+                finish_screenshot_task(&app, &coordinator);
+                if !super::screen_capture_access_granted() {
+                    show_screenshot_permission_prompt(&app);
+                } else {
+                    show_screenshot_failure_notification(&app, "请重新框选区域并重试。");
+                }
+                Err(error)
+            }
+        }
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -394,9 +426,10 @@ pub(crate) async fn extract_screenshot_text(
             finish_screenshot_task(&app, &coordinator);
             let _ = notifications::dispatch(
                 &app,
+                Source::Screenshot,
                 Some("文字已复制".into()),
-                screenshot_success_message(&text),
-                PetNotificationTone::Normal,
+                "按 ⌘V 粘贴".into(),
+                Tone::Normal,
             );
         }
         result
@@ -418,14 +451,6 @@ fn copy_recognized_text(text: &str) -> Result<(), String> {
 #[cfg(not(target_os = "macos"))]
 fn copy_recognized_text(text: &str) -> Result<(), String> {
     platform::clipboard::copy_text(text).map_err(|_| "无法写入系统剪贴板，请重试".into())
-}
-
-fn screenshot_success_message(text: &str) -> String {
-    const PREVIEW_CHARACTERS: usize = 80;
-    match text.char_indices().nth(PREVIEW_CHARACTERS) {
-        Some((end, _)) => format!("{}…\n按 ⌘V 粘贴", &text[..end]),
-        None => format!("{text}\n按 ⌘V 粘贴"),
-    }
 }
 
 #[tauri::command]
@@ -484,9 +509,10 @@ pub(crate) async fn save_screenshot_png(
     finish_screenshot_task(&app, &coordinator);
     let _ = notifications::dispatch(
         &app,
+        Source::Screenshot,
         Some("截图已保存".into()),
         filename.clone(),
-        PetNotificationTone::Normal,
+        Tone::Normal,
     );
     Ok(ScreenshotSavePayload { filename })
 }
@@ -547,30 +573,9 @@ fn show_screenshot_permission_prompt(app: &AppHandle) {
 fn show_screenshot_failure_notification(app: &AppHandle, message: &str) {
     let _ = notifications::dispatch(
         app,
+        Source::Screenshot,
         Some("区域截图失败".into()),
         message.into(),
-        PetNotificationTone::Error,
+        Tone::Error,
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn screenshot_success_notification_shows_text_and_truncates_after_80_characters() {
-        assert_eq!(
-            screenshot_success_message("第一行\n第二行"),
-            "第一行\n第二行\n按 ⌘V 粘贴"
-        );
-        let preview = "字".repeat(80);
-        assert_eq!(
-            screenshot_success_message(&preview),
-            format!("{preview}\n按 ⌘V 粘贴")
-        );
-        assert_eq!(
-            screenshot_success_message(&format!("{preview}尾")),
-            format!("{preview}…\n按 ⌘V 粘贴")
-        );
-    }
 }
