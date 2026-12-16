@@ -1,6 +1,6 @@
 # PRD 026 · AI 对话工具历史引用与回读
 
-- **状态** 后端已实现，自动化验收通过。真实模型复验待完成。
+- **状态** 后端已实现。模拟模型集成测试及真实 DeepSeek 对话验收通过，已验证短记录直接使用和长记录分页回读。
 - **创建日期** 2026-12-16。
 - **规格 Issue** [Deskmon #62](https://github.com/l3ve/deskmon/issues/62)。
 - **关联需求** 补充 [PRD 018 上下文预算与压缩](018-ai-context-compaction.md)中工具历史的组装规则。沿用 [PRD 013 文件工具权限](013-ai-file-tool-permissions.md)和 [PRD 015 对话附件](015-ai-conversation-attachments.md)的授权及跨轮保留范围。
