@@ -10,7 +10,7 @@ use super::{
         SharedDraft, Snapshot, Submission, TargetKind,
     },
     skills::{desktop as skill_desktop, SkillRegistry, TurnSkills},
-    tools,
+    tool_history, tools,
     trace::TraceStatus,
     turn::{self, TurnContext},
 };
@@ -895,6 +895,7 @@ struct DraftContext {
     system_prompt: String,
     history_tokens: usize,
     has_attachment_history: bool,
+    tool_history: tool_history::Availability,
     authored: String,
     recent: Vec<String>,
     attachment_budget: usize,
@@ -926,8 +927,15 @@ impl DraftContext {
             has_attachments,
             client.supports_web_search(),
             self.document_collection.is_some(),
+            self.tool_history,
         );
-        let tools = turn::request_tools(client, skills, memory, self.document_collection.is_some());
+        let tools = turn::request_tools(
+            client,
+            skills,
+            memory,
+            self.document_collection.is_some(),
+            self.tool_history,
+        );
         let fixed =
             context::message_tokens(&system, 0) + context::tool_tokens(&tools) + user_tokens;
         Usage::estimate(client.context_window(), fixed, self.history_tokens)
@@ -949,17 +957,25 @@ async fn resolve_draft(
         .collect::<Vec<_>>()
         .join("\n");
     let published = app.state::<document_collection::Runtime>().snapshot()?;
-    let (scope, revision, history_tokens, has_attachment_history, recent, document_collection) =
-        with_state(app, |state| {
-            (
-                state.scope_id(),
-                state.context_revision(),
-                state.history_tokens(),
-                state.has_attachment_history(),
-                state.recent_memory_context(usize::MAX),
-                state.document_collection_for_turn(published),
-            )
-        })?;
+    let (
+        scope,
+        revision,
+        history_tokens,
+        has_attachment_history,
+        tool_history,
+        recent,
+        document_collection,
+    ) = with_state(app, |state| {
+        (
+            state.scope_id(),
+            state.context_revision(),
+            state.history_tokens(),
+            state.has_attachment_history(),
+            state.tool_history_availability(),
+            state.recent_memory_context(usize::MAX),
+            state.document_collection_for_turn(published),
+        )
+    })?;
     // This is a local attachment/Skill byte ceiling. History uses the token budget.
     let budget = client
         .attachment_text_budget_bytes()
@@ -971,6 +987,7 @@ async fn resolve_draft(
         system_prompt,
         history_tokens,
         has_attachment_history,
+        tool_history,
         authored,
         recent,
         attachment_budget: budget.saturating_sub(skills.prompt().len()),

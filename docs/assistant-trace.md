@@ -25,9 +25,11 @@
 jq -c 'select(.type == "llm_request") | {turnId, requestId, body: .data.body}' /path/to/conversation.jsonl
 ```
 
-开启后，对话内容、模型请求和流式回复会保存在本机。模型调用 `read_file` 后，回传的文件正文会出现在下一条 `llm_request` 的 `role: "tool"` 消息中。应用读取的模型服务 API Key 与 HTTP 认证头会从日志数据中排除。
+开启后，对话内容、模型请求和流式回复会保存在本机。模型调用 `read_file` 后，回传的文件正文会出现在本轮下一条 `llm_request` 的 `role: "tool"` 消息中。后续请求中的工具历史以普通 `assistant` 消息携带短记录 JSON 或 `tool_record_ref`。应用读取的模型服务 API Key 与 HTTP 认证头会从日志数据中排除。
 
 个性记忆区和记忆工具的原始参数、证据、工具结果继续脱敏。网页搜索和资料集工具的原始参数、工具结果也在日志中脱敏。`memoryContextBytes` 表示请求中省略的记忆区大小，`memoryToolCallCount` 记录记忆工具调用数，`redactedToolDeltas` 记录脱敏的流片段数。普通消息和回答正文按原有规则记录，包括用户或模型在正文里写出的查询和链接。
+
+工具历史的短记录沿用来源工具的脱敏规则。`find_tool_records` 和 `read_tool_record` 的参数与工具结果在日志中脱敏，归档的参数和结果保存在会话临时文件中。
 
 排查自动记忆时，通过同一个 `turnId` 查看下列事件。
 
@@ -53,7 +55,7 @@ jq -c 'select(.type == "memory_proposal_validation" or .type == "memory_commit")
 
 `context_compaction_started` 记录触发原因、模型、已知模型容量和压缩前估算。`context_compaction_response` 记录请求数、耗时、失败原因及压缩前后的 `beforeEstimatedTokens` 和 `afterEstimatedTokens`。`actualTotalTokens` 来自模型返回的用量，缺少用量时为 `null`。`context_compaction_finished` 的 `status` 表示摘要已提交（`succeeded`）、失败（`failed`）或取消（`cancelled`）。
 
-压缩请求的 `turnId` 为 `null`。要检查压缩后模型收到的摘要，找到同一个 `compactionId` 下第一条带 `turnId` 的 `llm_request`，查看 `data.body.messages`。用于压缩的历史包含网页搜索工具调用时，日志中的合成用户消息正文置为 `null`，并标记 `redactedCompactionInput`。现有对话日志、凭据脱敏和个性记忆脱敏规则同样适用。
+压缩请求的 `turnId` 为 `null`。要检查压缩后模型收到的摘要，找到同一个 `compactionId` 下第一条带 `turnId` 的 `llm_request`，查看 `data.body.messages`。用于压缩的历史包含需脱敏的工具内容时，日志中的合成用户消息正文置为 `null`，并标记 `redactedCompactionInput`。现有对话日志、凭据脱敏和个性记忆脱敏规则同样适用。
 
 ```sh
 jq -c 'select(.compactionId == 7) | {type, turnId, requestId, data}' /path/to/conversation.jsonl

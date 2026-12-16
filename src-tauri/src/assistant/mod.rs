@@ -10,6 +10,7 @@ mod permissions;
 mod preferences;
 mod session;
 pub(crate) mod skills;
+mod tool_history;
 mod tools;
 mod trace;
 mod turn;

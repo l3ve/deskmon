@@ -3,6 +3,7 @@
 - **状态** 已实现。原生交互和真实模型待验收。[合并记录](https://github.com/l3ve/deskmon/pull/34)
 - **创建日期** 2026-12-04
 - **覆盖关系** 本文替代 [DeepSeek 对话初始设计](../superpowers/specs/2026-11-30-deepseek-assistant-design.md) 与 [PRD 015](015-ai-conversation-attachments.md) 中最多保留 12 个完整轮次的规则。
+- **后续需求** [PRD 026](026-ai-tool-history-references.md)定义工具历史合并、长工具消息的归档与按需回读。
 
 ## 发送门槛
 

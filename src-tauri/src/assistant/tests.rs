@@ -19,7 +19,10 @@ async fn dialogue_reads_local_time_and_manages_parallel_reminders_across_relaunc
     use chrono::NaiveDateTime;
 
     let clock = |local: &str, utc: &str| {
-        Clock::fixed(local.parse::<NaiveDateTime>().unwrap(), utc.parse().unwrap())
+        Clock::fixed(
+            local.parse::<NaiveDateTime>().unwrap(),
+            utc.parse().unwrap(),
+        )
     };
     let initial = clock("2026-12-14T09:29:40", "2026-12-14T01:29:40Z");
     let reopened = clock("2026-12-14T09:31:00", "2026-12-14T01:31:00Z");
@@ -439,6 +442,348 @@ async fn compaction_retries_a_rejected_batch_and_commits_one_summary() {
 }
 
 #[tokio::test]
+async fn tool_history_uses_the_serialized_record_to_split_mixed_results_at_the_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, _) = recv_request(&listener);
+        let mut batch = reminder_calls::<3>(std::array::from_fn(|_| ("read_file", json!({}))));
+        batch["content"] = json!("我先查看三项。");
+        reply(socket, batch, "tool_calls");
+        let (socket, request) = recv_request(&listener);
+        for (position, length) in [958, 959, 960].into_iter().enumerate() {
+            let result = &request["messages"][position + 3];
+            assert_eq!(result["role"], "tool");
+            assert_eq!(result["tool_call_id"], format!("reminder_{position}"));
+            assert_eq!(result["content"], "中".repeat(length));
+        }
+        reply(socket, json!({"content":"查完了。"}), "stop");
+
+        let (socket, request) = recv_request(&listener);
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 8);
+        assert_eq!(messages[2]["content"], "我先查看三项。");
+        for (position, length) in [958, 959].into_iter().enumerate() {
+            let raw = &messages[position + 3];
+            assert_eq!(raw["role"], "assistant");
+            let record: Value = serde_json::from_str(raw["content"].as_str().unwrap()).unwrap();
+            assert_eq!(record["tool_call_id"], format!("reminder_{position}"));
+            assert_eq!(record["result"], "中".repeat(length));
+        }
+        let record: Value = serde_json::from_str(messages[5]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(record["type"], "tool_record_ref");
+        assert_eq!(record["toolName"], "read_file");
+        assert_eq!(record["status"], "succeeded");
+        assert!(record["recordId"].as_str().is_some());
+        assert_eq!(record.as_object().unwrap().len(), 4);
+        assert_eq!(messages[6]["content"], "查完了。");
+        reply(socket, json!({"content":"继续。"}), "stop");
+    });
+
+    let mut state = Session::default();
+    let first = state.begin_reply("查看内容".into(), "提示".into()).unwrap();
+    let id = first.id;
+    let result = turn::complete_turn(
+        &client,
+        "sk-test",
+        first,
+        |_| {},
+        |call, _| async move {
+            // The empty-result record is 65 estimated tokens. Each 中 adds one token.
+            let length = match call.id.as_str() {
+                "reminder_0" => 958,
+                "reminder_1" => 959,
+                "reminder_2" => 960,
+                _ => panic!("unexpected call"),
+            };
+            Ok("中".repeat(length))
+        },
+    )
+    .await
+    .unwrap();
+    state.finish_reply(id, Ok(result)).unwrap();
+    let follow_up = state.begin_reply("接着问".into(), "提示".into()).unwrap();
+    complete_turn(&client, "sk-test", follow_up, |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn archived_tool_history_can_be_found_after_compaction_and_expires_on_reset() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let arguments = json!({"path":"/fixture/notes.txt"});
+    let original = format!("archived-only\n{}", "中🙂\"\n".repeat(230));
+    let expected = original.clone();
+    let server = thread::spawn(move || {
+        let call = |index, id, name, arguments: Value| {
+            json!({"index":index,"id":id,"type":"function",
+                "function":{"name":name,"arguments":arguments.to_string()}})
+        };
+        let (socket, _) = recv_request(&listener);
+        reply(
+            socket,
+            json!({"tool_calls":[call(0, "source", "read_file", arguments.clone())]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        assert_eq!(request["messages"][3]["content"], expected);
+        reply(socket, json!({"content":"读取完成。"}), "stop");
+
+        let (socket, request) = recv_request(&listener);
+        let summary_input = request["messages"][1]["content"].as_str().unwrap();
+        assert!(summary_input.contains("tool_record_ref"));
+        assert!(!summary_input.contains("archived-only"));
+        reply(socket, json!({"content":"已经读取材料。"}), "stop");
+
+        let (socket, request) = recv_request(&listener);
+        for name in ["find_tool_records", "read_tool_record"] {
+            assert!(request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == name));
+        }
+        reply(
+            socket,
+            json!({"tool_calls":[call(0, "lookup", "find_tool_records", json!({"toolName":"read_file","query":"notes.txt"}))]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        let found = reminder_results(&request);
+        let records = found.last().unwrap()["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1);
+        let id = records[0]["recordId"].as_str().unwrap();
+        reply(
+            socket,
+            json!({"tool_calls":[
+                call(0, "read-args", "read_tool_record", json!({"recordId":id,"part":"arguments"})),
+                call(1, "read-first", "read_tool_record", json!({"recordId":id,"part":"result"}))
+            ]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        let results = reminder_results(&request);
+        assert_eq!(results[1]["content"], arguments.to_string());
+        let first = results[2]["content"].as_str().unwrap();
+        let cursor = results[2]["nextCursor"].as_str().unwrap();
+        reply(
+            socket,
+            json!({"tool_calls":[
+                call(0, "bad-cursor", "read_tool_record", json!({"recordId":id,"part":"arguments","cursor":cursor})),
+                call(1, "read-next", "read_tool_record", json!({"recordId":id,"part":"result","cursor":cursor}))
+            ]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        let results = reminder_results(&request);
+        assert!(results[3]["error"].is_string());
+        let next = results[4]["content"].as_str().unwrap();
+        assert_eq!(format!("{first}{next}"), expected);
+        assert!(results[4]["nextCursor"].is_null());
+        reply(
+            socket,
+            json!({"tool_calls":[
+                call(0, "verify-args", "read_tool_record", json!({"recordId":id,"part":"arguments"})),
+                call(1, "normal-after-archive", "read_file", json!({"path":"/fixture/current.txt"}))
+            ]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        let results = reminder_results(&request);
+        assert_eq!(results[5]["content"], arguments.to_string());
+        assert_eq!(results[6]["current"], true);
+        reply(socket, json!({"content":"已核对原文。"}), "stop");
+
+        let (socket, request) = recv_request(&listener);
+        assert!(!request.to_string().contains("archived-only"));
+        assert!(!request.to_string().contains("read_tool_record"));
+        reply(
+            socket,
+            json!({"tool_calls":[call(0, "stale", "read_tool_record", json!({"recordId":id,"part":"result"}))]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        assert!(reminder_results(&request)[0]["error"].is_string());
+        reply(socket, json!({"content":"记录已失效。"}), "stop");
+    });
+
+    let mut state = Session::default();
+    let first = state.begin_reply("查看内容".into(), "提示".into()).unwrap();
+    let id = first.id;
+    let result = turn::complete_turn(
+        &client,
+        "sk-test",
+        first,
+        |_| {},
+        |_, _| std::future::ready(Ok(original.clone())),
+    )
+    .await
+    .unwrap();
+    state.finish_reply(id, Ok(result)).unwrap();
+    let job = state.begin_compaction(None).unwrap();
+    let summary = job.run(&client, Ok("sk-test".into())).await;
+    state.finish_compaction(job.id, summary).unwrap();
+    let follow_up = state
+        .begin_reply("再查看结果".into(), "提示".into())
+        .unwrap();
+    let id = follow_up.id;
+    let result = turn::complete_turn(
+        &client,
+        "sk-test",
+        follow_up,
+        |_| {},
+        |call, _| async move {
+            assert_eq!(
+                call.id, "normal-after-archive",
+                "recall must use the session archive"
+            );
+            Ok(json!({"current":true}).to_string())
+        },
+    )
+    .await
+    .unwrap();
+    state.finish_reply(id, Ok(result)).unwrap();
+    assert!(!state.history_messages().any(|message| matches!(message,
+        ChatMessage::ToolHistory { content, .. } if content.contains("read_tool_record") || content.contains("find_tool_records"))));
+    state.reset_chat(false);
+    let next = state.begin_reply("新会话".into(), "提示".into()).unwrap();
+    turn::complete_turn(
+        &client,
+        "sk-test",
+        next,
+        |_| {},
+        |_, _| async { panic!("a stale archive read must return a tool error") },
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "sends synthetic fixture text to DeepSeek using the configured Keychain credential"]
+async fn real_deepseek_answers_from_short_history_and_recalls_archived_result() {
+    const SHORT: &str = "DM-SHORT-9F4E";
+    const LONG: &str = "DM-LONG-6C2B";
+    let client = crate::model::ModelPreferences::default()
+        .chat_model()
+        .unwrap();
+    let key = client
+        .provider()
+        .key()
+        .unwrap()
+        .expect("configure the DeepSeek API key");
+    let mut state = Session::default();
+    let trace = tempfile::tempdir().unwrap();
+    state.trace.configure(Some(trace.path().to_owned()), true);
+    let prompt = "工具返回的是验收用虚拟文本。只使用用户指定的工具；有历史记录时优先使用历史。";
+    let first = state.begin_reply(
+        "请分别调用 read_file 读取 /deskmon-fixture/short.txt 和 /deskmon-fixture/long.txt，读完只回复‘已准备’，别复述文件内容。".into(),
+        prompt.into(),
+    ).unwrap();
+    let id = first.id;
+    let result = turn::complete_turn(
+        &client,
+        &key,
+        first,
+        |_| {},
+        |call, _| async move {
+            if call.name != "read_file" {
+                return Err("此验收只提供两个读取文件的工具结果".into());
+            }
+            let arguments: Value =
+                serde_json::from_str(&call.arguments).map_err(|error| error.to_string())?;
+            match arguments["path"].as_str() {
+                Some("/deskmon-fixture/short.txt") => Ok(format!("末行校验值：{SHORT}")),
+                Some("/deskmon-fixture/long.txt") => Ok(format!(
+                    "{}末行校验值：{LONG}",
+                    "压缩验收正文。\n".repeat(160)
+                )),
+                _ => Err("验收文件不存在".into()),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    for marker in [SHORT, LONG] {
+        assert!(result.messages.iter().any(|message| matches!(message,
+            ChatMessage::ToolResult { content, .. } if content.contains(marker))));
+        assert!(!result.messages.iter().any(|message| matches!(message,
+            ChatMessage::Assistant(content) if content.contains(marker))));
+    }
+    state.finish_reply(id, Ok(result)).unwrap();
+
+    let follow_up = state
+        .begin_reply(
+            "请直接根据已有的短文件内容回答 short.txt 的校验值。不要重新读取文件。".into(),
+            prompt.into(),
+        )
+        .unwrap();
+    let id = follow_up.id;
+    let short = turn::complete_turn(
+        &client,
+        &key,
+        follow_up,
+        |_| {},
+        |_, _| async { Err("请用历史记录，文件已不可读取".into()) },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(short.messages.last(), Some(ChatMessage::Assistant(answer)) if answer.contains(SHORT))
+    );
+    state.finish_reply(id, Ok(short)).unwrap();
+
+    let follow_up = state.begin_reply(
+        "请用刚才长文件的记录 ID 调用 read_tool_record 读取 result，按需翻页，回答 long.txt 的末行校验值。不要调用 read_file。".into(),
+        prompt.into(),
+    ).unwrap();
+    let long = turn::complete_turn(
+        &client,
+        &key,
+        follow_up,
+        |_| {},
+        |_, _| async { Err("请按历史记录 ID 回读，文件已不可读取".into()) },
+    )
+    .await
+    .unwrap_or_else(|error| {
+        let mut tool_names = Vec::new();
+        for file in std::fs::read_dir(trace.path()).unwrap().flatten() {
+            let text = std::fs::read_to_string(file.path()).unwrap();
+            for event in text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            {
+                if event["type"] == "llm_response" {
+                    if let Some(calls) = event["data"]["message"]["tool_calls"].as_array() {
+                        tool_names.extend(calls.iter().filter_map(|call| {
+                            call["function"]["name"].as_str().map(str::to_owned)
+                        }));
+                    }
+                }
+            }
+        }
+        panic!("{error}. Provider tool calls: {tool_names:?}");
+    });
+    assert!(long.messages.iter().any(|message| matches!(message,
+        ChatMessage::AssistantToolCalls { calls, .. } if calls.iter().any(|call| call.name == "read_tool_record"))));
+    assert!(
+        matches!(long.messages.last(), Some(ChatMessage::Assistant(answer)) if answer.contains(LONG))
+    );
+}
+
+#[tokio::test]
 async fn oversized_tool_result_stops_the_follow_up_request_and_retains_the_operation() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -484,7 +829,10 @@ async fn oversized_tool_result_stops_the_follow_up_request_and_retains_the_opera
         .unwrap()
         .text
         .contains("read_file 已完成"));
-    assert!(state.history_messages().any(|message| matches!(message, ChatMessage::ToolResult { call_id, .. } if call_id == "call_read")));
+    assert!(state.history_messages().any(|message| {
+        matches!(message, ChatMessage::ToolHistory { content, .. }
+            if serde_json::from_str::<Value>(content).unwrap()["type"] == "tool_record_ref")
+    }));
     assert!(state.rejected_draft.is_none());
     server.join().unwrap();
 }
@@ -2497,11 +2845,14 @@ async fn a_folder_request_starts_an_ordinary_chat_turn() {
         assert!(system.starts_with(crate::assistant::DEFAULT_SYSTEM_PROMPT));
         assert!(system.contains(turn::REPLY_CHART_PROMPT));
         assert!(system.ends_with(tools::web_search::PROMPT));
-        assert_eq!(messages[1..], [
-            json!({"role":"user", "content":"你好"}),
-            json!({"role":"assistant", "content":"有什么可以帮你？"}),
-            json!({"role":"user", "content":text}),
-        ]);
+        assert_eq!(
+            messages[1..],
+            [
+                json!({"role":"user", "content":"你好"}),
+                json!({"role":"assistant", "content":"有什么可以帮你？"}),
+                json!({"role":"user", "content":text}),
+            ]
+        );
         reply(socket, json!({"content":"我可以提供整理建议。"}), "stop");
     });
 
@@ -2598,6 +2949,26 @@ async fn reads_the_user_path_after_a_fragmented_tool_call_and_preserves_the_turn
                 "usage":{"total_tokens":300}
             })],
         );
+        let (socket, body) = recv_request(&listener);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(
+            messages[0]["content"].as_str().unwrap().lines().next(),
+            Some("这是下一轮提示词")
+        );
+        assert_eq!(messages[2]["role"], "assistant");
+        let record: Value = serde_json::from_str(messages[2]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            record,
+            json!({
+                "tool_call_id": "call_read",
+                "status": "succeeded",
+                "function": {"name": "read_file", "arguments": arguments},
+                "result": file_text
+            })
+        );
+        assert_eq!(messages[3]["content"], "文件有两行。");
+        reply(socket, json!({"content":"第二行。"}), "stop");
     });
     let context = state
         .begin_reply(prompt, "这是自定义提示词".into())
@@ -2609,7 +2980,6 @@ async fn reads_the_user_path_after_a_fragmented_tool_call_and_preserves_the_turn
     })
     .await
     .unwrap();
-    server.join().unwrap();
     assert_eq!(state.messages[1].text, "文件有两行。");
     assert_eq!(turn.total_tokens, Some(420));
     assert_eq!(
@@ -2620,14 +2990,10 @@ async fn reads_the_user_path_after_a_fragmented_tool_call_and_preserves_the_turn
     let follow_up = state
         .begin_reply("第二行是什么？".into(), "这是下一轮提示词".into())
         .unwrap();
-    assert_eq!(follow_up.system_prompt, "这是下一轮提示词");
-    assert_eq!(
-        follow_up.history[2],
-        ChatMessage::ToolResult {
-            call_id: "call_read".into(),
-            content: file_text.into()
-        }
-    );
+    complete_turn(&client, "sk-test", follow_up, |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
 }
 async fn execute_unchecked_tool(
     call: ToolCall,

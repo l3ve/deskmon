@@ -10,6 +10,7 @@ use super::{
         ApprovalDecision, Authorization, FileAccess, PermissionRequest, Permissions, SessionGrant,
         ToolPermissions,
     },
+    tool_history,
     tools::web_search,
     trace::{TraceContext, TraceLog},
     turn::{ModelRequests, TurnContext, TurnFailure, TurnResult},
@@ -40,6 +41,7 @@ pub(super) struct Session {
     key_status: Option<KeyStatus>,
     messages: Vec<Message>,
     history: Vec<HistoryTurn>,
+    tool_history: Arc<tool_history::Archive>,
     summary: Option<Summary>,
     context_revision: u64,
     compaction: Option<(u64, CancellationToken)>,
@@ -501,6 +503,7 @@ impl Session {
         self.document_collection_enabled = document_collection_enabled;
         self.messages.clear();
         self.history.clear();
+        std::mem::take(&mut self.tool_history).clear();
         self.summary = None;
         self.context_revision += 1;
         self.context_limit = None;
@@ -579,6 +582,7 @@ impl Session {
             text,
             system_prompt,
             history: self.history_messages().cloned().collect(),
+            tool_history: Arc::clone(&self.tool_history),
             cancel,
             user_content: None,
             user_reference: None,
@@ -637,6 +641,10 @@ impl Session {
                 .iter()
                 .map(|turn| turn.estimated_tokens)
                 .sum::<usize>()
+    }
+
+    pub(super) fn tool_history_availability(&self) -> tool_history::Availability {
+        self.tool_history.availability(self.history_messages())
     }
 
     pub(super) fn context_revision(&self) -> u64 {
@@ -1040,7 +1048,7 @@ impl Session {
                     }
                 }
                 self.history.push(HistoryTurn::new(
-                    turn.messages,
+                    tool_history::project(turn.messages, &self.tool_history),
                     turn.has_attachment_reference,
                 ));
                 self.context_revision += 1;
@@ -1051,7 +1059,7 @@ impl Session {
                 self.context_revision += 1;
                 if let Some(turn) = retained {
                     self.history.push(HistoryTurn::new(
-                        turn.messages,
+                        tool_history::project(turn.messages, &self.tool_history),
                         turn.has_attachment_reference,
                     ));
                     self.append_interrupted_status(turn.operations);
@@ -1107,7 +1115,7 @@ pub(super) fn message_bytes<'a>(messages: impl IntoIterator<Item = &'a ChatMessa
                         .saturating_add(call.name.len())
                 })
             }
-            ToolResult { content, .. } => content.len(),
+            ToolResult { content, .. } | ToolHistory { content, .. } => content.len(),
         };
         total.saturating_add(size).saturating_add(32)
     })
