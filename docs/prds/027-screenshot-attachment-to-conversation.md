@@ -1,6 +1,6 @@
 # PRD 027 · 截图标注编辑与添加到对话
 
-- **状态** 已实现。自动化验收通过，macOS 原生窗口与真实图片模型待验收。
+- **状态** 已实现，自动化验收通过，用户已确认独立回归通过。
 - **创建日期** 2026-12-17。
 - **规格 Issue** [Deskmon #64](https://github.com/l3ve/deskmon/issues/64)。
 - **关联需求** 更新 [PRD 008 区域截图标注](008-screenshot-annotation-editor.md)的标注选择、移动、单独删除和撤销规则，并补充编辑完成路径。补充 [PRD 015 对话附件](015-ai-conversation-attachments.md)的附件来源，沿用 [PRD 023 桌宠对话](023-pet-conversation.md)的会话与窗口切换规则。
