@@ -7,6 +7,7 @@ import {
   type DocumentCollectionChatState,
 } from "../documentCollectionClient";
 import { ApprovalView, type ApprovalResponse } from "./approval";
+import { ConversationArchives } from "./archives";
 import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
 import { DraftComposer } from "./composer";
 import {
@@ -78,6 +79,7 @@ class AssistantController {
     if (!this.revealTarget() && followingReply) this.scrollToReply();
   });
   private readonly memory = new AssistantMemory(this.messages, () => this.snapshot);
+  private readonly archives = new ConversationArchives();
   private readonly approval = new ApprovalView(response => this.resolveApproval(response));
   private readonly conflict = element("section", "assistant-approval");
   private readonly emptyState = element("p", "assistant-empty");
@@ -117,7 +119,7 @@ class AssistantController {
     mark.setAttribute("aria-hidden", "true");
     title.append(mark, element("h1", "", "AI 对话"));
     const headerActions = element("div", "assistant-actions");
-    headerActions.append(this.memory.selectionButton, this.memory.openButton, this.reset);
+    headerActions.append(this.memory.selectionButton, this.memory.openButton, this.archives.button, this.reset);
     header.append(title, headerActions);
 
     this.keyPrompt.append(this.keyCopy, this.openSettings);
@@ -153,7 +155,7 @@ class AssistantController {
     composerBar.append(composerHints, composerActions);
     this.composer.append(this.error, this.editor.root, composerBar);
     shell.append(header, workspace, this.composer);
-    root.append(shell, this.memory.dialog);
+    root.append(shell, this.memory.dialog, this.archives.dialog);
 
     this.composer.addEventListener("submit", (event) => {
       event.preventDefault();

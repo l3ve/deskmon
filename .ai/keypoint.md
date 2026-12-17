@@ -26,6 +26,7 @@
 - `src-tauri/src/screenshot/shortcut.rs`: 截图热键绑定事务、录入暂停/恢复和原生回调。
 - `src-tauri/src/platform/`: 通用主线程调度、快捷键注册标识、窗口前置、对话框、剪贴板基础操作和应用数据原子替换。
 - `src-tauri/src/assistant/`: `session.rs` 管会话、聊天记录和模型历史，`context.rs` 管 token 估算、85% 门槛和历史压缩，`turn.rs` 管模型与工具编排，`desktop.rs` 管窗口、命令和事件发布，`preferences.rs` 定义助手配置。
+- `src-tauri/src/assistant/persistence.rs` 管当前对话事务、截图副本、工具记录及结束后期限，`tool_history.rs` 管模型可用的归档索引与分页回读。
 - `src-tauri/src/assistant/skills/` 管本地 Skill 登记、目录验证、按轮加载和管理命令。
 - `src-tauri/src/assistant/memory/` 管个性记忆。采集、作用域与检索规则从 `policy.rs` 接入，`store/mod.rs` 拥有计分、删除、撤销与本机原子写入，`store/organization.rs` 管整理提案、作用域快照和恢复，`desktop.rs` 编排模型与管理命令。
 - `src-tauri/src/assistant/tools/bash.rs` 管 Bash 工具参数与授权声明，`platform/bash/` 管 macOS 沙箱和进程生命周期。
@@ -77,6 +78,7 @@
 - `docs/prds/023-pet-conversation.md`：桌宠对话需求，定义紧凑输入、按需展开、附件和资料集操作，以及与完整对话和统一提醒的衔接。
 - `docs/prds/024-agent-local-time-and-countdown-reminders.md`：Agent 本地时钟、并行倒计时、菜单管理与过期提示的规格。
 - `docs/prds/025-global-notifications.md`：全局通知的路由、独立置顶浮窗、主显示器五个位置、队列与投递确认的规格。
+- `docs/prds/028-ai-conversation-persistence-and-archive.md`：对话恢复、压缩原文归档、回读授权与结束后清理的需求入口。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
 - `.ai/logs/`: 按日期保存工程日志；历史日志保持原貌。
@@ -179,7 +181,7 @@
 - 模型服务接入通过 `ModelAdapter` 实现对话和截图转写，在模型配置入口注册。对话历史使用 `ChatMessage`，具体协议的消息编解码由适配器处理。
 - 普通工具沿用完整定义。网页搜索只在支持的官方模型配置下提供，拒绝或用完本轮额度后收回工具。工具调用和结果按调用 ID 成对回传。
 - 已知模型的发送门槛为预计输入达到上下文上限的 85%。容量由适配器内置。工具续发按完整容量扣除输出额度后校验。
-- 手动压缩用一份摘要替换全部模型历史，保留界面消息和草稿。已有摘要会参与再次压缩；压缩和随后的请求用 `compactionId` 关联。
+- 手动压缩先持久化本次覆盖的历史再切换摘要，保留界面消息和草稿。再次压缩只覆盖新增轮次。原文与长工具记录按当前对话和指定范围授权回读。
 - PRD 026 在本轮结束后将工具调用和结果合成一条 JSON。合并后至多 1,024 个估算 token 时直接发送，超出后把参数和结果存入会话临时文件并发送引用。分页查找和回读使用独立工具轮次额度。
 - System Prompt 在 AI 偏好设置编辑并保存到 settings.json，保存后下一轮生效。本轮发送时固定提示词供全部工具往返使用。缺失字段及恢复默认使用 `model/mod.rs` 的默认提示词。
 - 个性记忆在显式附件与 Skill 分配容量后，按存储顺序将预算内所有可用主题整组加入提示词，作用域和条件交由模型解释。自动提案仅在本轮成功后写入，记忆工具载荷退出后续历史。日志 `memoryContextBytes` 同时包含自动采集指令，验证具体词条是否注入要检查组装后的提示词，并用空历史隔离会话内回忆。

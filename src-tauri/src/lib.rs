@@ -43,7 +43,11 @@ pub fn run() {
                     )
                 })?;
             app.manage(preferences);
-            app.manage(assistant::Assistant::new(document_collection_enabled));
+            app.manage(assistant::Assistant::new(
+                app.handle(),
+                document_collection_enabled,
+            ));
+            assistant::desktop::start_archive_cleanup(app.handle().clone());
             assistant::configure_trace(app.handle(), trace_enabled);
             assistant::document_collection::desktop::initialize(app.handle())?;
             remember::desktop::initialize(app.handle());
@@ -108,6 +112,8 @@ pub fn run() {
             assistant::desktop::assistant_resolve_attachment_conflict,
             assistant::desktop::assistant_stop_reply,
             assistant::desktop::assistant_reset,
+            assistant::desktop::assistant_archives,
+            assistant::desktop::assistant_delete_archive,
             assistant::desktop::assistant_resolve_approval,
             assistant::desktop::assistant_revoke_permissions,
             assistant::desktop::assistant_session_permissions,

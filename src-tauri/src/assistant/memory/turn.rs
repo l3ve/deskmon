@@ -2,7 +2,7 @@
 use super::Source;
 use super::{policy, Draft, SavedEntry, ScopeTarget, Snapshot};
 use crate::model::ChatMessage;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -83,7 +83,7 @@ impl StageError {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::assistant) struct Feedback {
     pub(in crate::assistant) saved: Vec<SavedEntry>,

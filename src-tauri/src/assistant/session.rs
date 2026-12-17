@@ -1,7 +1,7 @@
 use super::{
     approval::{ApprovalCard, ApprovalPreview, ApprovalPreviews},
     attachment_edit::{ConflictCard, ConflictDecision, Conflicts},
-    attachments::{Attachment, DraftFailure, DraftPart, ScreenshotAttachment, Shelf},
+    attachments::{Attachment, DraftFailure, DraftPart, SavedShelf, ScreenshotAttachment, Shelf},
     context::{self, Compaction, LimitReason, Summary},
     document_collection::{self, Citation},
     execution,
@@ -10,15 +10,20 @@ use super::{
         ApprovalDecision, Authorization, FileAccess, PermissionRequest, Permissions, SessionGrant,
         ToolPermissions,
     },
+    persistence::{self, ArchiveEntry, Checkpoint, Store},
     tool_history,
     tools::web_search,
     trace::{TraceContext, TraceLog},
     turn::{ModelRequests, TurnContext, TurnFailure, TurnResult},
 };
-use crate::model::ChatMessage;
+use crate::model::{ChatMessage, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 const RECENT_MEMORY_MESSAGES: usize = 12;
@@ -41,6 +46,13 @@ pub(super) struct Session {
     key_status: Option<KeyStatus>,
     messages: Vec<Message>,
     history: Vec<HistoryTurn>,
+    covered: usize,
+    started: Option<i64>,
+    store: Option<Store>,
+    storage_error: Option<String>,
+    last_saved: Option<Vec<u8>>,
+    last_checkpoint: Option<Instant>,
+    streaming_update: bool,
     tool_history: Arc<tool_history::Archive>,
     summary: Option<Summary>,
     context_revision: u64,
@@ -88,7 +100,7 @@ pub(crate) struct DraftSelection {
     end: usize,
 }
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SharedDraft {
     revision: u64,
@@ -101,19 +113,19 @@ pub(super) struct Submission {
     pub(super) parts: Vec<DraftPart>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Message {
-    role: &'static str,
+    role: String,
     text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_id: Option<u64>,
     total_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     used_skills: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     web_searches: Vec<web_search::Display>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     document_citations: Vec<Citation>,
     completed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,6 +146,22 @@ struct Reply {
     cancel: CancellationToken,
     display_index: Option<usize>,
     draft: Vec<DraftPart>,
+    operations: Vec<RecordedOperation>,
+    attached: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct RecordedOperation {
+    id: String,
+    name: String,
+    call: Option<ToolCall>,
+    outcome: Option<RecordedOutcome>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct RecordedOutcome {
+    failed: bool,
+    result: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -143,10 +171,35 @@ struct RejectedDraft {
     parts: Vec<DraftPart>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 struct HistoryTurn {
     messages: Vec<ChatMessage>,
     has_attachment_reference: bool,
+    #[serde(skip)]
     estimated_tokens: usize,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct SavedSession {
+    messages: Vec<Message>,
+    citation_roots: Vec<Vec<Option<document_collection::CollectionRoot>>>,
+    memory_contexts: Vec<Option<String>>,
+    history: Vec<HistoryTurn>,
+    covered: usize,
+    summary: Option<Summary>,
+    attachments: SavedShelf,
+    draft: SharedDraft,
+    next_id: u64,
+    document_collection_enabled: bool,
+    replying: bool,
+    operations: Vec<RecordedOperation>,
+    reply_had_attachments: bool,
+}
+
+impl SavedSession {
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|error| format!("无法保存对话：{error}"))
+    }
 }
 
 impl HistoryTurn {
@@ -220,6 +273,147 @@ impl Session {
         }
     }
 
+    pub(super) fn open(
+        document_collection_enabled: bool,
+        directory: &Path,
+    ) -> Result<Self, String> {
+        let store = Store::open(directory)?;
+        store.clean_expired(persistence::now())?;
+        let mut session = Self::new(document_collection_enabled);
+        if let Some(current) = store.load()? {
+            let mut saved: SavedSession = serde_json::from_slice(&current.payload)
+                .map_err(|error| format!("无法恢复对话：{error}"))?;
+            if saved.covered > saved.history.len() {
+                return Err("归档轮次范围无效".into());
+            }
+            for (message, roots) in saved.messages.iter_mut().zip(saved.citation_roots) {
+                for (citation, root) in message.document_citations.iter_mut().zip(roots) {
+                    citation.root = root;
+                }
+            }
+            for (message, context) in saved.messages.iter_mut().zip(saved.memory_contexts) {
+                message.memory_context = context;
+            }
+            session.scope_id = current.id;
+            session.started = current.started;
+            session.messages = saved.messages;
+            session.history = saved
+                .history
+                .into_iter()
+                .map(|turn| HistoryTurn::new(turn.messages, turn.has_attachment_reference))
+                .collect();
+            session.covered = saved.covered;
+            session.summary = saved.summary;
+            session.draft = saved.draft;
+            session.attachments =
+                Shelf::restore(saved.attachments, |id| store.screenshot(current.id, id))?;
+            session.tool_history = Arc::new(tool_history::Archive::restore(
+                store.tool_records(current.id)?,
+            )?);
+            session
+                .tool_history
+                .add_turns(session.archive_text(0, session.covered)?);
+            session.next_id = saved.next_id;
+            session.last_saved = Some(current.payload);
+            session.document_collection_enabled = saved.document_collection_enabled;
+            if saved.replying {
+                session.restore_interrupted(saved.operations, saved.reply_had_attachments);
+            }
+        }
+        session.store = Some(store);
+        Ok(session)
+    }
+
+    pub(super) fn unavailable(document_collection_enabled: bool, error: String) -> Self {
+        Self {
+            storage_error: Some(error),
+            ..Self::new(document_collection_enabled)
+        }
+    }
+
+    fn saved(&self) -> SavedSession {
+        SavedSession {
+            messages: self.messages.clone(),
+            citation_roots: self
+                .messages
+                .iter()
+                .map(|message| {
+                    message
+                        .document_citations
+                        .iter()
+                        .map(|citation| citation.root.clone())
+                        .collect()
+                })
+                .collect(),
+            memory_contexts: self
+                .messages
+                .iter()
+                .map(|message| message.memory_context.clone())
+                .collect(),
+            history: self.history.clone(),
+            covered: self.covered,
+            summary: self.summary.clone(),
+            attachments: self.attachments.saved(),
+            draft: self.draft.clone(),
+            next_id: self.next_id,
+            replying: self.reply.is_some(),
+            operations: self
+                .reply
+                .as_ref()
+                .map(|reply| reply.operations.clone())
+                .unwrap_or_default(),
+            reply_had_attachments: self.reply.as_ref().is_some_and(|reply| reply.attached),
+            document_collection_enabled: self.document_collection_enabled,
+        }
+    }
+
+    fn persist(&mut self) -> Result<(), String> {
+        let Some(store) = &self.store else {
+            return self.storage_error.clone().map_or(Ok(()), Err);
+        };
+        let payload = self.saved().encode()?;
+        if self.last_saved.as_ref() == Some(&payload) {
+            return Ok(());
+        }
+        store.save(
+            Checkpoint {
+                id: self.scope_id,
+                started: self.started,
+                payload: &payload,
+                previous: self.last_saved.as_deref(),
+            },
+            self.attachments.screenshot_files(),
+            &self.tool_history,
+        )?;
+        self.last_saved = Some(payload);
+        self.last_checkpoint = Some(Instant::now());
+        Ok(())
+    }
+
+    pub(super) fn checkpoint(&mut self) {
+        self.storage_error = self.persist().err();
+    }
+
+    pub(super) fn storage_error(&self) -> bool {
+        self.storage_error.is_some()
+    }
+
+    pub(super) fn archive_entries(&self, now: i64) -> Result<Vec<ArchiveEntry>, String> {
+        let store = self.store.as_ref().ok_or("对话归档存储不可用")?;
+        store.clean_expired(now)?;
+        store.archives()
+    }
+
+    pub(super) fn delete_archive(&self, id: u64) -> Result<(), String> {
+        self.store.as_ref().ok_or("对话归档存储不可用")?.delete(id)
+    }
+
+    pub(super) fn clean_archives(&self, now: i64) -> Result<(), String> {
+        self.store
+            .as_ref()
+            .map_or(Ok(()), |store| store.clean_expired(now))
+    }
+
     pub(super) fn permission_snapshot(&self) -> PermissionSnapshot {
         PermissionSnapshot {
             revision: self.permissions.grants_revision(),
@@ -251,7 +445,7 @@ impl Session {
                 .map(|status| status.provider_name.clone()),
             messages: self.messages.clone(),
             reply_running: self.reply.is_some(),
-            error: self.error.clone(),
+            error: self.storage_error.clone().or_else(|| self.error.clone()),
             approval: self
                 .permissions
                 .pending()
@@ -261,7 +455,7 @@ impl Session {
             document_collection_enabled: self.document_collection_enabled,
             attachment_conflict: self.attachment_conflicts.card(),
             context_revision: self.context_revision,
-            can_compact: self.summary.is_some() || !self.history.is_empty(),
+            can_compact: self.summary.is_some() || self.covered < self.history.len(),
             compacting: self.compaction.is_some(),
             context_limit: self.context_limit,
             rejected_draft: self.rejected_draft.clone(),
@@ -365,6 +559,7 @@ impl Session {
         ) {
             self.revision += 1;
         }
+        self.checkpoint();
         Ok(self.draft.clone())
     }
 
@@ -539,6 +734,34 @@ impl Session {
         }
     }
 
+    pub(super) fn start_new_chat(
+        &mut self,
+        document_collection_enabled: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.persist()?;
+        let next = if let Some(store) = &self.store {
+            let mut ended = self.saved();
+            ended.draft = SharedDraft::default();
+            let unsent = ended.attachments.discard_unsent();
+            let payload = ended.encode()?;
+            let next = Self::new(document_collection_enabled).saved().encode()?;
+            let old = Checkpoint {
+                id: self.scope_id,
+                started: self.started,
+                payload: &payload,
+                previous: self.last_saved.as_deref(),
+            };
+            store.end(old, &next, now, unsent.into_iter())?;
+            Some(next)
+        } else {
+            None
+        };
+        self.reset_chat(document_collection_enabled);
+        self.last_saved = next;
+        Ok(())
+    }
+
     pub(super) fn reset_chat(&mut self, document_collection_enabled: bool) {
         self.cancel_reply();
         self.permissions.clear();
@@ -549,6 +772,9 @@ impl Session {
         self.document_collection_enabled = document_collection_enabled;
         self.messages.clear();
         self.history.clear();
+        self.covered = 0;
+        self.started = None;
+        self.last_saved = None;
         std::mem::take(&mut self.tool_history).clear();
         self.summary = None;
         self.context_revision += 1;
@@ -591,6 +817,7 @@ impl Session {
 
         self.next_id += 1;
         let id = self.next_id;
+        self.started.get_or_insert_with(persistence::now);
         let trace = self.trace_scope().turn(id);
         let trace = self
             .summary
@@ -599,7 +826,7 @@ impl Session {
         trace.record("turn_started", || json!({}));
         let cancel = CancellationToken::new();
         self.messages.push(Message {
-            role: "user",
+            role: "user".into(),
             text: text.clone(),
             reply_id: None,
             total_tokens: None,
@@ -618,6 +845,8 @@ impl Session {
             cancel: cancel.clone(),
             display_index: None,
             draft,
+            operations: Vec::new(),
+            attached: false,
         });
         Ok(TurnContext {
             id,
@@ -671,19 +900,33 @@ impl Session {
         self.scope_id
     }
 
-    fn history_messages(&self) -> impl Iterator<Item = &ChatMessage> {
-        self.summary
+    pub(super) fn started_at(&self) -> Option<i64> {
+        self.started
+    }
+
+    fn archive_text(&self, from: usize, to: usize) -> Result<Vec<String>, String> {
+        self.history[from..to]
             .iter()
-            .map(|summary| &summary.message)
-            .chain(self.history.iter().flat_map(|turn| &turn.messages))
+            .map(|turn| {
+                serde_json::to_string(&turn.messages)
+                    .map_err(|error| format!("无法整理归档原文：{error}"))
+            })
+            .collect()
+    }
+
+    fn history_messages(&self) -> impl Iterator<Item = &ChatMessage> {
+        self.summary.iter().map(|summary| &summary.message).chain(
+            self.history[self.covered..]
+                .iter()
+                .flat_map(|turn| &turn.messages),
+        )
     }
 
     pub(super) fn history_tokens(&self) -> usize {
         self.summary
             .as_ref()
             .map_or(0, |summary| context::message_tokens(&summary.message, 0))
-            + self
-                .history
+            + self.history[self.covered..]
                 .iter()
                 .map(|turn| turn.estimated_tokens)
                 .sum::<usize>()
@@ -701,8 +944,7 @@ impl Session {
         self.summary
             .as_ref()
             .is_some_and(|summary| summary.has_attachment_reference)
-            || self
-                .history
+            || self.history[self.covered..]
                 .iter()
                 .any(|turn| turn.has_attachment_reference)
     }
@@ -714,7 +956,7 @@ impl Session {
         if self.pending_submission.is_some() || self.reply.is_some() || self.compaction.is_some() {
             return Err("请先结束当前回复或压缩".into());
         }
-        if self.summary.is_none() && self.history.is_empty() {
+        if self.summary.is_none() && self.covered == self.history.len() {
             return Err("当前没有可压缩的历史".into());
         }
         self.next_id += 1;
@@ -748,10 +990,21 @@ impl Session {
         }
         self.compaction = None;
         let trace = self.trace_scope().compaction(id);
-        match result {
-            Ok(summary) => {
-                self.summary = Some(summary);
-                self.history.clear();
+        match result.and_then(|summary| {
+            self.archive_text(self.covered, self.history.len())
+                .map(|turns| (summary, turns))
+        }) {
+            Ok((summary, turns)) => {
+                let previous_summary = self.summary.replace(summary);
+                let previous_covered = std::mem::replace(&mut self.covered, self.history.len());
+                if let Err(error) = self.persist() {
+                    self.summary = previous_summary;
+                    self.covered = previous_covered;
+                    self.error = Some(error);
+                    trace.record("context_compaction_finished", || json!({"status":"failed"}));
+                    return Ok(());
+                }
+                self.tool_history.add_turns(turns);
                 self.context_revision += 1;
                 self.context_limit = None;
                 trace.record(
@@ -786,6 +1039,9 @@ impl Session {
     }
 
     pub(super) fn set_latest_memory_context(&mut self, context: String) {
+        if let Some(reply) = &mut self.reply {
+            reply.attached = true;
+        }
         if let Some(message) = self
             .messages
             .last_mut()
@@ -887,7 +1143,7 @@ impl Session {
         } else {
             let index = self.messages.len();
             self.messages.push(Message {
-                role: "assistant",
+                role: "assistant".into(),
                 text: text.into(),
                 reply_id: Some(id),
                 total_tokens: None,
@@ -900,6 +1156,7 @@ impl Session {
             });
             self.active_reply(id)?.display_index = Some(index);
         }
+        self.streaming_update = true;
         Ok(())
     }
 
@@ -909,6 +1166,13 @@ impl Session {
     ) -> Result<(T, Snapshot, Option<PermissionSnapshot>), String> {
         let grants_revision = self.permissions.grants_revision();
         let result = action(self)?;
+        if !std::mem::take(&mut self.streaming_update)
+            || self
+                .last_checkpoint
+                .is_none_or(|last| last.elapsed() >= Duration::from_millis(200))
+        {
+            self.checkpoint();
+        }
         self.revision += 1;
         let grants = (grants_revision != self.permissions.grants_revision())
             .then(|| self.permission_snapshot());
@@ -998,6 +1262,45 @@ impl Session {
                 .expect("reply is displayed");
             self.messages[index].web_searches.push(search);
         }
+        Ok(())
+    }
+
+    pub(super) fn record_tool_start(&mut self, turn: u64, call: &ToolCall) -> Result<(), String> {
+        self.active_reply(turn)?;
+        let reply = self.reply.as_mut().ok_or("回复已结束")?;
+        let retain = !reply.attached && !super::turn::private_tool(&call.name);
+        reply.operations.push(RecordedOperation {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            call: retain.then(|| call.clone()),
+            outcome: None,
+        });
+        Ok(())
+    }
+
+    pub(super) fn record_tool_end(
+        &mut self,
+        turn: u64,
+        id: &str,
+        result: &Result<String, String>,
+    ) -> Result<(), String> {
+        self.active_reply(turn)?;
+        let operation = self
+            .reply
+            .as_mut()
+            .and_then(|reply| {
+                reply
+                    .operations
+                    .iter_mut()
+                    .find(|operation| operation.id == id)
+            })
+            .ok_or("工具操作已结束")?;
+        operation.outcome = Some(RecordedOutcome {
+            failed: result.is_err(),
+            result: operation.call.as_ref().map(|_| match result {
+                Ok(text) | Err(text) => text.clone(),
+            }),
+        });
         Ok(())
     }
 
@@ -1111,6 +1414,9 @@ impl Session {
                     self.append_interrupted_status(turn.operations);
                 } else if display_index.is_none() {
                     self.messages.pop();
+                    if self.messages.is_empty() {
+                        self.started = None;
+                    }
                     if self.draft.parts.is_empty() {
                         let end = reply.draft.iter().map(draft_part_length).sum();
                         self.update_draft(reply.draft.clone(), DraftSelection { start: end, end });
@@ -1128,7 +1434,7 @@ impl Session {
 
     fn append_interrupted_status(&mut self, text: String) {
         self.messages.push(Message {
-            role: "assistant",
+            role: "assistant".into(),
             text,
             reply_id: None,
             total_tokens: None,
@@ -1139,6 +1445,53 @@ impl Session {
             memory_feedback: None,
             memory_context: None,
         });
+    }
+
+    fn restore_interrupted(&mut self, operations: Vec<RecordedOperation>, attached: bool) {
+        let mut history = Vec::new();
+        if let Some(user) = self.messages.iter().rfind(|message| message.role == "user") {
+            history.push(ChatMessage::User(
+                user.memory_context
+                    .clone()
+                    .unwrap_or_else(|| user.text.clone()),
+            ));
+        }
+        if let Some(last) = self
+            .messages
+            .last_mut()
+            .filter(|message| message.role == "assistant")
+        {
+            last.completed = true;
+            history.push(ChatMessage::Assistant(last.text.clone()));
+        }
+        let mut status = String::from("回复已中断。");
+        for operation in operations {
+            let state = match &operation.outcome {
+                Some(outcome) if outcome.failed => "失败",
+                Some(_) => "已完成",
+                None => "结果未确认",
+            };
+            status.push_str(&format!("\n{} {state}", operation.name));
+            if let (Some(call), Some(outcome)) = (operation.call, operation.outcome) {
+                if let Some(content) = outcome.result {
+                    history.push(ChatMessage::AssistantToolCalls {
+                        content: String::new(),
+                        calls: vec![call],
+                    });
+                    history.push(ChatMessage::ToolResult {
+                        call_id: operation.id,
+                        content,
+                        failed: outcome.failed,
+                    });
+                }
+            }
+        }
+        history.push(ChatMessage::Assistant(status.clone()));
+        self.history.push(HistoryTurn::new(
+            tool_history::project(history, &self.tool_history),
+            attached,
+        ));
+        self.append_interrupted_status(status);
     }
 }
 

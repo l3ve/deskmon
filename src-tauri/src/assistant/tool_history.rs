@@ -19,6 +19,7 @@ const INVALID_CURSOR: &str = "工具记录游标无效，需重新开始查找�
 const PAGE_DOES_NOT_FIT: &str = "本轮剩余上下文不足以返回一页工具记录";
 const FIND: &str = "find_tool_records";
 const READ: &str = "read_tool_record";
+const READ_TURN: &str = "read_archived_turn";
 pub(super) const MAX_LOOKUP_ROUNDS: u8 = 8;
 pub(super) const LOOKUP_ROUNDS_LIMIT: &str = "这轮对话的工具记录查找和回读次数已达到上限";
 const HISTORY_GUIDANCE: &str =
@@ -30,6 +31,7 @@ pub(super) enum Availability {
     None,
     Inline,
     Archived,
+    Compacted { turns: usize, tool_records: bool },
 }
 
 impl Availability {
@@ -37,14 +39,45 @@ impl Availability {
         if !matches!(self, Self::None) {
             prompt.push_str(HISTORY_GUIDANCE);
         }
-        if matches!(self, Self::Archived) {
+        if self.has_tool_records() {
             prompt.push_str(LOOKUP_GUIDANCE);
+        }
+        if let Self::Compacted { turns, .. } = self {
+            prompt.push_str(&format!("\n当前对话的第 1–{turns} 个已保留轮次有压缩原文。摘要缺少所需细节时，可按轮次调用 read_archived_turn。归档正文需用户授权，拒绝后按用户决定继续。"));
+        }
+    }
+
+    pub(super) fn has_tool_records(self) -> bool {
+        matches!(
+            self,
+            Self::Archived
+                | Self::Compacted {
+                    tool_records: true,
+                    ..
+                }
+        )
+    }
+
+    pub(super) fn offers_lookup(self, name: &str) -> bool {
+        match name {
+            FIND | READ => self.has_tool_records(),
+            READ_TURN => matches!(self, Self::Compacted { .. }),
+            _ => false,
         }
     }
 }
 
 pub(super) fn is_lookup(name: &str) -> bool {
-    matches!(name, FIND | READ)
+    matches!(name, FIND | READ | READ_TURN)
+}
+
+pub(super) fn turn_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: READ_TURN,
+        description: "经用户授权后分页读取当前对话的一条已压缩轮次。轮次从 1 开始。",
+        parameters: json!({"type":"object", "additionalProperties":false,
+            "properties":{"turn":{"type":"integer","minimum":1},"cursor":{"type":"string"}},"required":["turn"]}),
+    }
 }
 
 pub(super) fn definitions() -> [ToolDefinition; 2] {
@@ -69,9 +102,20 @@ pub(super) fn definitions() -> [ToolDefinition; 2] {
     ]
 }
 
-#[derive(Default)]
 pub(super) struct Archive {
     store: Mutex<Option<Store>>,
+    turns: Mutex<Vec<String>>,
+    turn_namespace: u64,
+}
+
+impl Default for Archive {
+    fn default() -> Self {
+        Self {
+            store: Mutex::default(),
+            turns: Mutex::default(),
+            turn_namespace: rand::random(),
+        }
+    }
 }
 
 struct Store {
@@ -138,6 +182,77 @@ struct ReadRequest {
     cursor: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnRequest {
+    turn: usize,
+    cursor: Option<String>,
+}
+
+pub(super) struct LookupAccess {
+    pub(super) key: String,
+    pub(super) description: String,
+    pub(super) continuing: bool,
+}
+
+pub(super) fn lookup_access(call: &ToolCall) -> Result<Option<LookupAccess>, String> {
+    let invalid = |_| "归档回读参数无效";
+    let access = match call.name.as_str() {
+        READ => {
+            let request: ReadRequest = serde_json::from_str(&call.arguments).map_err(invalid)?;
+            if request.record_id.len() > 128 {
+                return Err("工具记录 ID 无效".into());
+            }
+            let part = match request.part {
+                Part::Arguments => "参数",
+                Part::Result => "结果",
+            };
+            LookupAccess {
+                key: json!([READ, request.record_id, request.part]).to_string(),
+                description: format!("工具记录 {} 的{part}", request.record_id),
+                continuing: request.cursor.is_some(),
+            }
+        }
+        READ_TURN => {
+            let request: TurnRequest = serde_json::from_str(&call.arguments).map_err(invalid)?;
+            if request.turn == 0 {
+                return Err("归档轮次不存在".into());
+            }
+            LookupAccess {
+                key: json!([READ_TURN, request.turn]).to_string(),
+                description: format!("第 {} 个已归档轮次的原文", request.turn),
+                continuing: request.cursor.is_some(),
+            }
+        }
+        FIND => {
+            let request: FindRequest = serde_json::from_str(&call.arguments).map_err(invalid)?;
+            let Some(query) = request
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|query| !query.is_empty())
+            else {
+                return Ok(None);
+            };
+            if query.chars().count() > 256 {
+                return Err("查找文字过长".into());
+            }
+            let tool_name = request
+                .tool_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            LookupAccess {
+                key: json!([FIND, tool_name, query]).to_string(),
+                description: format!("在工具记录的历史参数中查找「{query}」"),
+                continuing: request.cursor.is_some(),
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(access))
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Part {
@@ -179,15 +294,76 @@ impl Cursor {
 }
 
 impl Archive {
+    pub(super) fn restore(records: Vec<Vec<u8>>) -> Result<Self, String> {
+        if records.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut file = tempfile::tempfile().map_err(|_| ARCHIVE_UNAVAILABLE)?;
+        let mut entries = Vec::new();
+        for bytes in records {
+            let record: Record = serde_json::from_slice(&bytes).map_err(|_| ARCHIVE_UNAVAILABLE)?;
+            let offset = file.stream_position().map_err(|_| ARCHIVE_UNAVAILABLE)?;
+            file.write_all(&bytes).map_err(|_| ARCHIVE_UNAVAILABLE)?;
+            entries.push(Entry {
+                reference: record.reference,
+                offset,
+                length: bytes.len() as u64,
+            });
+        }
+        Ok(Self {
+            store: Mutex::new(Some(Store {
+                file,
+                namespace: rand::random(),
+                records: entries,
+            })),
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn add_turns(&self, turns: Vec<String>) {
+        if let Ok(mut covered) = self.turns.lock() {
+            covered.extend(turns);
+        }
+    }
+
+    pub(super) fn encoded_from(&self, offset: usize) -> io::Result<Vec<Vec<u8>>> {
+        let mut archive = self
+            .store
+            .lock()
+            .map_err(|_| io::Error::other(ARCHIVE_UNAVAILABLE))?;
+        let Some(store) = archive.as_mut() else {
+            return Ok(Vec::new());
+        };
+        store
+            .records
+            .get(offset..)
+            .ok_or_else(|| io::Error::other(ARCHIVE_UNAVAILABLE))?
+            .iter()
+            .map(|entry| {
+                store.file.seek(SeekFrom::Start(entry.offset))?;
+                let mut bytes = vec![0; entry.length as usize];
+                store.file.read_exact(&mut bytes)?;
+                Ok(bytes)
+            })
+            .collect()
+    }
+
     pub(super) fn availability<'a>(
         &self,
         messages: impl IntoIterator<Item = &'a ChatMessage>,
     ) -> Availability {
-        if self.store.lock().is_ok_and(|store| {
+        let tool_records = self.store.lock().is_ok_and(|store| {
             store
                 .as_ref()
                 .is_some_and(|store| !store.records.is_empty())
-        }) {
+        });
+        let turns = self.turns.lock().map_or(0, |turns| turns.len());
+        if turns > 0 {
+            Availability::Compacted {
+                turns,
+                tool_records,
+            }
+        } else if tool_records {
             Availability::Archived
         } else if messages
             .into_iter()
@@ -203,11 +379,12 @@ impl Archive {
         if let Ok(mut store) = self.store.lock() {
             *store = None;
         }
+        if let Ok(mut turns) = self.turns.lock() {
+            turns.clear();
+        }
     }
 
     pub(super) fn execute(&self, call: ToolCall, room: usize) -> Result<String, String> {
-        let mut archive = self.store.lock().map_err(|_| ARCHIVE_UNAVAILABLE)?;
-        let store = archive.as_mut().ok_or(RECORD_NOT_FOUND)?;
         let header = context::message_tokens(
             &ChatMessage::ToolResult {
                 call_id: call.id,
@@ -217,6 +394,26 @@ impl Archive {
             0,
         );
         let budget = room.saturating_sub(header).min(PAGE_TOKEN_LIMIT);
+        if call.name == READ_TURN {
+            let request: TurnRequest =
+                serde_json::from_str(&call.arguments).map_err(|_| "归档轮次参数无效")?;
+            let turns = self.turns.lock().map_err(|_| ARCHIVE_UNAVAILABLE)?;
+            let text = turns
+                .get(request.turn.checked_sub(1).ok_or("归档轮次不存在")?)
+                .ok_or("归档轮次不存在")?;
+            let cursor = Cursor::new(self.turn_namespace, json!([READ_TURN, request.turn]));
+            return text_page(
+                text,
+                &cursor,
+                request.cursor.as_deref(),
+                budget,
+                |text, next| {
+                    json!({"turn": request.turn, "content":text, "nextCursor":next}).to_string()
+                },
+            );
+        }
+        let mut archive = self.store.lock().map_err(|_| ARCHIVE_UNAVAILABLE)?;
+        let store = archive.as_mut().ok_or(RECORD_NOT_FOUND)?;
         match call.name.as_str() {
             FIND => store.find(
                 serde_json::from_str(&call.arguments).map_err(|_| "查找工具记录的参数无效")?,
@@ -339,36 +536,53 @@ impl Store {
             self.namespace,
             json!([READ, request.record_id, request.part]),
         );
-        let start = cursor.offset(request.cursor.as_deref())?;
         let original = match request.part {
             Part::Arguments => self.field::<Arguments>(index)?.arguments,
             Part::Result => self.field::<ResultContent>(index)?.result,
         };
-        let remaining = original.get(start..).ok_or(INVALID_CURSOR)?;
-        let render = |size, next: Option<usize>| {
-            json!({"recordId":request.record_id,"part":request.part,
-                "content":&remaining[..size],"nextCursor":next.map(|next| cursor.encode(next))})
-            .to_string()
-        };
-        let upper = remaining.floor_char_boundary(remaining.len().min(budget * 3));
-        if upper == remaining.len() {
-            let complete = render(upper, None);
-            if context::text_tokens(&complete) <= budget {
-                return Ok(complete);
-            }
-        }
-        let ends: Vec<_> = remaining[..upper]
-            .char_indices()
-            .map(|(offset, ch)| offset + ch.len_utf8())
-            .collect();
-        let fitting = ends.partition_point(|&size| {
-            context::text_tokens(&render(size, Some(start + size))) <= budget
-        });
-        let end = *ends
-            .get(fitting.checked_sub(1).ok_or(PAGE_DOES_NOT_FIT)?)
-            .expect("partition point selects an existing character boundary");
-        Ok(render(end, Some(start + end)))
+        text_page(
+            &original,
+            &cursor,
+            request.cursor.as_deref(),
+            budget,
+            |text, next| {
+                json!({"recordId":request.record_id,"part":request.part,
+                "content":text,"nextCursor":next})
+                .to_string()
+            },
+        )
     }
+}
+
+fn text_page(
+    original: &str,
+    cursor: &Cursor,
+    position: Option<&str>,
+    budget: usize,
+    response: impl Fn(&str, Option<String>) -> String,
+) -> Result<String, String> {
+    let start = cursor.offset(position)?;
+    let remaining = original.get(start..).ok_or(INVALID_CURSOR)?;
+    let render = |size, next: Option<usize>| {
+        response(&remaining[..size], next.map(|next| cursor.encode(next)))
+    };
+    let upper = remaining.floor_char_boundary(remaining.len().min(budget * 3));
+    if upper == remaining.len() {
+        let complete = render(upper, None);
+        if context::text_tokens(&complete) <= budget {
+            return Ok(complete);
+        }
+    }
+    let ends: Vec<_> = remaining[..upper]
+        .char_indices()
+        .map(|(offset, ch)| offset + ch.len_utf8())
+        .collect();
+    let fitting = ends
+        .partition_point(|&size| context::text_tokens(&render(size, Some(start + size))) <= budget);
+    let end = *ends
+        .get(fitting.checked_sub(1).ok_or(PAGE_DOES_NOT_FIT)?)
+        .expect("partition point selects an existing character boundary");
+    Ok(render(end, Some(start + end)))
 }
 
 fn within_budget(content: String, budget: usize) -> Result<String, String> {

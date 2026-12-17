@@ -13,12 +13,268 @@ use std::{
 };
 use tools::CANCELLED;
 
+#[test]
+fn reopening_a_conversation_recovers_the_draft_and_marks_a_reply_interrupted() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("conversations");
+    let mut session = Session::open(true, &path).unwrap();
+    session.set_presentation(Presentation::Full, None);
+    let draft = vec![DraftPart::Text {
+        text: "续写草稿".into(),
+    }];
+    let reply = session
+        .update(|session| session.begin_reply("一个问题".into(), "提示".into()))
+        .unwrap()
+        .0;
+    session
+        .update(|session| session.append_reply(reply.id, "回答的前半段"))
+        .unwrap();
+    let completed = ToolCall {
+        id: "completed".into(),
+        name: "read_file".into(),
+        arguments: "{}".into(),
+    };
+    let pending = ToolCall {
+        id: "pending".into(),
+        name: "edit_file".into(),
+        arguments: "{}".into(),
+    };
+    session
+        .update(|session| session.record_tool_start(reply.id, &completed))
+        .unwrap();
+    session
+        .update(|session| {
+            session.record_tool_end(reply.id, &completed.id, &Ok("之前读取的内容".into()))
+        })
+        .unwrap();
+    session
+        .update(|session| session.record_tool_start(reply.id, &pending))
+        .unwrap();
+    session
+        .save_draft(
+            Presentation::Full,
+            session.scope_id(),
+            session.presentation_revision(),
+            0,
+            draft,
+            DraftSelection::default(),
+        )
+        .unwrap();
+    drop(session);
+
+    let reopened = Session::open(false, &path).unwrap();
+    let snapshot = serde_json::to_value(reopened.snapshot()).unwrap();
+    assert_eq!(snapshot["draft"]["parts"][0]["text"], "续写草稿");
+    assert_eq!(snapshot["messages"][0]["text"], "一个问题");
+    assert_eq!(snapshot["messages"][1]["text"], "回答的前半段");
+    assert_eq!(
+        snapshot["messages"][2]["text"],
+        "回复已中断。\nread_file 已完成\nedit_file 结果未确认"
+    );
+    assert!(reopened.history_messages().any(|message| matches!(message, ChatMessage::ToolHistory { content, .. } if content.contains("之前读取的内容"))));
+    assert_eq!(snapshot["replyRunning"], false);
+    assert_eq!(snapshot["documentCollectionEnabled"], true);
+}
+
+#[test]
+fn only_ended_conversations_expire_three_calendar_months_after_switching() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::open(false, directory.path()).unwrap();
+    let end = chrono::DateTime::parse_from_rfc3339("2026-01-31T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let expiry = chrono::DateTime::parse_from_rfc3339("2026-04-30T00:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    add_completed_turn(&mut session, "以前的问题", "以前的回答");
+    assert!(session.archive_entries(expiry).unwrap().is_empty());
+    session.start_new_chat(false, end).unwrap();
+    let archives = serde_json::to_value(session.archive_entries(expiry - 1).unwrap()).unwrap();
+    assert_eq!(archives[0]["endedAt"], end);
+    assert!(session.archive_entries(expiry).unwrap().is_empty());
+    assert!(session.snapshot().messages.is_empty());
+}
+
+#[test]
+fn failed_archive_checkpoint_keeps_the_original_model_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::open(false, directory.path()).unwrap();
+    add_completed_turn(&mut session, "用户约定的原文", "确认原约定");
+    session.checkpoint();
+    let failure =
+        rusqlite::Connection::open(directory.path().join("conversations.sqlite3")).unwrap();
+    failure.execute_batch("CREATE TRIGGER reject_save BEFORE UPDATE ON conversation BEGIN SELECT RAISE(ABORT, 'fixture checkpoint failure'); END;").unwrap();
+    let job = session.begin_compaction(None).unwrap();
+    session
+        .finish_compaction(
+            job.id,
+            Ok(Summary {
+                id: job.id,
+                message: ChatMessage::Assistant("摘要".into()),
+                has_attachment_reference: false,
+            }),
+        )
+        .unwrap();
+    assert!(session.snapshot().error.is_some());
+    assert_eq!(
+        session.history_messages().next(),
+        Some(&ChatMessage::User("用户约定的原文".into()))
+    );
+    drop(session);
+    let restored = Session::open(false, directory.path()).unwrap();
+    assert_eq!(
+        restored.history_messages().next(),
+        Some(&ChatMessage::User("用户约定的原文".into()))
+    );
+}
+
+#[tokio::test]
+async fn archive_originals_reach_the_model_only_after_the_user_approves() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::open(false, directory.path()).unwrap();
+    add_completed_turn(&mut session, "ARCHIVED-ORIGINAL", "旧回复");
+    let job = session.begin_compaction(None).unwrap();
+    session
+        .finish_compaction(
+            job.id,
+            Ok(Summary {
+                id: job.id,
+                message: ChatMessage::Assistant("任务摘要".into()),
+                has_attachment_reference: false,
+            }),
+        )
+        .unwrap();
+    drop(session);
+    let mut session = Session::open(false, directory.path()).unwrap();
+    session.set_presentation(Presentation::Full, None);
+    let session = Mutex::new(session);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        for allowed in [false, true] {
+            let (socket, request) = recv_request(&listener);
+            assert!(!request.to_string().contains("ARCHIVED-ORIGINAL"));
+            assert!(request.to_string().contains("read_archived_turn"));
+            reply(
+                socket,
+                json!({"tool_calls":[{"index":0,"id":"lookup", "type":"function", "function":{"name":"read_archived_turn","arguments":"{\"turn\":1}"}}]}),
+                "tool_calls",
+            );
+            let (socket, request) = recv_request(&listener);
+            let results = reminder_results(&request);
+            assert_eq!(request.to_string().contains("ARCHIVED-ORIGINAL"), allowed);
+            assert_eq!(results[0]["error"].is_string(), !allowed);
+            reply(socket, json!({"content":"已完成。"}), "stop");
+        }
+    });
+    for allowed in [false, true] {
+        let context = session
+            .lock()
+            .unwrap()
+            .begin_reply("核对约定".into(), "提示".into())
+            .unwrap();
+        let turn = context.id;
+        let result = turn::complete_turn(
+            &client,
+            "sk-test",
+            context,
+            |_| {},
+            |call, _| {
+                let scope = tool_history::lookup_access(&call).unwrap().unwrap();
+                let mut session = session.lock().unwrap();
+                let mut policy = ToolPermissions::default();
+                policy.default_level = permissions::PermissionLevel::Full;
+                let authorization = session
+                    .authorize_tool(
+                        turn,
+                        PermissionRequest {
+                            invocation_id: call.id,
+                            tool_name: call.name,
+                            requirement: permissions::PermissionRequirement::ConversationArchive(
+                                scope.key,
+                            ),
+                        },
+                        &policy,
+                    )
+                    .unwrap();
+                let card = session.snapshot().approval.unwrap();
+                let revision = session.presentation_revision();
+                let decision = if allowed {
+                    ApprovalDecision::Once
+                } else {
+                    ApprovalDecision::Deny
+                };
+                session
+                    .resolve_approval_from(Presentation::Full, revision, card.id, decision, None)
+                    .unwrap();
+                async move {
+                    if authorization.decision.unwrap().await.unwrap() {
+                        Ok(String::new())
+                    } else {
+                        Err("用户拒绝了这次归档回读".into())
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        session
+            .lock()
+            .unwrap()
+            .finish_reply(turn, Ok(result))
+            .unwrap();
+    }
+    server.join().unwrap();
+}
+
 fn screenshot_png() -> Vec<u8> {
     let mut bytes = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(16, 16)
         .write_to(&mut bytes, image::ImageFormat::Png)
         .unwrap();
     bytes.into_inner()
+}
+
+#[test]
+fn a_screenshot_draft_survives_restart_and_deleting_the_archive_leaves_the_source_file() {
+    let data = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let source = files.path().join("source.txt");
+    std::fs::write(&source, "源文件").unwrap();
+    let png = screenshot_png();
+    let mut session = Session::open(false, data.path()).unwrap();
+    session
+        .update(|session| {
+            session.attachments.add(vec![source.clone()], true);
+            let screenshot = ScreenshotAttachment::prepare(files.path(), &png, true)?;
+            session.open_screenshot_draft(session.scope_id(), screenshot, || Ok(()))
+        })
+        .unwrap();
+    drop(session);
+
+    let mut session = Session::open(false, data.path()).unwrap();
+    let snapshot = serde_json::to_value(session.snapshot()).unwrap();
+    let id = snapshot["draft"]["parts"][0]["id"].as_u64().unwrap();
+    let (_, path) = session
+        .attachments
+        .screenshot_files()
+        .find(|(asset, _)| *asset == id)
+        .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), png);
+    add_completed_turn(&mut session, "关于这张截图的问题", "回答");
+    let now = persistence::now();
+    session.start_new_chat(false, now).unwrap();
+    let archive = serde_json::to_value(session.archive_entries(now).unwrap()).unwrap();
+    session
+        .delete_archive(archive[0]["id"].as_u64().unwrap())
+        .unwrap();
+    assert!(session.archive_entries(now).unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(source).unwrap(), "源文件");
 }
 
 #[test]
@@ -728,6 +984,7 @@ async fn tool_history_uses_the_serialized_record_to_split_mixed_results_at_the_l
 
 #[tokio::test]
 async fn archived_tool_history_can_be_found_after_compaction_and_expires_on_reset() {
+    let directory = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let client = ChatClient::for_test(format!(
@@ -831,7 +1088,7 @@ async fn archived_tool_history_can_be_found_after_compaction_and_expires_on_rese
         reply(socket, json!({"content":"记录已失效。"}), "stop");
     });
 
-    let mut state = Session::default();
+    let mut state = Session::open(false, directory.path()).unwrap();
     let first = state.begin_reply("查看内容".into(), "提示".into()).unwrap();
     let id = first.id;
     let result = turn::complete_turn(
@@ -847,6 +1104,8 @@ async fn archived_tool_history_can_be_found_after_compaction_and_expires_on_rese
     let job = state.begin_compaction(None).unwrap();
     let summary = job.run(&client, Ok("sk-test".into())).await;
     state.finish_compaction(job.id, summary).unwrap();
+    drop(state);
+    let mut state = Session::open(false, directory.path()).unwrap();
     let follow_up = state
         .begin_reply("再查看结果".into(), "提示".into())
         .unwrap();
@@ -857,6 +1116,9 @@ async fn archived_tool_history_can_be_found_after_compaction_and_expires_on_rese
         follow_up,
         |_| {},
         |call, _| async move {
+            if tool_history::is_lookup(&call.name) {
+                return Ok(String::new());
+            }
             assert_eq!(
                 call.id, "normal-after-archive",
                 "recall must use the session archive"
@@ -869,7 +1131,7 @@ async fn archived_tool_history_can_be_found_after_compaction_and_expires_on_rese
     state.finish_reply(id, Ok(result)).unwrap();
     assert!(!state.history_messages().any(|message| matches!(message,
         ChatMessage::ToolHistory { content, .. } if content.contains("read_tool_record") || content.contains("find_tool_records"))));
-    state.reset_chat(false);
+    state.start_new_chat(false, persistence::now()).unwrap();
     let next = state.begin_reply("新会话".into(), "提示".into()).unwrap();
     turn::complete_turn(
         &client,
@@ -966,7 +1228,13 @@ async fn real_deepseek_answers_from_short_history_and_recalls_archived_result() 
         &key,
         follow_up,
         |_| {},
-        |_, _| async { Err("请按历史记录 ID 回读，文件已不可读取".into()) },
+        |call, _| async move {
+            if tool_history::is_lookup(&call.name) {
+                Ok(String::new())
+            } else {
+                Err("请按历史记录 ID 回读，文件已不可读取".into())
+            }
+        },
     )
     .await
     .unwrap_or_else(|error| {

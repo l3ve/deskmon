@@ -82,7 +82,7 @@ export interface DraftCheck {
 export interface ApprovalCard {
   id: number;
   toolName: string;
-  kind: "fileRead" | "fileEdit" | "directoryRead" | "bash" | "webSearch";
+  kind: "fileRead" | "fileEdit" | "directoryRead" | "bash" | "webSearch" | "conversationArchive";
   path: string;
   oldText: string | null;
   newText: string | null;
@@ -90,6 +90,7 @@ export interface ApprovalCard {
   directories: string[];
   bash?: BashApproval;
   webSearch?: { query: string; provider: string };
+  archive?: { startedAt: number | null; description: string };
 }
 
 export interface BashApproval {

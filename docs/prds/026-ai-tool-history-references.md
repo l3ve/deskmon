@@ -4,6 +4,7 @@
 - **创建日期** 2026-12-16。
 - **规格 Issue** [Deskmon #62](https://github.com/l3ve/deskmon/issues/62)。
 - **关联需求** 补充 [PRD 018 上下文预算与压缩](018-ai-context-compaction.md)中工具历史的组装规则。沿用 [PRD 013 文件工具权限](013-ai-file-tool-permissions.md)和 [PRD 015 对话附件](015-ai-conversation-attachments.md)的授权及跨轮保留范围。
+- **后续覆盖** 工具记录随对话归档保存，回读归档前须逐次审批。本文的临时文件示例描述查询时使用的记录格式。 [PRD 028](028-ai-conversation-persistence-and-archive.md)
 
 ## 一次工具调用怎么进入历史
 
@@ -87,7 +88,7 @@
 }
 ```
 
-`arguments` 和 `result` 分别保存原参数字符串和原工具结果字符串。即使内容本身是 JSON，两个字段也使用字符串。索引只保存记录定位和筛选所需的元数据，参数与结果各存一份。记录和索引仅供当前会话使用，新建对话或退出应用时清理。
+`arguments` 和 `result` 分别保存原参数字符串和原工具结果字符串。即使内容本身是 JSON，两个字段也使用字符串。索引只保存记录定位和筛选所需的元数据。当前对话的持久化记录在重启后用于恢复索引，结束的对话工具记录随归档到期或手动删除。 [PRD 028](028-ai-conversation-persistence-and-archive.md)
 
 ## 计量与写入
 
@@ -104,7 +105,7 @@
 | `find_tool_records` | `toolName?: string`、`query?: string`、`cursor?: string`。至少提供工具名或查询词之一。 | `{ records: ToolRecordRef[], nextCursor: string \| null }`。`ToolRecordRef` 为上面的引用对象。 |
 | `read_tool_record` | `recordId: string`、`part: "arguments" \| "result"`、`cursor?: string`。 | `{ recordId: string, part: "arguments" \| "result", content: string, nextCursor: string \| null }`。`content` 为所选字段的一段原文。 |
 
-- 查找按 `toolName` 精确匹配工具名，按 `query` 在已有的 `arguments` 中匹配子串。两项均提供时，先按工具名筛选，再匹配参数。文件路径、查询词等沿用原工具参数的内容。找到多条记录时分页返回引用，参数和结果原文通过 `read_tool_record` 按 `recordId` 读取。
+- 查找按 `toolName` 精确匹配工具名，按 `query` 在已有的 `arguments` 中匹配子串。两项均提供时，先按工具名筛选，再匹配参数。关键词查找会读取历史参数，因此与 `read_tool_record` 一样须先取得用户授权。找到多条记录时分页返回引用，参数和结果原文通过 `read_tool_record` 按 `recordId` 读取。 [PRD 028](028-ai-conversation-persistence-and-archive.md)
 - 两种结果均走现有工具结果消息。首请求省略 `cursor`。`nextCursor` 为 `null` 表示到末页，否则用同一会话、同一查询或记录字段及返回的游标继续。按可用上下文预算分页，每页至多 1,024 个估算 token，分页后的原文可以按顺序拼回完整字段。
 - 一轮对话内，查找和回读最多占用 8 个工具轮次，普通工具的轮次额度独立计数。
 - 读取的是当时的记录快照。需要当前文件正文时，仍通过原文件读取工具和相应授权。无效 ID、失效游标或记录读不到时，返回现有的 `{ "error": "…" }` 工具错误结构。
@@ -124,5 +125,5 @@
 | 分别回读参数和结果 | 两个字段可以独立读取。分页原文拼接后与保存的字段相同，覆盖中文、换行与转义字符。 |
 | 不同工具与相同参数 | 文件工具和其他符合归档条件的工具使用同一格式。用原参数中的路径或查询词找到引用。两次相同调用可分别按各自的 ID 读回对应结果。 |
 | 手动压缩 | 压缩请求使用精简后的历史。摘要省略某条记录 ID 后，仍可按工具名或原参数中的文字查找并回读。 |
-| 会话隔离和归档失败 | 新建对话或退出后旧记录不可回读。归档失败时原历史可用。现行规则排除的工具内容未被写入临时文件或回读日志。 |
+| 会话隔离和归档失败 | 重启可恢复当前对话的工具记录，Agent 回读范围限于当前对话。归档失败时原历史可用。归档遵循现有跨轮保留和日志脱敏规则。 |
 | 请求预算 | 草稿预检、发送校验和手动压缩都以实际进入请求的工具历史形态计量。 |
