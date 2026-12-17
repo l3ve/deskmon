@@ -149,6 +149,8 @@ pub fn run() {
             screenshot::desktop::capture_screenshot_selection,
             screenshot::desktop::extract_screenshot_text,
             screenshot::desktop::save_screenshot_png,
+            screenshot::desktop::screenshot_attachment_scope,
+            screenshot::desktop::add_screenshot_to_conversation,
             screenshot::desktop::repair_screenshot_directory,
             screenshot::desktop::cancel_screenshot_task,
             menus::show_pet_menu,
@@ -166,6 +168,7 @@ pub fn run() {
         .expect("error while building tauri application");
     app.run(|app, event| {
         if matches!(event, tauri::RunEvent::Exit) {
+            assistant::desktop::release_session_attachments(app);
             notifications::finish(app);
         }
     });

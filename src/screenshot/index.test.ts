@@ -207,6 +207,7 @@ it("用选中框删除较早的标注，撤销恢复层级，保存只合成编�
   context.fillText.mockClear();
   button("保存截图").click();
   await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("save_screenshot_png", {
+    captureId: "fixture",
     pngBase64: "Zml4dHVyZQ==",
   }));
   expect(context.rect).toHaveBeenCalledWith(20, 20, 130, 80);
@@ -242,4 +243,48 @@ it("选中框靠近上方工具栏时，删除按钮仍在工具栏外", async (
     expect(toolbar.getBoundingClientRect().bottom).toBeLessThan(100);
     expect(remove.getBoundingClientRect().top).toBeGreaterThanOrEqual(toolbar.getBoundingClientRect().bottom);
   });
+});
+
+it("把当前标注合成到会话附件，交接失败后保留画面并允许重试", async () => {
+  const { root, canvas, contexts, button, point } = await openEditor();
+  let fail: ((error: string) => void) | undefined;
+  invokeMock.mockImplementation((command) => {
+    if (command === "screenshot_attachment_scope") return Promise.resolve(7 as never);
+    if (command === "add_screenshot_to_conversation" && !fail) {
+      return new Promise((_, reject) => { fail = reject; });
+    }
+    return Promise.resolve(undefined as never);
+  });
+  button("文字").click();
+  point("pointerdown", 20, 120);
+  root.querySelector("textarea")!.value = "看这里";
+  let exported: HTMLCanvasElement | undefined;
+  vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(function (this: HTMLCanvasElement, callback) {
+    exported = this;
+    callback(new Blob(["fixture"], { type: "image/png" }));
+  });
+
+  const add = button("添加到对话");
+  add.click();
+  await vi.waitFor(() => expect(fail).toBeTypeOf("function"));
+  expect(add.disabled).toBe(true);
+  expect(button("保存截图").disabled).toBe(true);
+  expect(button("AI 文字提取").disabled).toBe(true);
+  add.click();
+  expect(invokeMock.mock.calls.filter(([command]) => command === "add_screenshot_to_conversation")).toHaveLength(1);
+  expect(contexts.get(canvas)?.fillText).toHaveBeenCalledWith("看这里", 20, 120);
+  expect(contexts.get(exported!)?.drawImage.mock.calls).toEqual([
+    [root.querySelector(".screenshot-frozen-image"), 0, 0, 640, 440],
+    [canvas, 0, 0],
+  ]);
+
+  fail!("当前对话模型不支持图片");
+  await vi.waitFor(() => expect(add.disabled).toBe(false));
+  expect(root.textContent).toContain("当前对话模型不支持图片");
+  expect(root.querySelector(".screenshot-editor")?.hasAttribute("hidden")).toBe(false);
+  add.click();
+  await vi.waitFor(() => expect(invokeMock).toHaveBeenLastCalledWith("add_screenshot_to_conversation", {
+    captureId: "fixture", scopeId: 7, pngBase64: "Zml4dHVyZQ==",
+  }));
+  expect(invokeMock.mock.calls.filter(([command]) => command === "add_screenshot_to_conversation")).toHaveLength(2);
 });

@@ -3,6 +3,7 @@ use super::{
     ScreenshotCoordinator,
 };
 use crate::{
+    assistant,
     notifications::{self, Source, Tone},
     platform,
     settings::{model_preferences, window::WINDOW as SETTINGS_WINDOW, PreferencesState},
@@ -285,7 +286,7 @@ fn close_screenshot_windows(app: &AppHandle) {
     }
 }
 
-fn finish_screenshot_task(app: &AppHandle, coordinator: &ScreenshotCoordinator) {
+pub(crate) fn finish_screenshot_task(app: &AppHandle, coordinator: &ScreenshotCoordinator) {
     coordinator.finish();
     close_screenshot_windows(app);
     notifications::finish_screenshot(app);
@@ -405,7 +406,7 @@ pub(crate) async fn extract_screenshot_text(
 ) -> Result<(), String> {
     let app = window.app_handle().clone();
     let coordinator = state.screenshot.clone();
-    let recognition = coordinator.begin_recognition(window.label(), &capture_id)?;
+    let recognition = coordinator.begin_operation(window.label(), &capture_id)?;
     if app.get_webview_window(window.label()).is_none() {
         return Err("截图选区已失效".into());
     }
@@ -455,17 +456,21 @@ fn copy_recognized_text(text: &str) -> Result<(), String> {
 
 #[tauri::command]
 pub(crate) async fn save_screenshot_png(
-    app: AppHandle,
+    window: WebviewWindow,
     state: tauri::State<'_, ScreenshotDesktop>,
+    capture_id: String,
     png_base64: String,
 ) -> Result<ScreenshotSavePayload, ScreenshotSaveError> {
-    let coordinator = state.screenshot.clone();
-    let captured_at = coordinator
-        .captured_at()
-        .ok_or_else(|| ScreenshotSaveError {
-            message: "截图编辑会话已失效".into(),
-            directory_unavailable: false,
-        })?;
+    let app = window.app_handle().clone();
+    let capture_error = |message: String| ScreenshotSaveError {
+        message,
+        directory_unavailable: false,
+    };
+    let operation = state
+        .screenshot
+        .begin_operation(window.label(), &capture_id)
+        .map_err(capture_error)?;
+    let captured_at = operation.capture.captured_at.clone();
     let settings =
         app.state::<PreferencesState>()
             .screenshot()
@@ -506,15 +511,60 @@ pub(crate) async fn save_screenshot_png(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "PNG 图片".into());
-    finish_screenshot_task(&app, &coordinator);
-    let _ = notifications::dispatch(
-        &app,
-        Source::Screenshot,
-        Some("截图已保存".into()),
-        filename.clone(),
-        Tone::Normal,
+    platform::on_main_thread(app, move |app| {
+        operation.commit(|| Ok(())).map_err(capture_error)?;
+        finish_screenshot_task(&app, operation.coordinator());
+        let _ = notifications::dispatch(
+            &app,
+            Source::Screenshot,
+            Some("截图已保存".into()),
+            filename.clone(),
+            Tone::Normal,
+        );
+        Ok(ScreenshotSavePayload { filename })
+    })
+    .await
+    .map_err(capture_error)?
+}
+
+#[tauri::command]
+pub(crate) fn screenshot_attachment_scope(
+    window: WebviewWindow,
+    state: tauri::State<'_, ScreenshotDesktop>,
+    capture_id: String,
+) -> Result<u64, String> {
+    state
+        .screenshot
+        .validate_capture(window.label(), &capture_id)?;
+    assistant::desktop::screenshot_attachment_scope(window.app_handle())
+}
+
+#[tauri::command]
+pub(crate) async fn add_screenshot_to_conversation(
+    window: WebviewWindow,
+    state: tauri::State<'_, ScreenshotDesktop>,
+    capture_id: String,
+    scope_id: u64,
+    png_base64: String,
+) -> Result<(), String> {
+    let operation = state
+        .screenshot
+        .begin_operation(window.label(), &capture_id)?;
+    let dimensions = (
+        operation.capture.pixel_width,
+        operation.capture.pixel_height,
     );
-    Ok(ScreenshotSavePayload { filename })
+    let png = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let png = super::decode_png_base64(&png_base64)?;
+        if super::png_dimensions(&png)? != dimensions {
+            return Err("截图尺寸已变化，请重新截图".into());
+        }
+        Ok(png)
+    })
+    .await
+    .map_err(|_| "无法生成截图附件")??;
+    assistant::desktop::open_screenshot_attachment(window.app_handle(), scope_id, operation, png)
+        .await
 }
 
 #[tauri::command]

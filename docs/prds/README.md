@@ -27,7 +27,7 @@
 | [024](024-agent-local-time-and-countdown-reminders.md) | Agent 本地时间与倒计时提醒 | 已实现，部分 macOS 实机验收完成 | 替换 011 的单次倒计时，细化 023 的输入条旁到点和过期提示 |
 | [025](025-global-notifications.md) | 全局通知 | 已实现并覆盖安装，部分 macOS 实机验收完成。菜单栏「消息」原生交互待验收 | 定义独立置顶浮窗的通知路由、呈现与投递，以及倒计时通知和待处理请求的回看规则 |
 | [026](026-ai-tool-history-references.md) | AI 对话工具历史引用与回读 | 后端已实现，模拟模型集成测试与真实 DeepSeek 验收通过 | 补充 018，长工具消息按会话归档并按 ID 回读 |
-| [027](027-screenshot-attachment-to-conversation.md) | 截图标注编辑与添加到对话 | 标注编辑已实现，添加到对话待实现 | 补充 008 和 015，支持移动、单独删除标注及将截图添加到当前草稿 |
+| [027](027-screenshot-attachment-to-conversation.md) | 截图标注编辑与添加到对话 | 已实现 | 补充 008 和 015，支持移动、单独删除标注及将截图添加到当前草稿 |
 
 ## 历史方案与被覆盖部分
 

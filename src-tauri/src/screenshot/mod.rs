@@ -45,7 +45,20 @@ struct ScreenshotTaskState {
     active: bool,
     owner_label: Option<String>,
     capture: Option<Arc<CapturedPng>>,
-    recognition: Option<CancellationToken>,
+    operation: Option<CancellationToken>,
+}
+
+impl ScreenshotTaskState {
+    fn capture_for(&self, label: &str, capture_id: &str) -> Result<&Arc<CapturedPng>, String> {
+        self.capture
+            .as_ref()
+            .filter(|capture| {
+                self.active
+                    && self.owner_label.as_deref() == Some(label)
+                    && capture.id == capture_id
+            })
+            .ok_or_else(|| "截图选区已失效".into())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -113,7 +126,8 @@ impl ScreenshotCoordinator {
         Ok(())
     }
 
-    pub(crate) fn captured_at(&self) -> Option<String> {
+    #[cfg(test)]
+    fn captured_at(&self) -> Option<String> {
         self.state
             .lock()
             .ok()
@@ -126,28 +140,24 @@ impl ScreenshotCoordinator {
             })
     }
 
-    pub(crate) fn begin_recognition(
+    pub(crate) fn validate_capture(&self, label: &str, capture_id: &str) -> Result<(), String> {
+        let state = self.state.lock().map_err(|_| "无法读取截图会话")?;
+        state.capture_for(label, capture_id).map(|_| ())
+    }
+
+    pub(crate) fn begin_operation(
         &self,
         label: &str,
         capture_id: &str,
-    ) -> Result<ScreenshotRecognition, String> {
+    ) -> Result<ScreenshotOperation, String> {
         let mut state = self.state.lock().map_err(|_| "无法读取截图会话")?;
-        let capture = state
-            .capture
-            .as_ref()
-            .filter(|capture| {
-                state.active
-                    && state.owner_label.as_deref() == Some(label)
-                    && capture.id == capture_id
-            })
-            .cloned()
-            .ok_or("截图选区已失效")?;
-        if state.recognition.is_some() {
-            return Err("正在提取截图文字".into());
+        let capture = Arc::clone(state.capture_for(label, capture_id)?);
+        if state.operation.is_some() {
+            return Err("截图正在处理中，请稍后重试".into());
         }
         let cancel = CancellationToken::new();
-        state.recognition = Some(cancel.clone());
-        Ok(ScreenshotRecognition {
+        state.operation = Some(cancel.clone());
+        Ok(ScreenshotOperation {
             coordinator: self.clone(),
             capture,
             cancel,
@@ -155,10 +165,10 @@ impl ScreenshotCoordinator {
     }
 
     #[cfg(test)]
-    fn is_recognizing_owner(&self, label: &str) -> bool {
+    fn is_processing_for(&self, label: &str) -> bool {
         self.state
             .lock()
-            .map(|state| state.recognition.is_some() && state.owner_label.as_deref() == Some(label))
+            .map(|state| state.operation.is_some() && state.owner_label.as_deref() == Some(label))
             .unwrap_or(false)
     }
 
@@ -168,7 +178,7 @@ impl ScreenshotCoordinator {
 
     pub(crate) fn finish(&self) {
         if let Ok(mut state) = self.state.lock() {
-            if let Some(cancel) = state.recognition.take() {
+            if let Some(cancel) = state.operation.take() {
                 cancel.cancel();
             }
             *state = ScreenshotTaskState::default();
@@ -176,18 +186,18 @@ impl ScreenshotCoordinator {
     }
 }
 
-pub(crate) struct ScreenshotRecognition {
+pub(crate) struct ScreenshotOperation {
     coordinator: ScreenshotCoordinator,
     pub(crate) capture: Arc<CapturedPng>,
     cancel: CancellationToken,
 }
 
-impl ScreenshotRecognition {
+impl ScreenshotOperation {
     pub(crate) fn cancellation(&self) -> &CancellationToken {
         &self.cancel
     }
 
-    pub(crate) fn commit(&self, copy: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    pub(crate) fn commit(&self, action: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         let _state = self
             .coordinator
             .state
@@ -196,15 +206,19 @@ impl ScreenshotRecognition {
         if self.cancel.is_cancelled() {
             return Err("截图选区已失效".into());
         }
-        copy()
+        action()
+    }
+
+    pub(crate) fn coordinator(&self) -> &ScreenshotCoordinator {
+        &self.coordinator
     }
 }
 
-impl Drop for ScreenshotRecognition {
+impl Drop for ScreenshotOperation {
     fn drop(&mut self) {
         if let Ok(mut state) = self.coordinator.state.lock() {
             if !self.cancel.is_cancelled() {
-                state.recognition = None;
+                state.operation = None;
             }
         }
     }
@@ -510,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_recognition_cannot_copy_into_a_new_selection_with_the_same_window_label() {
+    fn cancelled_operation_cannot_commit_into_a_new_selection_with_the_same_window_label() {
         let coordinator = ScreenshotCoordinator::default();
         let label = "screenshot-0";
         let begin = |id: &str| {
@@ -530,22 +544,22 @@ mod tests {
                 .unwrap();
         };
         begin("first");
-        assert!(!coordinator.is_recognizing_owner(label));
-        let stale = coordinator.begin_recognition(label, "first").unwrap();
-        assert!(coordinator.is_recognizing_owner(label));
-        assert!(!coordinator.is_recognizing_owner("screenshot-1"));
-        assert!(coordinator.begin_recognition(label, "first").is_err());
+        assert!(!coordinator.is_processing_for(label));
+        let stale = coordinator.begin_operation(label, "first").unwrap();
+        assert!(coordinator.is_processing_for(label));
+        assert!(!coordinator.is_processing_for("screenshot-1"));
+        assert!(coordinator.begin_operation(label, "first").is_err());
         coordinator.finish();
-        assert!(!coordinator.is_recognizing_owner(label));
+        assert!(!coordinator.is_processing_for(label));
         begin("second");
-        assert!(coordinator.begin_recognition(label, "first").is_err());
-        let current = coordinator.begin_recognition(label, "second").unwrap();
+        assert!(coordinator.begin_operation(label, "first").is_err());
+        let current = coordinator.begin_operation(label, "second").unwrap();
         assert!(stale.cancellation().is_cancelled());
         assert!(stale
             .commit(|| panic!("a discarded selection must not write"))
             .is_err());
         drop(stale);
-        assert!(coordinator.begin_recognition(label, "second").is_err());
+        assert!(coordinator.begin_operation(label, "second").is_err());
         current.commit(|| Ok(())).unwrap();
     }
 

@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowUpRight,
   createElement as createLucideElement,
+  MessageSquarePlus,
   MousePointer2,
   Save,
   ScanText,
@@ -198,10 +199,13 @@ export const mountScreenshot = (root: HTMLElement) => {
   const extractButton = createIconButton(
     "AI 文字提取",
     ScanText,
-    "screenshot-ai-button",
+    "screenshot-action-button",
   );
   const extractLabel = document.createElement("span");
   extractButton.append(extractLabel);
+  const addButton = createIconButton("添加到对话", MessageSquarePlus, "screenshot-action-button");
+  const addLabel = document.createElement("span");
+  addButton.append(addLabel);
   const discardButton = createIconButton(
     "丢弃截图",
     X,
@@ -224,6 +228,7 @@ export const mountScreenshot = (root: HTMLElement) => {
     undoButton,
     commandDivider,
     extractButton,
+    addButton,
     discardButton,
     saveButton,
   );
@@ -269,8 +274,11 @@ export const mountScreenshot = (root: HTMLElement) => {
   let textDraft: TextDraft | null = null;
   let saving = false;
   let extracting = false;
+  let addingToConversation = false;
   let repairingDirectory = false;
   let feedbackState: FeedbackState | null = null;
+
+  const isBusy = () => saving || extracting || addingToConversation;
 
   const viewportSize = () => ({
     width: window.innerWidth,
@@ -333,7 +341,7 @@ export const mountScreenshot = (root: HTMLElement) => {
     positionRect(annotationSelection, bounds);
     annotationSelection.hidden = false;
     deleteAnnotationButton.hidden = false;
-    deleteAnnotationButton.disabled = saving || extracting || repairingDirectory || Boolean(annotationMove);
+    deleteAnnotationButton.disabled = isBusy() || repairingDirectory || Boolean(annotationMove);
     const button = deleteAnnotationButton.getBoundingClientRect();
     const viewport = viewportSize();
     const left = clamp(selection.x + bounds.x + bounds.width - button.width / 2, 0, viewport.width - button.width);
@@ -362,7 +370,7 @@ export const mountScreenshot = (root: HTMLElement) => {
   };
 
   const render = () => {
-    const busy = saving || extracting;
+    const busy = isBusy();
     const editingGesture = Boolean(draft || annotationMove);
     overlay.dataset.mode = mode;
     overlay.classList.toggle("is-busy", busy);
@@ -405,6 +413,9 @@ export const mountScreenshot = (root: HTMLElement) => {
     extractButton.setAttribute("aria-busy", String(extracting));
     extractLabel.textContent = extracting ? "识别中…" : "AI 文字提取";
     extractButton.title = `AI 文字提取 · 将选区发送给 ${capture?.providerName ?? "模型服务"}`;
+    addButton.disabled = busy || repairingDirectory || editingGesture;
+    addButton.setAttribute("aria-busy", String(addingToConversation));
+    addLabel.textContent = addingToConversation ? "添加中…" : "添加到对话";
 
     feedback.hidden = !feedbackState;
     if (feedbackState) {
@@ -563,8 +574,7 @@ export const mountScreenshot = (root: HTMLElement) => {
   const beginAnnotation = (event: PointerEvent) => {
     if (
       mode !== "editing" ||
-      saving ||
-      extracting ||
+      isBusy() ||
       draft ||
       annotationMove ||
       !activeTool ||
@@ -674,7 +684,7 @@ export const mountScreenshot = (root: HTMLElement) => {
   };
 
   const selectTool = (tool: ScreenshotTool) => {
-    if (saving || extracting) {
+    if (isBusy()) {
       return;
     }
     commitText();
@@ -688,7 +698,7 @@ export const mountScreenshot = (root: HTMLElement) => {
   const deleteSelectedAnnotation = () => {
     if (
       mode !== "editing" || activeTool !== "select" || selectedAnnotation === null
-      || annotationMove || saving || extracting || repairingDirectory
+      || annotationMove || isBusy() || repairingDirectory
     ) {
       return;
     }
@@ -700,7 +710,7 @@ export const mountScreenshot = (root: HTMLElement) => {
   };
 
   const undo = () => {
-    if (saving || extracting) {
+    if (isBusy()) {
       return;
     }
     if (textDraft) {
@@ -723,19 +733,22 @@ export const mountScreenshot = (root: HTMLElement) => {
     render();
   };
 
+  const canFinishEditing = () =>
+    mode === "editing" && !isBusy() && !repairingDirectory && !draft && !annotationMove;
+
+  const exportPng = ({ pixelWidth, pixelHeight }: ScreenshotCapturePayload) => {
+    const exportCanvas = document.createElement("canvas");
+    exportCanvas.width = pixelWidth;
+    exportCanvas.height = pixelHeight;
+    const context = exportCanvas.getContext("2d");
+    if (!context) throw new Error("无法创建截图画布");
+    context.drawImage(image, 0, 0, pixelWidth, pixelHeight);
+    context.drawImage(annotationCanvas, 0, 0);
+    return canvasPngBase64(exportCanvas);
+  };
+
   const save = async () => {
-    if (
-      saving ||
-      extracting ||
-      repairingDirectory ||
-      draft ||
-      annotationMove ||
-      mode !== "editing" ||
-      !capture ||
-      !selection
-    ) {
-      return;
-    }
+    if (!capture || !canFinishEditing()) return;
     commitText();
     feedbackState = null;
     saving = true;
@@ -743,17 +756,8 @@ export const mountScreenshot = (root: HTMLElement) => {
     await nextPaint();
 
     try {
-      const exportCanvas = document.createElement("canvas");
-      exportCanvas.width = capture.pixelWidth;
-      exportCanvas.height = capture.pixelHeight;
-      const context = exportCanvas.getContext("2d");
-      if (!context) {
-        throw new Error("无法创建截图画布");
-      }
-      context.drawImage(image, 0, 0, exportCanvas.width, exportCanvas.height);
-      context.drawImage(annotationCanvas, 0, 0);
-      const pngBase64 = await canvasPngBase64(exportCanvas);
-      await invoke("save_screenshot_png", { pngBase64 });
+      const pngBase64 = await exportPng(capture);
+      await invoke("save_screenshot_png", { captureId: capture.captureId, pngBase64 });
     } catch (error) {
       const normalized = normalizeSaveError(error);
       feedbackState = { ...normalized, repaired: false };
@@ -762,18 +766,27 @@ export const mountScreenshot = (root: HTMLElement) => {
     }
   };
 
-  const extractText = async () => {
-    if (
-      saving ||
-      extracting ||
-      repairingDirectory ||
-      draft ||
-      annotationMove ||
-      mode !== "editing" ||
-      !capture
-    ) {
-      return;
+  const addToConversation = async () => {
+    const current = capture;
+    if (!current || !canFinishEditing()) return;
+    commitText();
+    feedbackState = null;
+    addingToConversation = true;
+    render();
+    try {
+      const scopeId = await invoke<number>("screenshot_attachment_scope", { captureId: current.captureId });
+      const pngBase64 = await exportPng(current);
+      await invoke("add_screenshot_to_conversation", { captureId: current.captureId, scopeId, pngBase64 });
+    } catch (error) {
+      const message = typeof error === "string" ? error : error instanceof Error ? error.message : "无法添加截图，请重试";
+      feedbackState = { message, directoryUnavailable: false, repaired: false };
+      addingToConversation = false;
+      render();
     }
+  };
+
+  const extractText = async () => {
+    if (!capture || !canFinishEditing()) return;
     commitText();
     feedbackState = null;
     extracting = true;
@@ -792,7 +805,7 @@ export const mountScreenshot = (root: HTMLElement) => {
   };
 
   const repairDirectory = async (action: "choose" | "desktop") => {
-    if (repairingDirectory || saving || extracting) {
+    if (repairingDirectory || isBusy()) {
       return;
     }
     repairingDirectory = true;
@@ -872,6 +885,7 @@ export const mountScreenshot = (root: HTMLElement) => {
     }
   });
   extractButton.addEventListener("click", () => void extractText());
+  addButton.addEventListener("click", () => void addToConversation());
   saveButton.addEventListener("click", () => void save());
   chooseDirectoryButton.addEventListener("click", () =>
     void repairDirectory("choose"),
