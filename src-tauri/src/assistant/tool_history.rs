@@ -302,6 +302,9 @@ impl Archive {
         let mut entries = Vec::new();
         for bytes in records {
             let record: Record = serde_json::from_slice(&bytes).map_err(|_| ARCHIVE_UNAVAILABLE)?;
+            if record.version != 1 {
+                return Err(ARCHIVE_UNAVAILABLE.into());
+            }
             let offset = file.stream_position().map_err(|_| ARCHIVE_UNAVAILABLE)?;
             file.write_all(&bytes).map_err(|_| ARCHIVE_UNAVAILABLE)?;
             entries.push(Entry {
@@ -332,7 +335,11 @@ impl Archive {
             .lock()
             .map_err(|_| io::Error::other(ARCHIVE_UNAVAILABLE))?;
         let Some(store) = archive.as_mut() else {
-            return Ok(Vec::new());
+            return if offset == 0 {
+                Ok(Vec::new())
+            } else {
+                Err(io::Error::other(ARCHIVE_UNAVAILABLE))
+            };
         };
         store
             .records

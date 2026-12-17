@@ -146,6 +146,7 @@ async fn archive_originals_reach_the_model_only_after_the_user_approves() {
         .unwrap();
     drop(session);
     let mut session = Session::open(false, directory.path()).unwrap();
+    assert!(session.recent_memory_context(usize::MAX).is_empty());
     session.set_presentation(Presentation::Full, None);
     let session = Mutex::new(session);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

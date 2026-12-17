@@ -73,8 +73,12 @@ impl Store {
         Ok(Self(connection))
     }
 
-    pub(super) fn load(&self) -> Result<Option<Current>, String> {
-        self.0
+    pub(super) fn restore(
+        &self,
+        load: impl FnOnce(Current) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let transaction = self.0.unchecked_transaction().map_err(storage_error)?;
+        let current = transaction
             .query_row(
                 "SELECT id, started, payload FROM conversation WHERE ended IS NULL",
                 [],
@@ -87,7 +91,11 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(storage_error)
+            .map_err(storage_error)?;
+        if let Some(current) = current {
+            load(current)?;
+        }
+        transaction.commit().map_err(storage_error)
     }
 
     pub(super) fn save(

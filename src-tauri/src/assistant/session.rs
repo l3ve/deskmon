@@ -47,6 +47,7 @@ pub(super) struct Session {
     messages: Vec<Message>,
     history: Vec<HistoryTurn>,
     covered: usize,
+    covered_messages: usize,
     started: Option<i64>,
     store: Option<Store>,
     storage_error: Option<String>,
@@ -186,6 +187,8 @@ struct SavedSession {
     memory_contexts: Vec<Option<String>>,
     history: Vec<HistoryTurn>,
     covered: usize,
+    #[serde(default)]
+    covered_messages: usize,
     summary: Option<Summary>,
     attachments: SavedShelf,
     draft: SharedDraft,
@@ -280,10 +283,11 @@ impl Session {
         let store = Store::open(directory)?;
         store.clean_expired(persistence::now())?;
         let mut session = Self::new(document_collection_enabled);
-        if let Some(current) = store.load()? {
+        store.restore(|current| {
             let mut saved: SavedSession = serde_json::from_slice(&current.payload)
                 .map_err(|error| format!("无法恢复对话：{error}"))?;
-            if saved.covered > saved.history.len() {
+            if saved.covered > saved.history.len() || saved.covered_messages > saved.messages.len()
+            {
                 return Err("归档轮次范围无效".into());
             }
             for (message, roots) in saved.messages.iter_mut().zip(saved.citation_roots) {
@@ -303,6 +307,7 @@ impl Session {
                 .map(|turn| HistoryTurn::new(turn.messages, turn.has_attachment_reference))
                 .collect();
             session.covered = saved.covered;
+            session.covered_messages = saved.covered_messages;
             session.summary = saved.summary;
             session.draft = saved.draft;
             session.attachments =
@@ -319,7 +324,8 @@ impl Session {
             if saved.replying {
                 session.restore_interrupted(saved.operations, saved.reply_had_attachments);
             }
-        }
+            Ok(())
+        })?;
         session.store = Some(store);
         Ok(session)
     }
@@ -352,6 +358,7 @@ impl Session {
                 .collect(),
             history: self.history.clone(),
             covered: self.covered,
+            covered_messages: self.covered_messages,
             summary: self.summary.clone(),
             attachments: self.attachments.saved(),
             draft: self.draft.clone(),
@@ -773,6 +780,7 @@ impl Session {
         self.messages.clear();
         self.history.clear();
         self.covered = 0;
+        self.covered_messages = 0;
         self.started = None;
         self.last_saved = None;
         std::mem::take(&mut self.tool_history).clear();
@@ -997,9 +1005,12 @@ impl Session {
             Ok((summary, turns)) => {
                 let previous_summary = self.summary.replace(summary);
                 let previous_covered = std::mem::replace(&mut self.covered, self.history.len());
+                let previous_messages =
+                    std::mem::replace(&mut self.covered_messages, self.messages.len());
                 if let Err(error) = self.persist() {
                     self.summary = previous_summary;
                     self.covered = previous_covered;
+                    self.covered_messages = previous_messages;
                     self.error = Some(error);
                     trace.record("context_compaction_finished", || json!({"status":"failed"}));
                     return Ok(());
@@ -1021,7 +1032,10 @@ impl Session {
     }
 
     pub(super) fn recent_memory_context(&self, before: usize) -> Vec<String> {
-        let mut recent: Vec<_> = self.messages[..before.min(self.messages.len())]
+        let mut recent: Vec<_> = self
+            .messages
+            .get(self.covered_messages..before.min(self.messages.len()))
+            .unwrap_or_default()
             .iter()
             .rev()
             .filter(|message| message.role == "user")
