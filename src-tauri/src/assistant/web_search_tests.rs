@@ -302,7 +302,7 @@ async fn repeated_unavailable_web_calls_keep_completed_sources_and_end_the_turn(
 }
 
 #[tokio::test]
-async fn raw_web_search_inputs_are_kept_out_of_compaction_traces() {
+async fn raw_web_search_inputs_are_kept_out_of_history_and_compaction_traces() {
     let (listener, client) = web_search_fixture();
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("assistant");
@@ -329,6 +329,11 @@ async fn raw_web_search_inputs_are_kept_out_of_compaction_traces() {
         let (socket, _) = recv_request(&listener);
         reply(socket, json!({"content":"找到公开资料。"}), "stop");
         let (socket, request) = recv_request(&listener);
+        let record = &request["messages"][2]["content"].as_str().unwrap();
+        assert!(record.contains("private-query-marker"));
+        assert!(record.contains("raw-search-result-marker"));
+        reply(socket, json!({"content":"资料已核对。"}), "stop");
+        let (socket, request) = recv_request(&listener);
         let input = request["messages"][1]["content"].as_str().unwrap();
         assert!(input.contains("private-query-marker"));
         assert!(input.contains("raw-search-result-marker"));
@@ -337,6 +342,20 @@ async fn raw_web_search_inputs_are_kept_out_of_compaction_traces() {
     let (requested, _approvals) = tokio::sync::mpsc::unbounded_channel();
     run_web_search_dialogue(&session, &client, 3, requested)
         .await
+        .unwrap();
+    let follow_up = session
+        .lock()
+        .unwrap()
+        .begin_reply("接着核对资料".into(), default_system_prompt())
+        .unwrap();
+    let id = follow_up.id;
+    let result = complete_turn(&client, "test-search-key", follow_up, |_| {})
+        .await
+        .unwrap();
+    session
+        .lock()
+        .unwrap()
+        .finish_reply(id, Ok(result))
         .unwrap();
     let job = session.lock().unwrap().begin_compaction(None).unwrap();
     let summary = job.run(&client, Ok("test-search-key".into())).await;

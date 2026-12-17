@@ -408,7 +408,7 @@ fn encode_message(message: &ChatMessage) -> Value {
             }
             json!({"role":"user","content":parts})
         }
-        ChatMessage::Assistant(content) => {
+        ChatMessage::Assistant(content) | ChatMessage::ToolHistory { content, .. } => {
             json!({"role":"assistant","content":content})
         }
         ChatMessage::AssistantToolCalls { content, calls } => {
@@ -429,7 +429,9 @@ fn encode_message(message: &ChatMessage) -> Value {
             message["tool_calls"] = Value::Array(calls);
             message
         }
-        ChatMessage::ToolResult { call_id, content } => {
+        ChatMessage::ToolResult {
+            call_id, content, ..
+        } => {
             json!({"role":"tool","tool_call_id":call_id,"content":content})
         }
     }

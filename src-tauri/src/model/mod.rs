@@ -169,6 +169,11 @@ pub(crate) enum ChatMessage {
     ToolResult {
         call_id: String,
         content: String,
+        failed: bool,
+    },
+    ToolHistory {
+        content: String,
+        private: bool,
     },
 }
 
