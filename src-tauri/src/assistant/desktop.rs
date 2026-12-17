@@ -1,6 +1,8 @@
 use super::{
     attachment_edit::{ConflictDecision, EditModel, TurnEdits},
-    attachments::{self, AddedAttachments, Draft, DraftFailure, DraftPart, DropPreflight},
+    attachments::{
+        self, AddedAttachments, Draft, DraftFailure, DraftPart, DropPreflight, ScreenshotAttachment,
+    },
     context::{self, LimitReason, Usage},
     document_collection,
     memory::desktop as memory,
@@ -23,6 +25,7 @@ use crate::{
         dialogs::{confirm_dialog, pick_files, pick_folder},
         on_main_thread, show_window_in_front,
     },
+    screenshot::{desktop::finish_screenshot_task, ScreenshotOperation},
     settings::{
         model_preferences,
         window::{open_model_service_settings, WINDOW as SETTINGS_WINDOW},
@@ -134,6 +137,11 @@ enum Reveal {
         id: u64,
         scope: u64,
     },
+    Screenshot {
+        scope: u64,
+        attachment: ScreenshotAttachment,
+        operation: ScreenshotOperation,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -146,6 +154,7 @@ impl Reveal {
     fn target(self, state: &Session) -> Option<ConversationTarget> {
         let (kind, id) = match self {
             Self::Simple(target) => return target,
+            Self::Screenshot { .. } => return None,
             Self::Request { kind, id, scope } => {
                 let snapshot = state.snapshot();
                 let request = match kind {
@@ -177,6 +186,50 @@ fn route_later(app: AppHandle, reveal: Reveal) {
 pub(crate) fn open_window(app: AppHandle) -> Result<(), String> {
     route_later(app, Reveal::Simple(None));
     Ok(())
+}
+
+pub(crate) fn screenshot_attachment_scope(app: &AppHandle) -> Result<u64, String> {
+    with_state(app, Session::scope_id)
+}
+
+pub(crate) async fn open_screenshot_attachment(
+    app: &AppHandle,
+    scope: u64,
+    operation: ScreenshotOperation,
+    png: Vec<u8>,
+) -> Result<(), String> {
+    let supports_images = model_preferences(app)?
+        .chat_model()?
+        .supports_attachment_images();
+    let directory = app
+        .path()
+        .app_cache_dir()
+        .map_err(|_| "无法打开附件缓存目录")?;
+    let attachment = tauri::async_runtime::spawn_blocking(move || {
+        ScreenshotAttachment::prepare(&directory, &png, supports_images)
+    })
+    .await
+    .map_err(|_| "暂时无法生成截图附件")??;
+    route(
+        app,
+        Presentation::Full,
+        Reveal::Screenshot {
+            scope,
+            attachment,
+            operation,
+        },
+        None,
+        None,
+    )
+    .await
+}
+
+pub(crate) fn release_session_attachments(app: &AppHandle) {
+    if let Some(assistant) = app.try_state::<Assistant>() {
+        if let Ok(mut state) = assistant.state.lock() {
+            state.session.attachments.clear();
+        }
+    }
 }
 
 pub(crate) async fn open_notification_request(
@@ -292,14 +345,44 @@ async fn route(
     {
         return Ok(());
     }
+    let screenshot_handoff = matches!(&reveal, Reveal::Screenshot { .. });
+    if let Reveal::Screenshot {
+        scope, operation, ..
+    } = &reveal
+    {
+        operation.commit(|| with_state(app, |state| require_scope(state, *scope))?)?;
+    }
     if next == Presentation::Full {
         on_main_thread(app.clone(), |app| full_window(&app)).await??;
     }
-    if current != next {
+    if current != next || screenshot_handoff {
         ask_handoff(app, current, epoch, next).await?;
     }
 
     let result = on_main_thread(app.clone(), move |app| {
+        let reveal = match reveal {
+            Reveal::Screenshot {
+                scope,
+                attachment,
+                operation,
+            } => {
+                operation.commit(|| {
+                    update(&app, |state| {
+                        state.open_screenshot_draft(scope, attachment, || {
+                            let window = full_window(&app)?;
+                            let shown = show_window_in_front(&window);
+                            if shown.is_err() && current != Presentation::Full {
+                                let _ = window.hide();
+                            }
+                            shown
+                        })
+                    })
+                })?;
+                finish_screenshot_task(&app, operation.coordinator());
+                return Ok(());
+            }
+            reveal => reveal,
+        };
         if current == Presentation::Full && next != current {
             if let Some(window) = app.get_webview_window(WINDOW) {
                 window.hide().map_err(|error| error.to_string())?;
@@ -315,7 +398,8 @@ async fn route(
             Ok(())
         })
     })
-    .await?;
+    .await
+    .and_then(|result| result);
     if result.is_err() {
         if let Some(label) = presentation_label(current) {
             let _ = app.emit_to(label, RESUME_EVENT, epoch);
@@ -1188,9 +1272,13 @@ async fn send_reserved_draft(
         if !state.attachments.contains(&items) {
             return Err("发送期间附件已移除，请检查后重试".into());
         }
-        let mut context =
-            state.start_submission(id, loaded.display, draft_context.system_prompt, parts)?;
-        state.attachments.mark_sent(&items);
+        let mut context = state.start_submission(
+            id,
+            loaded.display,
+            draft_context.system_prompt,
+            parts,
+            &items,
+        )?;
         context.skills = skills;
         context.memory = memory;
         context.document_collection = draft_context.document_collection;

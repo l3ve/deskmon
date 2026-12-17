@@ -87,6 +87,49 @@
   z-index: 1;
 }
 
+.screenshot-annotation-selection {
+  position: absolute;
+  z-index: 2;
+  box-sizing: border-box;
+  border: 1px dashed #2f8b5d;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.96);
+  pointer-events: none;
+}
+
+.screenshot-annotation-delete {
+  position: absolute;
+  z-index: 6;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #dadfdb;
+  border-radius: 50%;
+  color: #9d3439;
+  background: #fbfcfa;
+  box-shadow: 0 2px 7px rgba(18, 24, 21, 0.22);
+  cursor: pointer;
+}
+
+.screenshot-annotation-delete svg {
+  width: 14px;
+  height: 14px;
+}
+
+.screenshot-annotation-delete:hover:not(:disabled) {
+  background: #fff3f2;
+}
+
+.screenshot-annotation-delete:focus-visible {
+  outline: 2px solid #2f8b5d;
+  outline-offset: 1px;
+}
+
+.screenshot-annotation-delete:disabled {
+  opacity: 0.48;
+}
+
 .screenshot-overlay.is-busy .screenshot-editor {
   pointer-events: none;
 }
@@ -121,6 +164,7 @@
 
 .screenshot-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   width: max-content;
   max-width: 100%;
@@ -135,7 +179,7 @@
 }
 
 .screenshot-icon-button,
-.screenshot-ai-button,
+.screenshot-action-button,
 .screenshot-save-button,
 .screenshot-save-feedback-actions button {
   border: 1px solid transparent;
@@ -155,7 +199,7 @@
 }
 
 .screenshot-icon-button svg,
-.screenshot-ai-button svg,
+.screenshot-action-button svg,
 .screenshot-save-button svg {
   width: 18px;
   height: 18px;
@@ -163,7 +207,7 @@
 }
 
 .screenshot-icon-button:hover:not(:disabled),
-.screenshot-ai-button:hover:not(:disabled) {
+.screenshot-action-button:hover:not(:disabled) {
   border-color: #d8ddd9;
   background: #eef1ee;
 }
@@ -175,7 +219,7 @@
 }
 
 .screenshot-icon-button:focus-visible,
-.screenshot-ai-button:focus-visible,
+.screenshot-action-button:focus-visible,
 .screenshot-save-button:focus-visible,
 .screenshot-save-feedback-actions button:focus-visible {
   outline: 2px solid rgba(47, 139, 93, 0.42);
@@ -183,7 +227,7 @@
 }
 
 .screenshot-icon-button:disabled,
-.screenshot-ai-button:disabled,
+.screenshot-action-button:disabled,
 .screenshot-save-button:disabled,
 .screenshot-save-feedback-actions button:disabled {
   opacity: 0.48;
@@ -201,7 +245,7 @@
   background: #dde2dd;
 }
 
-.screenshot-ai-button,
+.screenshot-action-button,
 .screenshot-save-button {
   display: inline-flex;
   align-items: center;

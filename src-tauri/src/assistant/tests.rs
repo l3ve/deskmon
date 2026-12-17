@@ -13,6 +13,218 @@ use std::{
 };
 use tools::CANCELLED;
 
+fn screenshot_png() -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(16, 16)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
+}
+
+#[test]
+fn screenshot_handoff_appends_to_the_existing_pet_draft_and_preserves_it_on_failure() {
+    use super::super::attachments::ScreenshotAttachment;
+
+    let cache = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let note = files.path().join("notes.txt");
+    std::fs::write(&note, "先看这份说明").unwrap();
+    let png = screenshot_png();
+    let mut session = Session::default();
+    session.set_presentation(Presentation::Pet, None);
+    let epoch = session.presentation_revision();
+    let note = session.attachments.add(vec![note], true).attachments[0].id;
+    let original = vec![
+        DraftPart::Text {
+            text: "请看🎨".into(),
+        },
+        DraftPart::Attachment { id: note },
+        DraftPart::Skill {
+            id: "test-skill".into(),
+        },
+    ];
+    session
+        .save_draft(
+            Presentation::Pet,
+            0,
+            epoch,
+            0,
+            original.clone(),
+            DraftSelection { start: 1, end: 1 },
+        )
+        .unwrap();
+    let prepared = ScreenshotAttachment::prepare(cache.path(), &png, true).unwrap();
+    assert!(session
+        .open_screenshot_draft(0, prepared, || Err("无法打开窗口".into()))
+        .is_err());
+    assert!(session.draft.parts == original);
+    assert_eq!(session.draft.selection, DraftSelection { start: 1, end: 1 });
+    assert_eq!(session.presentation(), Presentation::Pet);
+    assert_eq!(cache.path().read_dir().unwrap().count(), 0);
+    assert_eq!(
+        ScreenshotAttachment::prepare(cache.path(), &png, false)
+            .err()
+            .as_deref(),
+        Some("当前对话模型不支持图片")
+    );
+
+    let prepared = ScreenshotAttachment::prepare(cache.path(), &png, true).unwrap();
+    session
+        .open_screenshot_draft(0, prepared, || Ok(()))
+        .unwrap();
+    let id = session.attachments.all()[1].id;
+    assert_eq!(session.presentation(), Presentation::Full);
+    assert!(matches!(session.target.unwrap().kind, TargetKind::Editor));
+    assert!(session.draft.parts == [original, vec![DraftPart::Attachment { id }]].concat());
+    assert_eq!(session.draft.selection, DraftSelection { start: 7, end: 7 });
+    assert_eq!(cache.path().read_dir().unwrap().count(), 1);
+    assert!(session.messages.is_empty());
+
+    let epoch = session.presentation_revision();
+    let parts = vec![DraftPart::Attachment { id }, DraftPart::Attachment { id }];
+    session
+        .save_draft(
+            Presentation::Full,
+            0,
+            epoch,
+            session.draft.revision,
+            parts,
+            DraftSelection::default(),
+        )
+        .unwrap();
+    session
+        .save_draft(
+            Presentation::Full,
+            0,
+            epoch,
+            session.draft.revision,
+            vec![DraftPart::Attachment { id }],
+            DraftSelection::default(),
+        )
+        .unwrap();
+    assert_eq!(cache.path().read_dir().unwrap().count(), 1);
+    session
+        .save_draft(
+            Presentation::Full,
+            0,
+            epoch,
+            session.draft.revision,
+            vec![],
+            DraftSelection::default(),
+        )
+        .unwrap();
+    assert_eq!(cache.path().read_dir().unwrap().count(), 0);
+    assert!(!session.attachments.contains_id(id));
+    assert!(session.attachments.contains_id(note));
+}
+
+#[tokio::test]
+async fn screenshot_draft_sends_the_image_on_request_and_keeps_it_available_during_a_reply() {
+    use super::super::attachments::{encode_images, ScreenshotAttachment};
+
+    let cache = tempfile::tempdir().unwrap();
+    let png = screenshot_png();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        let content = request["messages"][1]["content"].as_array().unwrap();
+        assert!(content.iter().any(|part| part["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("图里是什么？"))));
+        assert_eq!(
+            content
+                .iter()
+                .filter(|part| part["type"] == "image_url")
+                .count(),
+            1
+        );
+        reply(socket, json!({"content":"看到了截图。"}), "stop");
+    });
+
+    let mut session = Session::default();
+    session.set_presentation(Presentation::Full, None);
+    let epoch = session.presentation_revision();
+    let first = ScreenshotAttachment::prepare(cache.path(), &png, true).unwrap();
+    session.open_screenshot_draft(0, first, || Ok(())).unwrap();
+    let new_epoch = session.presentation_revision();
+    assert_ne!(new_epoch, epoch);
+    let item = session.attachments.all()[0].clone();
+    let mut parts = session.draft.parts.clone();
+    parts.push(DraftPart::Text {
+        text: "图里是什么？".into(),
+    });
+    let saved = session
+        .save_draft(
+            Presentation::Full,
+            0,
+            new_epoch,
+            session.draft.revision,
+            parts,
+            DraftSelection::default(),
+        )
+        .unwrap();
+    let submission = session
+        .reserve_submission(Presentation::Full, 0, new_epoch, saved.revision)
+        .unwrap();
+    let loaded = session
+        .attachments
+        .resolve(submission.parts.clone())
+        .unwrap()
+        .load(true, 64_000)
+        .unwrap();
+    assert_eq!(loaded.images[0].bytes, png);
+    let images = encode_images(&client, loaded.images).await.unwrap();
+    let mut turn = session
+        .start_submission(
+            submission.id,
+            loaded.display,
+            "提示".into(),
+            submission.parts,
+            std::slice::from_ref(&item),
+        )
+        .unwrap();
+    turn.user_reference = Some(loaded.reference);
+    turn.user_content = Some(ChatMessage::UserWithImages {
+        content: loaded.prompt,
+        images,
+    });
+
+    let next = ScreenshotAttachment::prepare(cache.path(), &png, true).unwrap();
+    session.open_screenshot_draft(0, next, || Ok(())).unwrap();
+    let next_id = session.attachments.all()[1].id;
+    assert!(session.draft.parts == vec![DraftPart::Attachment { id: next_id }]);
+    let id = turn.id;
+    let result = complete_turn(&client, "sk-test", turn, |text| {
+        session.append_reply(id, text).unwrap()
+    })
+    .await;
+    session.finish_reply(id, result).unwrap();
+    server.join().unwrap();
+    let reusable = session
+        .attachments
+        .resolve(vec![DraftPart::Attachment { id: item.id }])
+        .unwrap();
+    assert_eq!(reusable.load(true, 64_000).unwrap().images[0].bytes, png);
+    session.remove_attachment(item.id, false);
+    assert_eq!(cache.path().read_dir().unwrap().count(), 1);
+    assert!(session.messages[0].text.contains("截图 1.png"));
+    assert_eq!(session.messages[1].text, "看到了截图。");
+
+    let stale = ScreenshotAttachment::prepare(cache.path(), &png, true).unwrap();
+    session.reset_chat(false);
+    assert!(session
+        .open_screenshot_draft(0, stale, || panic!("stale screenshot opened a window"))
+        .is_err());
+    assert_eq!(cache.path().read_dir().unwrap().count(), 0);
+    assert!(session.draft.parts.is_empty());
+}
+
 #[tokio::test]
 async fn dialogue_reads_local_time_and_manages_parallel_reminders_across_relaunch() {
     use crate::countdown::{Clock, Schedule};
@@ -3737,6 +3949,7 @@ async fn changing_views_keeps_one_submitted_turn_and_the_next_structured_draft()
             "第一问".into(),
             "提示".into(),
             submission.parts,
+            &[],
         )
         .unwrap();
     state.set_presentation(Presentation::Closed, None);

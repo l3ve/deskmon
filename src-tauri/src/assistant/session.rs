@@ -1,7 +1,7 @@
 use super::{
     approval::{ApprovalCard, ApprovalPreview, ApprovalPreviews},
     attachment_edit::{ConflictCard, ConflictDecision, Conflicts},
-    attachments::{Attachment, DraftFailure, DraftPart, Shelf},
+    attachments::{Attachment, DraftFailure, DraftPart, ScreenshotAttachment, Shelf},
     context::{self, Compaction, LimitReason, Summary},
     document_collection::{self, Citation},
     execution,
@@ -296,6 +296,35 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn open_screenshot_draft(
+        &mut self,
+        scope: u64,
+        screenshot: ScreenshotAttachment,
+        show: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if scope != self.scope_id {
+            return Err("对话已切换，请重新添加截图".into());
+        }
+        show()?;
+        let id = self.attachments.accept_screenshot(screenshot);
+        let mut parts = self.draft.parts.clone();
+        parts.push(DraftPart::Attachment { id });
+        let end = parts.iter().map(draft_part_length).sum();
+        self.update_draft(parts, DraftSelection { start: end, end });
+        if self.presentation == Presentation::Full {
+            // Renew ownership for an already open editor after it flushed and released its draft.
+            self.presentation_revision += 1;
+        }
+        self.set_presentation(
+            Presentation::Full,
+            Some(ConversationTarget {
+                kind: TargetKind::Editor,
+                id: None,
+            }),
+        );
+        Ok(())
+    }
+
     fn require_draft_owner(
         &self,
         owner: Presentation,
@@ -339,6 +368,13 @@ impl Session {
         Ok(self.draft.clone())
     }
 
+    fn remove_unreferenced_screenshots(&mut self) {
+        if self.pending_submission.is_none() {
+            self.attachments
+                .remove_unreferenced_screenshots(&self.draft.parts);
+        }
+    }
+
     fn update_draft(&mut self, parts: Vec<DraftPart>, selection: DraftSelection) -> bool {
         let changed = self.draft.parts != parts;
         if changed {
@@ -350,6 +386,9 @@ impl Session {
         self.draft.revision += 1;
         self.draft.parts = parts;
         self.draft.selection = selection;
+        if changed {
+            self.remove_unreferenced_screenshots();
+        }
         true
     }
 
@@ -451,6 +490,7 @@ impl Session {
     pub(super) fn abandon_submission(&mut self, id: u64) -> Result<(), String> {
         self.require_submission(id)?;
         self.pending_submission = None;
+        self.remove_unreferenced_screenshots();
         Ok(())
     }
 
@@ -460,18 +500,24 @@ impl Session {
         text: String,
         system_prompt: String,
         parts: Vec<DraftPart>,
+        attachments: &[Attachment],
     ) -> Result<TurnContext, String> {
         let content_revision = self.require_submission(id)?;
         let context = self.begin_reply_with_draft(text, system_prompt, parts)?;
+        self.attachments.mark_sent(attachments);
         self.pending_submission = None;
         if content_revision == self.draft_content_revision {
             self.update_draft(Vec::new(), DraftSelection::default());
+        } else {
+            self.remove_unreferenced_screenshots();
         }
         Ok(context)
     }
 
     pub(super) fn cancel_reply(&mut self) {
-        self.pending_submission = None;
+        if self.pending_submission.take().is_some() {
+            self.remove_unreferenced_screenshots();
+        }
         if let Some((id, cancel)) = self.compaction.take() {
             cancel.cancel();
             self.trace_scope().compaction(id).record(

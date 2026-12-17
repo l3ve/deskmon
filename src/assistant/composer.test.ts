@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 
-import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { emit } from "@tauri-apps/api/event";
+import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, expect, test, vi } from "vitest";
 import { DraftComposer } from "./composer";
-import { ConversationDraft, type ConversationSnapshot } from "./conversation";
+import { CONVERSATION_STATE_EVENT, PRESENTATION_HANDOFF_EVENT, ConversationDraft, type ConversationSnapshot } from "./conversation";
+import { mountAssistant } from "./index";
 
 afterEach(clearMocks);
 
@@ -92,4 +94,48 @@ test("a cursor move queued before submit clears the draft does not restore sent 
   await sync.release(3);
   expect(editor.draft).toEqual([]);
   expect(backend).not.toHaveBeenCalled();
+});
+
+test("screenshot handoff returns an already open editor to the end of its draft", async () => {
+  const original = [{ type: "text", text: "请看🎨" }] as const;
+  const snapshot: ConversationSnapshot = {
+    revision: 1, scopeId: 2, presentation: "full", presentationRevision: 3,
+    target: null, targetRevision: 0, submitting: false, keyConfigured: true,
+    providerName: "DeepSeek", messages: [], replyRunning: true, error: null,
+    attachments: [], documentCollectionEnabled: false, attachmentConflict: null,
+    contextRevision: 0, canCompact: false, compacting: false, contextLimit: null, rejectedDraft: null,
+    draft: { parts: [...original], selection: { start: 0, end: 0 }, revision: 1 },
+  };
+  const backend = vi.fn((command: string) => {
+    if (command === "assistant_snapshot") return snapshot;
+    if (command === "assistant_list_skills") return [];
+    return undefined;
+  });
+  mockIPC(backend, { shouldMockEvents: true });
+  mockWindows("assistant");
+  const root = document.createElement("main");
+  document.body.replaceChildren(root);
+  mountAssistant(root);
+  const input = root.querySelector<HTMLElement>('[role="textbox"]')!;
+  input.tabIndex = 0;
+  await vi.waitFor(() => expect(input.textContent).toBe("请看🎨"));
+  await emit(PRESENTATION_HANDOFF_EVENT, { id: 4, presentation: "full", presentationRevision: 3 });
+  await vi.waitFor(() => expect(backend).toHaveBeenCalledWith("assistant_complete_presentation_handoff", {
+    id: 4, presentationRevision: 3, ready: true,
+  }));
+  expect(input.getAttribute("aria-readonly")).toBe("true");
+
+  await emit(CONVERSATION_STATE_EVENT, {
+    ...snapshot, revision: 2, presentationRevision: 4, targetRevision: 1, target: { kind: "editor" },
+    attachments: [{ id: 8, name: "截图 8.png", path: "/cache/screenshot.png", kind: "image", sent: false, unavailable: false }],
+    draft: { parts: [...original, { type: "attachment", id: 8 }], selection: { start: 5, end: 5 }, revision: 2 },
+  });
+
+  expect(input.getAttribute("aria-readonly")).toBe("false");
+  expect(input.querySelector('[data-attachment-id="8"]')?.textContent).toContain("截图 8.png");
+  expect(document.activeElement).toBe(input);
+  expect(window.getSelection()?.anchorNode).toBe(input.lastChild?.firstChild);
+  expect(window.getSelection()?.anchorOffset).toBe(1);
+  expect(backend.mock.calls.some(([command]) => command === "assistant_send")).toBe(false);
+  root.remove();
 });

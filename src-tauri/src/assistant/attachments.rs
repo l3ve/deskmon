@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, OpenOptions},
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -57,6 +57,40 @@ impl DraftPart {
 pub(super) struct Shelf {
     next_id: u64,
     attachments: Vec<Attachment>,
+    screenshots: HashMap<u64, tempfile::TempPath>,
+}
+
+pub(super) struct ScreenshotAttachment {
+    file: tempfile::TempPath,
+    path: PathBuf,
+}
+
+impl ScreenshotAttachment {
+    pub(super) fn prepare(
+        directory: &Path,
+        png: &[u8],
+        supports_images: bool,
+    ) -> Result<Self, String> {
+        if !supports_images {
+            return Err(IMAGE_UNSUPPORTED.into());
+        }
+        if png.len() as u64 > MAX_IMAGE_BYTES {
+            return Err("图片附件超过大小限制".into());
+        }
+        let write_error = |error| format!("无法生成截图附件：{error}");
+        fs::create_dir_all(directory).map_err(write_error)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("deskmon-attachment-")
+            .suffix(".png")
+            .tempfile_in(directory)
+            .map_err(write_error)?;
+        file.write_all(png).map_err(write_error)?;
+        let (path, _) = inspect_new(file.path(), supports_images).map_err(str::to_owned)?;
+        Ok(Self {
+            file: file.into_temp_path(),
+            path,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -108,19 +142,30 @@ impl Shelf {
                 }
                 continue;
             }
-            self.next_id += 1;
-            let item = Attachment {
-                id: self.next_id,
-                name,
-                path,
-                kind,
-                sent: false,
-                unavailable: false,
-            };
-            self.attachments.push(item.clone());
-            result.attachments.push(item);
+            result.attachments.push(self.push(path, name, kind));
         }
         result
+    }
+
+    fn push(&mut self, path: PathBuf, name: String, kind: Kind) -> Attachment {
+        self.next_id += 1;
+        let item = Attachment {
+            id: self.next_id,
+            name,
+            path,
+            kind,
+            sent: false,
+            unavailable: false,
+        };
+        self.attachments.push(item.clone());
+        item
+    }
+
+    pub(super) fn accept_screenshot(&mut self, screenshot: ScreenshotAttachment) -> u64 {
+        let name = format!("截图 {}.png", self.next_id + 1);
+        let id = self.push(screenshot.path, name, Kind::Image).id;
+        self.screenshots.insert(id, screenshot.file);
+        id
     }
 
     pub(super) fn all(&self) -> Vec<Attachment> {
@@ -129,11 +174,30 @@ impl Shelf {
 
     pub(super) fn clear(&mut self) {
         self.attachments.clear();
+        self.screenshots.clear();
     }
 
     pub(super) fn remove(&mut self, id: u64, only_unsent: bool) {
         self.attachments
             .retain(|item| item.id != id || (only_unsent && item.sent));
+        if !self.contains_id(id) {
+            self.screenshots.remove(&id);
+        }
+    }
+
+    pub(super) fn remove_unreferenced_screenshots(&mut self, parts: &[DraftPart]) {
+        if self.screenshots.is_empty() {
+            return;
+        }
+        self.attachments.retain(|item| {
+            item.sent
+                || !self.screenshots.contains_key(&item.id)
+                || parts
+                    .iter()
+                    .any(|part| matches!(part, DraftPart::Attachment { id } if *id == item.id))
+        });
+        self.screenshots
+            .retain(|id, _| self.attachments.iter().any(|item| item.id == *id));
     }
 
     pub(super) fn contains_id(&self, id: u64) -> bool {
