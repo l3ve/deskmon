@@ -1,4 +1,5 @@
 use super::{
+    approval::{ApprovalPreview, ArchiveApproval},
     attachment_edit::{ConflictDecision, EditModel, TurnEdits},
     attachments::{
         self, AddedAttachments, Draft, DraftFailure, DraftPart, DropPreflight, ScreenshotAttachment,
@@ -6,7 +7,7 @@ use super::{
     context::{self, LimitReason, Usage},
     document_collection,
     memory::desktop as memory,
-    permissions::{ApprovalDecision, PermissionRequest},
+    permissions::{ApprovalDecision, PermissionRequest, PermissionRequirement},
     session::{
         ConversationTarget, DraftSelection, KeyStatus, PermissionSnapshot, Presentation, Session,
         SharedDraft, Snapshot, Submission, TargetKind,
@@ -70,11 +71,20 @@ struct DesktopState {
 }
 
 impl Assistant {
-    pub(crate) fn new(document_collection_enabled: bool) -> Self {
+    pub(crate) fn new(app: &AppHandle, document_collection_enabled: bool) -> Self {
+        let session = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| format!("无法打开对话存储：{error}"))
+            .and_then(|directory| {
+                Session::open(
+                    document_collection_enabled,
+                    &directory.join("conversations"),
+                )
+            })
+            .unwrap_or_else(|error| Session::unavailable(document_collection_enabled, error));
         Self {
-            state: Mutex::new(DesktopState {
-                session: Session::new(document_collection_enabled),
-            }),
+            state: Mutex::new(DesktopState { session }),
             key_access: Mutex::default(),
             trace_access: Mutex::default(),
             presentation_access: AsyncMutex::default(),
@@ -227,9 +237,28 @@ pub(crate) async fn open_screenshot_attachment(
 pub(crate) fn release_session_attachments(app: &AppHandle) {
     if let Some(assistant) = app.try_state::<Assistant>() {
         if let Ok(mut state) = assistant.state.lock() {
+            state.session.checkpoint();
+            state.session.cancel_reply();
             state.session.attachments.clear();
         }
     }
+}
+
+pub(crate) fn start_archive_cleanup(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            if let Err(error) = with_state(&app, |state| {
+                state.clean_archives(super::persistence::now())
+            })
+            .and_then(|result| result)
+            {
+                eprintln!("无法清理对话归档：{error}");
+            }
+        }
+    });
 }
 
 pub(crate) async fn open_notification_request(
@@ -466,14 +495,23 @@ pub(crate) fn assistant_save_draft(
     let mut state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
     // Draft edits return their revision directly. The other view receives the
     // draft with its next session snapshot, including the ownership transition.
-    state.session.save_draft(
+    let draft = state.session.save_draft(
         owner,
         scope_id,
         presentation_revision,
         revision,
         parts,
         selection,
-    )
+    )?;
+    if state.session.storage_error() {
+        let snapshot = state.session.snapshot();
+        drop(state);
+        let _ = window.app_handle().emit_to(WINDOW, STATE_EVENT, &snapshot);
+        let _ = window
+            .app_handle()
+            .emit_to(pet::WINDOW, STATE_EVENT, &snapshot);
+    }
+    Ok(draft)
 }
 
 #[tauri::command]
@@ -833,10 +871,26 @@ pub(crate) async fn assistant_reset(
         if state.presentation_revision() != epoch {
             return Err("对话已切换，请重试".into());
         }
-        state.reset_chat(collection_default);
+        state.start_new_chat(collection_default, super::persistence::now())?;
         memory::clear_pending(app);
         Ok(())
     })
+}
+
+#[tauri::command]
+pub(crate) fn assistant_archives(
+    window: WebviewWindow,
+) -> Result<Vec<super::persistence::ArchiveEntry>, String> {
+    require_window(&window, WINDOW)?;
+    with_state(window.app_handle(), |state| {
+        state.archive_entries(super::persistence::now())
+    })?
+}
+
+#[tauri::command]
+pub(crate) fn assistant_delete_archive(window: WebviewWindow, id: u64) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    with_state(window.app_handle(), |state| state.delete_archive(id))?
 }
 
 #[tauri::command]
@@ -1322,6 +1376,8 @@ async fn run_reply(
     let tool_set = &tool_set;
     let requests = context.requests.clone();
     let requests = requests.as_ref();
+    let archive_permits = Mutex::new(BTreeMap::new());
+    let archive_permits = &archive_permits;
     let result = turn::run(
         context,
         connection,
@@ -1329,50 +1385,114 @@ async fn run_reply(
             let _ = update(app, |state| state.append_reply(id, text));
         },
         |call, cancel| async move {
-            if let Some(request) = tools::reminders::prepare(&call) {
-                let request = request?;
-                let app = app.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    use crate::countdown::{desktop, Clock};
-                    super::execution::with_commit(&cancel, &cancel, || {
-                        Ok(request.execute(
-                            Clock::now,
-                            |request| desktop::create(&app, request),
-                            || desktop::list(&app),
-                            |id| desktop::cancel(&app, id),
-                        ))
-                    })
-                    .map_err(str::to_owned)?
-                })
-                .await
-                .map_err(|_| "倒计时工具执行失败".to_string())?
-            } else if let Some(content) = attachment_edits.read(&call)? {
-                Ok(content)
-            } else if let Some(edit) = tools::attachment_edit(&call)? {
-                let key = tool_key.ok_or("暂时无法读取 API Key")?;
-                execute_attachment_edit(
-                    app,
-                    id,
-                    &call.id,
-                    edit,
-                    &cancel,
-                    attachment_edits,
-                    EditModel {
-                        client,
-                        key,
-                        requests,
-                    },
-                )
-                .await
-            } else {
-                execute_tool(app, id, &call, &cancel, tool_set).await
+            if tool_history::is_lookup(&call.name) {
+                authorize_archive_read(app, id, &call, &cancel, archive_permits).await?;
+                return Ok(String::new());
             }
+            update(app, |state| state.record_tool_start(id, &call))?;
+            let result = async {
+                if let Some(request) = tools::reminders::prepare(&call) {
+                    let request = request?;
+                    let app = app.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        use crate::countdown::{desktop, Clock};
+                        super::execution::with_commit(&cancel, &cancel, || {
+                            Ok(request.execute(
+                                Clock::now,
+                                |request| desktop::create(&app, request),
+                                || desktop::list(&app),
+                                |id| desktop::cancel(&app, id),
+                            ))
+                        })
+                        .map_err(str::to_owned)?
+                    })
+                    .await
+                    .map_err(|_| "倒计时工具执行失败".to_string())?
+                } else if let Some(content) = attachment_edits.read(&call)? {
+                    Ok(content)
+                } else if let Some(edit) = tools::attachment_edit(&call)? {
+                    let key = tool_key.ok_or("暂时无法读取 API Key")?;
+                    execute_attachment_edit(
+                        app,
+                        id,
+                        &call.id,
+                        edit,
+                        &cancel,
+                        attachment_edits,
+                        EditModel {
+                            client,
+                            key,
+                            requests,
+                        },
+                    )
+                    .await
+                } else {
+                    execute_tool(app, id, &call, &cancel, tool_set).await
+                }
+            }
+            .await;
+            update(app, |state| state.record_tool_end(id, &call.id, &result))?;
+            result
         },
     )
     .await;
     let _ = update(app, |state| {
         state.finish_reply_with_memory(id, result, |staged| memory::commit_turn(app, id, staged))
     });
+}
+
+async fn authorize_archive_read(
+    app: &AppHandle,
+    turn: u64,
+    call: &ToolCall,
+    cancel: &CancellationToken,
+    permits: &Mutex<BTreeMap<String, CancellationToken>>,
+) -> Result<(), String> {
+    let Some(scope) = tool_history::lookup_access(call)? else {
+        return Ok(());
+    };
+    {
+        let mut permits = permits.lock().map_err(|_| "归档授权暂不可用")?;
+        if scope.continuing {
+            return if !cancel.is_cancelled()
+                && permits
+                    .get(&scope.key)
+                    .is_some_and(|permit| !permit.is_cancelled())
+            {
+                Ok(())
+            } else {
+                Err("归档授权已失效，请从第一页重新申请".into())
+            };
+        }
+        permits.remove(&scope.key);
+    }
+    update(app, |state| {
+        state.register_approval_preview(
+            turn,
+            &call.id,
+            ApprovalPreview::ConversationArchive(ArchiveApproval {
+                started_at: state.started_at(),
+                description: scope.description,
+            }),
+        )
+    })?;
+    let request = PermissionRequest {
+        invocation_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        requirement: PermissionRequirement::ConversationArchive(scope.key.clone()),
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(tools::CANCELLED.into()),
+        result = tools::authorize_tool(request, |request| async move { tool_authorization(app, turn, request) }) => result,
+    };
+    update(app, |state| state.finish_tool(turn, &call.id, None))?;
+    let authorized = result?;
+    permits
+        .lock()
+        .map_err(|_| "归档授权暂不可用")?
+        .insert(scope.key, authorized.validity);
+    Ok(())
 }
 
 pub(super) async fn read_required_key(

@@ -195,20 +195,21 @@ pub(super) enum PermissionRequirement {
     Directory { path: PathBuf },
     Bash(BashPermissions),
     WebSearch,
+    ConversationArchive(String),
 }
 impl PermissionRequirement {
     pub(super) fn file_target(&self) -> Option<(&Path, FileAccess)> {
         match self {
             Self::File { path, access } => Some((path, *access)),
             Self::Directory { path } => Some((path, FileAccess::Read)),
-            Self::Bash(_) | Self::WebSearch => None,
+            Self::Bash(_) | Self::WebSearch | Self::ConversationArchive(_) => None,
         }
     }
     pub(super) fn session_directories(&self) -> Vec<PathBuf> {
         match self {
             Self::File { path, .. } => path.ancestors().skip(1).map(Path::to_path_buf).collect(),
             Self::Directory { path } => path.ancestors().map(Path::to_path_buf).collect(),
-            Self::Bash(_) | Self::WebSearch => Vec::new(),
+            Self::Bash(_) | Self::WebSearch | Self::ConversationArchive(_) => Vec::new(),
         }
     }
 }
@@ -259,6 +260,7 @@ pub(super) struct Permissions {
     denied: HashSet<(u64, FileAccess, PathBuf)>,
     denied_bash: HashSet<(u64, BashPermissions)>,
     denied_web_search: Option<u64>,
+    denied_archive: HashSet<(u64, String)>,
     revision_cancel: CancellationToken,
 }
 impl Permissions {
@@ -285,6 +287,13 @@ impl Permissions {
         requirement: &PermissionRequirement,
         settings: &ToolPermissions,
     ) -> Check {
+        if let PermissionRequirement::ConversationArchive(scope) = requirement {
+            return if self.denied_archive.contains(&(turn, scope.clone())) {
+                Check::Deny
+            } else {
+                Check::Ask
+            };
+        }
         if matches!(requirement, PermissionRequirement::WebSearch)
             && self.denied_web_search == Some(turn)
         {
@@ -302,6 +311,7 @@ impl Permissions {
             }
             PermissionRequirement::Bash(permissions) => self.check_bash(turn, permissions),
             PermissionRequirement::WebSearch => Check::Ask,
+            PermissionRequirement::ConversationArchive(_) => Check::Ask,
         }
     }
     fn check_bash(&self, turn: u64, permissions: &BashPermissions) -> Check {
@@ -401,6 +411,7 @@ impl Permissions {
         self.denied.clear();
         self.denied_bash.clear();
         self.denied_web_search = None;
+        self.denied_archive.clear();
         super::execution::cancel(&self.revision_cancel);
         self.revision_cancel = CancellationToken::new();
     }
@@ -476,6 +487,24 @@ impl Permissions {
         }
         if matches!(requirement, PermissionRequirement::WebSearch) {
             return self.resolve_web_search(decision);
+        }
+        if let PermissionRequirement::ConversationArchive(scope) = requirement {
+            let scope = scope.clone();
+            let allowed = match decision {
+                ApprovalDecision::Once => true,
+                ApprovalDecision::Deny => false,
+                _ => return Err("归档回读只能允许本次或拒绝".into()),
+            };
+            let pending = self.pending.take().ok_or("这条授权请求已失效")?;
+            pending
+                .sender
+                .send(allowed)
+                .map_err(|_| "这条授权请求已失效")?;
+            if !allowed {
+                self.denied_archive
+                    .insert((pending.authorization.turn_id, scope));
+            }
+            return Ok(());
         }
         let (path, access) = requirement.file_target().ok_or("授权资源无效")?;
         let path = path.to_owned();

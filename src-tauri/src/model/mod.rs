@@ -153,7 +153,7 @@ pub(crate) struct AttachmentImageError {
     pub(crate) invalid_file: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) enum ChatMessage {
     System(String),
     User(String),
@@ -177,13 +177,13 @@ pub(crate) enum ChatMessage {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct ChatImage {
     pub(crate) label: String,
     pub(crate) data_url: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct ToolCall {
     pub(crate) id: String,
     pub(crate) name: String,

@@ -430,8 +430,11 @@ pub(super) fn request_tools(
     if memory.is_some_and(memory::Capture::proposing) {
         tools.push(memory_policy::definition());
     }
-    if matches!(tool_history, tool_history::Availability::Archived) {
+    if tool_history.has_tool_records() {
         tools.extend(tool_history::definitions());
+    }
+    if matches!(tool_history, tool_history::Availability::Compacted { .. }) {
+        tools.push(tool_history::turn_definition());
     }
     tools
 }
@@ -695,7 +698,11 @@ where
                     } else if name == coverage_tool {
                         (!coverage_open).then_some("本轮资料核对不可继续，请依据已有结果回答")
                     } else if tool_history::is_lookup(name) {
-                        (!lookup_open).then_some(tool_history::LOOKUP_ROUNDS_LIMIT)
+                        if !history_availability.offers_lookup(name) {
+                            Some("当前对话中没有可用的归档记录")
+                        } else {
+                            (!lookup_open).then_some(tool_history::LOOKUP_ROUNDS_LIMIT)
+                        }
                     } else {
                         (!ordinary_open).then_some(TOOL_ROUNDS_LIMIT)
                     }
@@ -879,10 +886,19 @@ where
         } else if call.name == LOAD_SKILL {
             skills.load(&call.arguments, &cancel).await
         } else if tool_history::is_lookup(&call.name) {
-            let archive = Arc::clone(tool_history);
-            tauri::async_runtime::spawn_blocking(move || archive.execute(call, evidence_room))
-                .await
-                .unwrap_or_else(|_| Err("暂时无法查询会话工具记录".into()))
+            async {
+                if tool_history::lookup_access(&call)?.is_some() {
+                    execute(call.clone(), cancel.clone()).await?;
+                }
+                if cancel.is_cancelled() {
+                    return Err(tools::CANCELLED.into());
+                }
+                let archive = Arc::clone(tool_history);
+                tauri::async_runtime::spawn_blocking(move || archive.execute(call, evidence_room))
+                    .await
+                    .unwrap_or_else(|_| Err("暂时无法查询会话归档".into()))
+            }
+            .await
         } else {
             execute(call, cancel.clone()).await
         };

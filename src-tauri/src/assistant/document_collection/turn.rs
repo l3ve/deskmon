@@ -93,7 +93,7 @@ struct Arguments {
     queries: Vec<String>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::assistant) struct Citation {
     pub(in crate::assistant) id: usize,
@@ -102,12 +102,14 @@ pub(in crate::assistant) struct Citation {
     location: Location,
     excerpt: String,
     #[serde(skip)]
-    root: CollectionRoot,
+    pub(in crate::assistant) root: Option<CollectionRoot>,
 }
 
 impl Citation {
     pub(in crate::assistant) fn open_path(&self) -> Result<PathBuf, String> {
         self.root
+            .as_ref()
+            .ok_or("原文件当前无法打开，仍可查看回答使用的原文")?
             .open_path(Path::new(&self.relative_path))
             .map_err(|_| "原文件当前无法打开，仍可查看回答使用的原文".into())
     }
@@ -233,7 +235,7 @@ impl Turn {
                 relative_path,
                 location,
                 excerpt,
-                root: self.snapshot.root().clone(),
+                root: Some(self.snapshot.root().clone()),
             });
             evidence.push(result);
         }
@@ -294,7 +296,7 @@ impl Turn {
                     relative_path: hit.relative_path,
                     location: hit.location,
                     excerpt: hit.excerpt,
-                    root: self.snapshot.root().clone(),
+                    root: Some(self.snapshot.root().clone()),
                 }),
         );
         Ok(output)

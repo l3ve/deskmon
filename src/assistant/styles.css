@@ -767,3 +767,45 @@
   color: var(--assistant-text);
   white-space: pre-wrap;
 }
+.assistant-archives {
+  width: min(32rem, calc(100vw - 2rem));
+  max-height: min(32rem, calc(100vh - 2rem));
+  padding: 1rem;
+  border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+  border-radius: 0.75rem;
+  background: Canvas;
+  color: CanvasText;
+}
+
+.assistant-archives::backdrop {
+  background: rgb(0 0 0 / 30%);
+}
+
+.assistant-archive-header,
+.assistant-archive-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.assistant-archive-header h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.assistant-archive-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.assistant-archive-row {
+  padding-block: 0.5rem;
+  border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+.assistant-archive-status:empty {
+  display: none;
+}

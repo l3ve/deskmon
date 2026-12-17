@@ -87,7 +87,7 @@ pub(crate) struct CandidateView {
     pub(crate) source: Source,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SavedEntry {
     pub(crate) topic_id: u64,

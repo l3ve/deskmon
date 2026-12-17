@@ -15,14 +15,14 @@ const MAX_TOTAL_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
 const MAX_ENCODED_IMAGES: usize = 32 * 1024 * 1024;
 pub(super) const IMAGE_UNSUPPORTED: &str = "当前对话模型不支持图片";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Kind {
     Text,
     Image,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Attachment {
     pub(super) id: u64,
@@ -58,6 +58,28 @@ pub(super) struct Shelf {
     next_id: u64,
     attachments: Vec<Attachment>,
     screenshots: HashMap<u64, tempfile::TempPath>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct SavedShelf {
+    next_id: u64,
+    attachments: Vec<Attachment>,
+    screenshots: Vec<u64>,
+}
+
+impl SavedShelf {
+    pub(super) fn discard_unsent(&mut self) -> Vec<u64> {
+        self.attachments.retain(|item| item.sent);
+        let mut removed = Vec::new();
+        self.screenshots.retain(|id| {
+            let keep = self.attachments.iter().any(|item| item.id == *id);
+            if !keep {
+                removed.push(*id);
+            }
+            keep
+        });
+        removed
+    }
 }
 
 pub(super) struct ScreenshotAttachment {
@@ -122,6 +144,44 @@ impl DropPreflight {
 }
 
 impl Shelf {
+    pub(super) fn saved(&self) -> SavedShelf {
+        let mut screenshots: Vec<_> = self.screenshots.keys().copied().collect();
+        screenshots.sort_unstable();
+        SavedShelf {
+            next_id: self.next_id,
+            attachments: self.attachments.clone(),
+            screenshots,
+        }
+    }
+
+    pub(super) fn screenshot_files(&self) -> impl Iterator<Item = (u64, PathBuf)> + '_ {
+        self.screenshots
+            .iter()
+            .map(|(&id, path)| (id, path.to_path_buf()))
+    }
+
+    pub(super) fn restore(
+        saved: SavedShelf,
+        png: impl Fn(u64) -> Result<Vec<u8>, String>,
+    ) -> Result<Self, String> {
+        let mut shelf = Self {
+            next_id: saved.next_id,
+            attachments: saved.attachments,
+            screenshots: HashMap::new(),
+        };
+        for id in saved.screenshots {
+            let item = shelf
+                .attachments
+                .iter_mut()
+                .find(|item| item.id == id)
+                .ok_or("对话截图引用已损坏")?;
+            let screenshot = ScreenshotAttachment::prepare(&std::env::temp_dir(), &png(id)?, true)?;
+            item.path = screenshot.path;
+            shelf.screenshots.insert(id, screenshot.file);
+        }
+        Ok(shelf)
+    }
+
     #[cfg(test)]
     pub(super) fn add(&mut self, paths: Vec<PathBuf>, supports_images: bool) -> AddedAttachments {
         self.accept(DropPreflight::inspect(paths, supports_images))

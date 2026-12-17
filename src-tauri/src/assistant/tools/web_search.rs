@@ -43,13 +43,13 @@ struct Results<'a> {
     results: &'a [WebSearchHit],
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(in crate::assistant) struct Display {
     query: String,
     results: Vec<Source>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Source {
     title: String,
     url: String,

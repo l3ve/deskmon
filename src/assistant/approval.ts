@@ -48,6 +48,19 @@ export class ApprovalView {
       case "webSearch":
         this.renderWebSearch(card.id, card.webSearch);
         break;
+      case "conversationArchive":
+        this.heading.textContent = "对话归档回读授权";
+        if (card.archive) {
+          const started = card.archive.startedAt;
+          const source = started === null ? "当前对话" : `当前对话 · ${new Date(started).toLocaleString()}`;
+          this.details.append(
+            element("p", "", source),
+            element("p", "assistant-approval-path", card.archive.description),
+            element("p", "", `授权范围内的原文将发送给 ${provider}。`),
+          );
+          this.actions.append(this.button("允许本次", card.id, () => ({ decision: "once" })));
+        }
+        break;
       default:
         this.renderFile(card, provider);
         break;

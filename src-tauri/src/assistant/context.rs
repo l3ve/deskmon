@@ -1,6 +1,6 @@
 use super::{tools::web_search, trace::TraceContext};
 use crate::model::{ChatClient, ChatError, ChatMessage, Completion, ContextWindow, ToolDefinition};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -107,6 +107,7 @@ pub(super) enum LimitReason {
     FollowUp,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Summary {
     pub(super) id: u64,
     pub(super) message: ChatMessage,

@@ -7,6 +7,7 @@ pub(crate) mod document_collection;
 mod execution;
 pub(crate) mod memory;
 mod permissions;
+mod persistence;
 mod preferences;
 mod session;
 pub(crate) mod skills;
