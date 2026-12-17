@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowUpRight,
   createElement as createLucideElement,
+  MousePointer2,
   Save,
   ScanText,
   Square,
@@ -13,6 +14,9 @@ import {
   X,
 } from "lucide";
 import {
+  annotationBounds,
+  findAnnotation,
+  moveAnnotation,
   renderAnnotations,
   type ScreenshotAnnotation,
   type ScreenshotDraft,
@@ -55,6 +59,19 @@ interface FeedbackState extends ScreenshotSaveError {
 
 interface TextDraft {
   position: ScreenshotPoint;
+}
+
+type AnnotationEdit =
+  | { kind: "create"; index: number }
+  | { kind: "move" | "delete"; index: number; previous: ScreenshotAnnotation };
+
+interface AnnotationMove {
+  index: number;
+  pointerId: number;
+  start: ScreenshotPoint;
+  bounds: ScreenshotRect;
+  original: ScreenshotAnnotation;
+  preview: ScreenshotAnnotation;
 }
 
 type LucideIcon = Parameters<typeof createLucideElement>[0];
@@ -152,12 +169,18 @@ export const mountScreenshot = (root: HTMLElement) => {
   image.draggable = false;
   const annotationCanvas = document.createElement("canvas");
   annotationCanvas.className = "screenshot-annotation-canvas";
+  const annotationSelection = createDiv("screenshot-annotation-selection");
+  annotationSelection.hidden = true;
+  const deleteAnnotationButton = createIconButton(
+    "删除标注", X, "screenshot-annotation-delete",
+  );
+  deleteAnnotationButton.hidden = true;
   const textArea = document.createElement("textarea");
   textArea.className = "screenshot-text-input";
   textArea.maxLength = 200;
   textArea.setAttribute("aria-label", "截图文字标注");
   textArea.hidden = true;
-  editor.append(image, annotationCanvas, textArea);
+  editor.append(image, annotationCanvas, annotationSelection, textArea);
 
   const toolbarStack = createDiv("screenshot-toolbar-stack");
   toolbarStack.hidden = true;
@@ -165,6 +188,7 @@ export const mountScreenshot = (root: HTMLElement) => {
   toolbar.setAttribute("role", "toolbar");
   toolbar.setAttribute("aria-label", "截图标注工具");
 
+  const selectButton = createIconButton("选择", MousePointer2);
   const rectangleButton = createIconButton("矩形", Square);
   const arrowButton = createIconButton("箭头", ArrowUpRight);
   const textButton = createIconButton("文字", Type);
@@ -192,6 +216,7 @@ export const mountScreenshot = (root: HTMLElement) => {
   saveLabel.textContent = "保存";
   saveButton.append(saveLabel);
   toolbar.append(
+    selectButton,
     rectangleButton,
     arrowButton,
     textButton,
@@ -217,10 +242,11 @@ export const mountScreenshot = (root: HTMLElement) => {
   feedbackActions.append(chooseDirectoryButton, restoreDesktopButton);
   feedback.append(feedbackMessage, feedbackActions);
   toolbarStack.append(toolbar, feedback);
-  overlay.append(fullMask, selectionFrame, editingMask, editor, toolbarStack);
+  overlay.append(fullMask, selectionFrame, editingMask, editor, toolbarStack, deleteAnnotationButton);
   root.replaceChildren(overlay);
 
   const toolButtons = new Map<ScreenshotTool, HTMLButtonElement>([
+    ["select", selectButton],
     ["rectangle", rectangleButton],
     ["arrow", arrowButton],
     ["text", textButton],
@@ -234,7 +260,10 @@ export const mountScreenshot = (root: HTMLElement) => {
   let selection: ScreenshotRect | null = null;
   let capture: ScreenshotCapturePayload | null = null;
   let activeTool: ScreenshotTool | null = null;
-  let annotations: ScreenshotAnnotation[] = [];
+  const annotations: ScreenshotAnnotation[] = [];
+  const annotationEdits: AnnotationEdit[] = [];
+  let selectedAnnotation: number | null = null;
+  let annotationMove: AnnotationMove | null = null;
   let draft: ScreenshotDraft | null = null;
   let drawingPointerId: number | null = null;
   let textDraft: TextDraft | null = null;
@@ -277,17 +306,64 @@ export const mountScreenshot = (root: HTMLElement) => {
     if (!selection || !capture) {
       return;
     }
+    const move = annotationMove;
+    const visibleAnnotations = move
+      ? annotations.map((annotation, index) => index === move.index ? move.preview : annotation)
+      : annotations;
     renderAnnotations(
       annotationCanvas,
       selection.width,
       selection.height,
-      annotations,
+      visibleAnnotations,
       draft,
     );
   };
 
+  const renderAnnotationSelection = () => {
+    const annotation = annotationMove?.preview
+      ?? (selectedAnnotation === null ? null : annotations[selectedAnnotation]);
+    const context = annotationCanvas.getContext("2d");
+    if (mode !== "editing" || !selection || !annotation || !context) {
+      annotationSelection.hidden = true;
+      deleteAnnotationButton.hidden = true;
+      return;
+    }
+
+    const bounds = annotationBounds(context, annotation);
+    positionRect(annotationSelection, bounds);
+    annotationSelection.hidden = false;
+    deleteAnnotationButton.hidden = false;
+    deleteAnnotationButton.disabled = saving || extracting || repairingDirectory || Boolean(annotationMove);
+    const button = deleteAnnotationButton.getBoundingClientRect();
+    const viewport = viewportSize();
+    const left = clamp(selection.x + bounds.x + bounds.width - button.width / 2, 0, viewport.width - button.width);
+    const bottomLimit = viewport.height - button.height;
+    let top = clamp(selection.y + bounds.y - button.height / 2, 0, bottomLimit);
+    const toolbar = toolbarStack.getBoundingClientRect();
+    if (
+      left < toolbar.right && left + button.width > toolbar.left
+      && top < toolbar.bottom && top + button.height > toolbar.top
+    ) {
+      const above = toolbar.top - button.height;
+      const below = toolbar.bottom;
+      if (above >= 0 && (below > bottomLimit || top - above <= below - top)) {
+        top = above;
+      } else if (below <= bottomLimit) {
+        top = below;
+      }
+    }
+    deleteAnnotationButton.style.left = `${left}px`;
+    deleteAnnotationButton.style.top = `${top}px`;
+  };
+
+  const updateEditorControlsPosition = () => {
+    updateToolbarPosition();
+    renderAnnotationSelection();
+  };
+
   const render = () => {
     const busy = saving || extracting;
+    const editingGesture = Boolean(draft || annotationMove);
     overlay.dataset.mode = mode;
     overlay.classList.toggle("is-busy", busy);
     const shadeState = screenshotShadeState(mode, Boolean(selection));
@@ -318,13 +394,14 @@ export const mountScreenshot = (root: HTMLElement) => {
       button.setAttribute("aria-pressed", String(active));
       button.disabled = busy;
     });
+    renderAnnotationSelection();
     undoButton.disabled =
-      busy || (!draft && !textDraft && annotations.length === 0);
+      busy || (!editingGesture && !textDraft && annotationEdits.length === 0);
     discardButton.disabled = saving;
-    saveButton.disabled = busy || repairingDirectory;
+    saveButton.disabled = busy || repairingDirectory || editingGesture;
     saveButton.setAttribute("aria-busy", String(saving));
     saveLabel.textContent = saving ? "保存中" : "保存";
-    extractButton.disabled = busy || repairingDirectory;
+    extractButton.disabled = busy || repairingDirectory || editingGesture;
     extractButton.setAttribute("aria-busy", String(extracting));
     extractLabel.textContent = extracting ? "识别中…" : "AI 文字提取";
     extractButton.title = `AI 文字提取 · 将选区发送给 ${capture?.providerName ?? "模型服务"}`;
@@ -340,7 +417,7 @@ export const mountScreenshot = (root: HTMLElement) => {
     restoreDesktopButton.disabled = repairingDirectory || busy;
 
     if (!toolbarStack.hidden) {
-      requestAnimationFrame(updateToolbarPosition);
+      requestAnimationFrame(updateEditorControlsPosition);
     }
   };
 
@@ -360,6 +437,11 @@ export const mountScreenshot = (root: HTMLElement) => {
     textArea.hidden = true;
   };
 
+  const addAnnotation = (annotation: ScreenshotAnnotation) => {
+    annotationEdits.push({ kind: "create", index: annotations.length });
+    annotations.push(annotation);
+  };
+
   const commitText = () => {
     if (!textDraft) {
       return;
@@ -368,7 +450,7 @@ export const mountScreenshot = (root: HTMLElement) => {
     const position = textDraft.position;
     cancelText();
     if (text.trim()) {
-      annotations.push({ kind: "text", position, text });
+      addAnnotation({ kind: "text", position, text });
     }
     redrawAnnotations();
   };
@@ -483,6 +565,8 @@ export const mountScreenshot = (root: HTMLElement) => {
       mode !== "editing" ||
       saving ||
       extracting ||
+      draft ||
+      annotationMove ||
       !activeTool ||
       event.button !== 0
     ) {
@@ -490,6 +574,24 @@ export const mountScreenshot = (root: HTMLElement) => {
     }
     event.preventDefault();
     const point = editorPoint(event);
+    if (activeTool === "select") {
+      const context = annotationCanvas.getContext("2d");
+      selectedAnnotation = context ? findAnnotation(context, annotations, point) : null;
+      if (context && selectedAnnotation !== null) {
+        const original = annotations[selectedAnnotation];
+        annotationMove = {
+          index: selectedAnnotation,
+          pointerId: event.pointerId,
+          start: point,
+          bounds: annotationBounds(context, original),
+          original,
+          preview: original,
+        };
+        annotationCanvas.setPointerCapture(event.pointerId);
+      }
+      render();
+      return;
+    }
     if (activeTool === "text") {
       commitText();
       startText(point);
@@ -504,7 +606,36 @@ export const mountScreenshot = (root: HTMLElement) => {
     render();
   };
 
+  const releaseAnnotationPointer = (pointerId: number) => {
+    if (annotationCanvas.hasPointerCapture(pointerId)) {
+      annotationCanvas.releasePointerCapture(pointerId);
+    }
+  };
+
+  const cancelAnnotationGesture = () => {
+    const pointerId = annotationMove?.pointerId ?? drawingPointerId;
+    annotationMove = null;
+    draft = null;
+    drawingPointerId = null;
+    if (pointerId !== null) releaseAnnotationPointer(pointerId);
+  };
+
+  const movePreview = (move: AnnotationMove, event: PointerEvent) => {
+    if (!selection) return move.original;
+    const point = editorPoint(event);
+    return moveAnnotation(move.original, move.bounds, {
+      x: point.x - move.start.x,
+      y: point.y - move.start.y,
+    }, selection);
+  };
+
   const updateAnnotation = (event: PointerEvent) => {
+    if (annotationMove?.pointerId === event.pointerId) {
+      annotationMove.preview = movePreview(annotationMove, event);
+      redrawAnnotations();
+      renderAnnotationSelection();
+      return;
+    }
     if (!draft || drawingPointerId !== event.pointerId) {
       return;
     }
@@ -513,15 +644,22 @@ export const mountScreenshot = (root: HTMLElement) => {
   };
 
   const finishAnnotation = (event: PointerEvent) => {
+    if (annotationMove?.pointerId === event.pointerId) {
+      const { index, original } = annotationMove;
+      const moved = movePreview(annotationMove, event);
+      cancelAnnotationGesture();
+      if (moved !== original) {
+        annotationEdits.push({ kind: "move", index, previous: original });
+        annotations[index] = moved;
+      }
+      render();
+      return;
+    }
     if (!draft || drawingPointerId !== event.pointerId) {
       return;
     }
     const completed = { ...draft, end: editorPoint(event) };
-    if (annotationCanvas.hasPointerCapture(event.pointerId)) {
-      annotationCanvas.releasePointerCapture(event.pointerId);
-    }
-    drawingPointerId = null;
-    draft = null;
+    cancelAnnotationGesture();
     const width = Math.abs(completed.end.x - completed.start.x);
     const height = Math.abs(completed.end.y - completed.start.y);
     const valid =
@@ -529,7 +667,7 @@ export const mountScreenshot = (root: HTMLElement) => {
         ? width >= 2 && height >= 2
         : Math.hypot(width, height) >= 4;
     if (valid) {
-      annotations.push(completed);
+      addAnnotation(completed);
     }
     redrawAnnotations();
     render();
@@ -540,9 +678,24 @@ export const mountScreenshot = (root: HTMLElement) => {
       return;
     }
     commitText();
-    draft = null;
+    cancelAnnotationGesture();
+    selectedAnnotation = null;
     activeTool = tool;
     redrawAnnotations();
+    render();
+  };
+
+  const deleteSelectedAnnotation = () => {
+    if (
+      mode !== "editing" || activeTool !== "select" || selectedAnnotation === null
+      || annotationMove || saving || extracting || repairingDirectory
+    ) {
+      return;
+    }
+    const index = selectedAnnotation;
+    const [previous] = annotations.splice(index, 1);
+    annotationEdits.push({ kind: "delete", index, previous });
+    selectedAnnotation = null;
     render();
   };
 
@@ -552,11 +705,19 @@ export const mountScreenshot = (root: HTMLElement) => {
     }
     if (textDraft) {
       cancelText();
-    } else if (draft) {
-      draft = null;
-      drawingPointerId = null;
+    } else if (draft || annotationMove) {
+      cancelAnnotationGesture();
     } else {
-      annotations.pop();
+      const edit = annotationEdits.pop();
+      if (edit?.kind === "create") {
+        annotations.splice(edit.index, 1);
+        if (selectedAnnotation === edit.index) selectedAnnotation = null;
+      } else if (edit?.kind === "move") {
+        annotations[edit.index] = edit.previous;
+      } else if (edit?.kind === "delete") {
+        annotations.splice(edit.index, 0, edit.previous);
+        selectedAnnotation = activeTool === "select" ? edit.index : null;
+      }
     }
     redrawAnnotations();
     render();
@@ -567,6 +728,8 @@ export const mountScreenshot = (root: HTMLElement) => {
       saving ||
       extracting ||
       repairingDirectory ||
+      draft ||
+      annotationMove ||
       mode !== "editing" ||
       !capture ||
       !selection
@@ -604,6 +767,8 @@ export const mountScreenshot = (root: HTMLElement) => {
       saving ||
       extracting ||
       repairingDirectory ||
+      draft ||
+      annotationMove ||
       mode !== "editing" ||
       !capture
     ) {
@@ -679,12 +844,13 @@ export const mountScreenshot = (root: HTMLElement) => {
   annotationCanvas.addEventListener("pointerdown", beginAnnotation);
   annotationCanvas.addEventListener("pointermove", updateAnnotation);
   annotationCanvas.addEventListener("pointerup", finishAnnotation);
-  annotationCanvas.addEventListener("pointercancel", () => {
-    draft = null;
-    drawingPointerId = null;
-    redrawAnnotations();
+  const onAnnotationPointerLost = (event: PointerEvent) => {
+    if (annotationMove?.pointerId !== event.pointerId && drawingPointerId !== event.pointerId) return;
+    cancelAnnotationGesture();
     render();
-  });
+  };
+  annotationCanvas.addEventListener("pointercancel", onAnnotationPointerLost);
+  annotationCanvas.addEventListener("lostpointercapture", onAnnotationPointerLost);
   textArea.addEventListener("pointerdown", (event) => event.stopPropagation());
   textArea.addEventListener("blur", () => {
     commitText();
@@ -694,6 +860,8 @@ export const mountScreenshot = (root: HTMLElement) => {
   toolbar.querySelectorAll("button").forEach((button) => {
     button.addEventListener("pointerdown", (event) => event.preventDefault());
   });
+  selectButton.addEventListener("click", () => selectTool("select"));
+  deleteAnnotationButton.addEventListener("click", deleteSelectedAnnotation);
   rectangleButton.addEventListener("click", () => selectTool("rectangle"));
   arrowButton.addEventListener("click", () => selectTool("arrow"));
   textButton.addEventListener("click", () => selectTool("text"));
@@ -721,7 +889,7 @@ export const mountScreenshot = (root: HTMLElement) => {
       void invoke("cancel_screenshot_task");
     }
   });
-  window.addEventListener("resize", updateToolbarPosition);
+  window.addEventListener("resize", updateEditorControlsPosition);
 
   void listen<ScreenshotEditingPayload>(
     "deskmon-screenshot-capturing",
