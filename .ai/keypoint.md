@@ -28,7 +28,7 @@
 - `src-tauri/src/assistant/`: `session.rs` 管会话、聊天记录和模型历史，`context.rs` 管 token 估算、85% 门槛和历史压缩，`turn.rs` 管模型与工具编排，`desktop.rs` 管窗口、命令和事件发布，`preferences.rs` 定义助手配置。
 - `src-tauri/src/assistant/persistence.rs` 管当前对话事务、截图副本、工具记录及结束后期限，`tool_history.rs` 管模型可用的归档索引与分页回读。
 - `src-tauri/src/assistant/skills/` 管本地 Skill 登记、目录验证、按轮加载和管理命令。
-- `src-tauri/src/assistant/memory/` 管个性记忆。采集、作用域与检索规则从 `policy.rs` 接入，`store/mod.rs` 拥有计分、删除、撤销与本机原子写入，`store/organization.rs` 管整理提案、作用域快照和恢复，`desktop.rs` 编排模型与管理命令。
+- `src-tauri/src/assistant/memory/` 管个性记忆。`writing/` 定义自动提取与复核，`store/writing.rs` 管四类正文和片段写入，`store/mod.rs` 负责本机事务，`desktop.rs` 编排模型与桌面命令。`src/assistant/memory.ts` 呈现四栏编辑。
 - `src-tauri/src/assistant/tools/bash.rs` 管 Bash 工具参数与授权声明，`platform/bash/` 管 macOS 沙箱和进程生命周期。
 - `src-tauri/src/assistant/document_collection/` 管资料集授权根、文件提取、本地 SQLite/FTS5、后台更新、按轮索引版本和资料引用。
 - `src-tauri/src/assistant/document_collection/semantic_model/` 管本地模型下载、兼容校验和 ONNX 编码。设置状态从资料集命令返回，模型与分词器在应用数据目录按工件版本缓存。
@@ -189,7 +189,8 @@
 - 个性记忆在显式附件与 Skill 分配容量后，按存储顺序将预算内所有可用主题整组加入提示词，作用域和条件交由模型解释。自动提案仅在本轮成功后写入，记忆工具载荷退出后续历史。日志 `memoryContextBytes` 同时包含自动采集指令，验证具体词条是否注入要检查组装后的提示词，并用空历史隔离会话内回忆。
 - 「整理记忆」用一次对话模型请求归组和命名。归组结果按 ID 保留原词条，模型单独列出明确的同义合并和复合词条拆分。确认后整批应用，停用与撤销历史保留原状态。同作用域后续写入使预览失效。撤销只恢复整理涉及的主题，并保护其他写入。新组从已有证据确定最新加分，沿用手调后的基础权重；旧保存提示可以跟随合并后的候选。见 PRD 017 第 8 节。
 - 自动记忆由模型判断长期性和原意、生成主题与词条。程序按本轮用户原话、字段、凭据、作用域和已有主题 ID 校验；有效 ID 沿用同作用域和条件下的现有主题，明确替换单独核对用户的更正依据。
-- PRD 029 的自动写入先提案、再单独复核，最后由成功的当前回复提交。适用对象和条件写进独立词条正文。压缩摘要不参与证据核对。明确替换更新原标识，同义合并，不同条件的约定可以并存。PRD 017 继续描述读取和管理，写入使用独立兼容分组接入现有界面。
+- PRD 029 的管理页直接读写四类连续正文，同栏编辑按当前正文核对冲突。自动写入逐项提案并独立复核，程序用内部片段定位。修改手工编辑的片段需准确引用要替换的内容，保留相邻原文。旧版未分类记录退出当前对话和管理页。压缩摘要不参与证据核对。
+- 主动记忆意图由模型按语义判定，和候选一起通过 `propose_memory` 返回。对话模型漏交判断时补问一次，仅接受主动请求的候选。日志 `memory_request_decision` 标识补问，写入仍经过原文准入和独立复核。
 - 自动提案 `reaffirm` 以候选 ID 和本轮原话为依据，沿用已提交的主题、条件与词条内容。`new` 仅描述本轮新增的独立事实或新值。已提交快照的版本约束贯穿暂存到写入，继续由存储处理同轮去重与冲突。
 - 有明确后续用途的近期偏好可入库，保留时间和适用场景，由模型结合更新时间使用。记忆工具按提案序号反馈拒绝原因，证据错误可由模型重新摘录本轮原话重试，完整工具载荷继续脱敏。
 - 自动记忆按 `turnId` 排查。`memoryToolCallCount` 表示模型调用次数，`memory_proposal_validation` 记录脱敏后的模型主题及拒绝原因，`memory_commit` 记录暂存数、保存数和入库状态。历史日志缺少这些事件时，用原话和模拟提案重放 `Capture::stage`。

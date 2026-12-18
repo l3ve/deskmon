@@ -78,7 +78,7 @@ class AssistantController {
     render();
     if (!this.revealTarget() && followingReply) this.scrollToReply();
   });
-  private readonly memory = new AssistantMemory(this.messages, () => this.snapshot);
+  private readonly memory = new AssistantMemory();
   private readonly archives = new ConversationArchives();
   private readonly approval = new ApprovalView(response => this.resolveApproval(response));
   private readonly conflict = element("section", "assistant-approval");
@@ -119,7 +119,7 @@ class AssistantController {
     mark.setAttribute("aria-hidden", "true");
     title.append(mark, element("h1", "", "AI 对话"));
     const headerActions = element("div", "assistant-actions");
-    headerActions.append(this.memory.selectionButton, this.memory.openButton, this.archives.button, this.reset);
+    headerActions.append(this.memory.openButton, this.archives.button, this.reset);
     header.append(title, headerActions);
 
     this.keyPrompt.append(this.keyCopy, this.openSettings);
@@ -133,7 +133,7 @@ class AssistantController {
     this.stream.tabIndex = 0;
     this.conflict.hidden = true;
     this.conflict.setAttribute("aria-label", "附件修改冲突");
-    this.stream.append(this.emptyState, this.messages, this.memory.manualFeedback, this.approval.root, this.conflict, this.replyStatus);
+    this.stream.append(this.emptyState, this.messages, this.approval.root, this.conflict, this.replyStatus);
     const workspace = element("section", "assistant-workspace");
     this.sessionPermissions.append(this.sessionSummary, this.sessionList);
     this.collectionStatus.setAttribute("role", "status");
@@ -303,7 +303,6 @@ class AssistantController {
     const scopeChanged = previous && previous.scopeId !== snapshot.scopeId;
     this.snapshot = snapshot;
     if (scopeChanged) {
-      this.memory.resetChat();
       this.markdown.clear();
       this.messages.replaceChildren();
       this.attachments = [];

@@ -1,8 +1,8 @@
 use super::{
     policy,
     turn::{Capture, Feedback, Staged},
-    Action, ApplyResult, Draft, Evidence, OrganizationPreview, SavedEntry, ScopeTarget, Snapshot,
-    Source, Store, ORGANIZATION_PROMPT,
+    Action, ApplyResult, Draft, Evidence, MemoryType, OrganizationPreview, SavedEntry, ScopeTarget,
+    SectionSnapshot, Snapshot, Source, Store, ORGANIZATION_PROMPT,
 };
 use crate::{
     assistant::{
@@ -125,7 +125,11 @@ pub(in crate::assistant) fn prepare(
     authored: String,
     budget: usize,
 ) -> Option<Capture> {
-    let snapshot = Runtime::get(app).store(app).ok()?.snapshot().ok()?;
+    let mut snapshot = Runtime::get(app).store(app).ok()?.snapshot().ok()?;
+    snapshot.topics.retain_mut(|topic| {
+        topic.candidates.retain(|entry| entry.memory_type.is_some());
+        !topic.candidates.is_empty()
+    });
     Capture::prepare(snapshot, authored, budget)
 }
 
@@ -141,13 +145,34 @@ pub(in crate::assistant) fn commit_turn(app: &AppHandle, id: u64, staged: Staged
     match result {
         Ok(result) => Feedback {
             saved: result.saved,
-            error: None,
+            ..Feedback::default()
         },
         Err(error) => Feedback {
-            saved: Vec::new(),
             error: Some(error),
+            ..Feedback::default()
         },
     }
+}
+
+#[tauri::command]
+pub(crate) fn assistant_memory_sections(window: WebviewWindow) -> Result<SectionSnapshot, String> {
+    require_window(&window, WINDOW)?;
+    Runtime::get(window.app_handle())
+        .store(window.app_handle())?
+        .sections()
+}
+
+#[tauri::command]
+pub(crate) fn assistant_memory_replace_section(
+    window: WebviewWindow,
+    memory_type: MemoryType,
+    expected_text: String,
+    text: String,
+) -> Result<SectionSnapshot, String> {
+    require_window(&window, WINDOW)?;
+    Runtime::get(window.app_handle())
+        .store(window.app_handle())?
+        .replace_section(memory_type, &expected_text, &text)
 }
 
 #[tauri::command]

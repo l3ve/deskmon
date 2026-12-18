@@ -22,6 +22,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_TOOL_ROUNDS: u8 = 3;
+const MAX_MEMORY_ROUNDS: u8 = 3;
 const MAX_WEB_ROUNDS_WITHOUT_REQUESTS: u8 = 2;
 const TOOL_ROUNDS_LIMIT: &str = "这轮对话的工具调用次数已达到上限";
 pub(super) const REPLY_CHART_PROMPT: &str = concat!("\n\n", include_str!("reply-charts.md"));
@@ -65,6 +66,7 @@ pub(super) struct TurnResult {
     pub(super) document_coverage: Option<document_collection::Report>,
     pub(super) has_attachment_reference: bool,
     pub(super) memory: Option<memory::Staged>,
+    pub(super) explicit_memory: bool,
 }
 
 pub(super) struct TurnContext {
@@ -521,6 +523,7 @@ where
         }
     }
     let mut tool_rounds = 0;
+    let mut memory_rounds = 0;
     let mut lookup_rounds = 0;
     let mut web_rounds_without_requests = 0;
     let mut search_stop: Option<web_search::Stop> = None;
@@ -529,6 +532,8 @@ where
 
     loop {
         let ordinary_open = tool_rounds < MAX_TOOL_ROUNDS;
+        let memory_open = memory_rounds < MAX_MEMORY_ROUNDS
+            && memory.as_ref().is_some_and(memory::Capture::proposing);
         let lookup_open = lookup_rounds < tool_history::MAX_LOOKUP_ROUNDS;
         let web_search_open = client.supports_web_search() && search_stop.is_none();
         let coverage_open = documents
@@ -539,6 +544,7 @@ where
             .iter()
             .filter(|tool| {
                 !answer_without_tools
+                    && (tool.name != memory_policy::TOOL_NAME || memory_open)
                     && (tool.name != web_search::NAME || web_search_open)
                     && (tool.name != coverage_tool || coverage_open)
                     && (!tool_history::is_lookup(tool.name) || lookup_open)
@@ -630,46 +636,20 @@ where
                 skills.account_for(message_bytes([&message]));
                 messages.push(message);
                 on_text("");
-                let staged_memory = match memory.take() {
-                    Some(capture) if capture.candidate_count() > 0 => {
-                        let proposed = capture.candidate_count();
-                        if let Some(review) =
-                            capture.review_request(&messages[original_history_start..turn_start])
-                        {
-                            // The independent request contains raw dialogue and memory evidence.
-                            // Only its outcome is traced, even if the model answers in plain text.
-                            let response = client
-                                .complete_required_tool(
-                                    key,
-                                    &review.messages,
-                                    &review.tool,
-                                    &context.cancel,
-                                )
-                                .await;
-                            context.requests.add_usage(
-                                response.as_ref().ok().and_then(Completion::total_tokens),
-                            );
-                            let outcome =
-                                response.map_err(|_| "model_error").and_then(|response| {
-                                    capture
-                                        .finish(review, response)
-                                        .map_err(|_| "invalid_review")
-                                });
-                            trace.record("memory_review", || match &outcome {
-                                Ok(staged) => json!({"status":"checked","proposed":proposed,
-                                    "accepted":staged.as_ref().map_or(0, |staged| staged.changes.len())}),
-                                Err(reason) => json!({"status":reason,"proposed":proposed,"accepted":0}),
-                            });
-                            outcome.ok().flatten()
-                        } else {
-                            trace.record(
-                                "memory_review",
-                                || json!({"status":"unavailable","proposed":proposed,"accepted":0}),
-                            );
-                            None
-                        }
+                let (staged_memory, explicit_memory) = match memory.take() {
+                    Some(capture) => {
+                        capture
+                            .complete(
+                                client,
+                                key,
+                                &messages[original_history_start..turn_start],
+                                &context.cancel,
+                                &trace,
+                                |usage| context.requests.add_usage(usage),
+                            )
+                            .await
                     }
-                    _ => None,
+                    None => (None, false),
                 };
                 let mut history = if uses_attachments || skills.has_loaded() {
                     // Tool calls and results can quote attachment or Skill contents.
@@ -693,6 +673,7 @@ where
                         .and_then(document_collection::Turn::into_citations),
                     has_attachment_reference,
                     memory: staged_memory,
+                    explicit_memory,
                 });
             }
             Completion::ToolCalls {
@@ -704,16 +685,21 @@ where
                     coverage_open && calls.iter().any(|call| call.name == coverage_tool);
                 let runs_lookup =
                     lookup_open && calls.iter().any(|call| tool_history::is_lookup(&call.name));
+                let runs_memory = memory_open
+                    && calls
+                        .iter()
+                        .any(|call| call.name == memory_policy::TOOL_NAME);
                 let runs_ordinary = ordinary_open
                     && calls.iter().any(|call| {
                         call.name != web_search::NAME
                             && call.name != coverage_tool
+                            && call.name != memory_policy::TOOL_NAME
                             && !tool_history::is_lookup(&call.name)
                     });
                 let unsupported_web_call =
                     ordinary_open && has_web_calls && !client.supports_web_search();
                 if search_stop.is_some() && has_web_calls {
-                    if !runs_ordinary && !runs_coverage && !runs_lookup {
+                    if !runs_ordinary && !runs_coverage && !runs_lookup && !runs_memory {
                         answer_without_tools = true;
                         add_system_guidance(
                             &mut messages[0],
@@ -728,6 +714,7 @@ where
                     || runs_ordinary
                     || runs_coverage
                     || runs_lookup
+                    || runs_memory
                     || unsupported_web_call)
                 {
                     if !calls.is_empty()
@@ -751,11 +738,16 @@ where
                 if runs_lookup {
                     lookup_rounds += 1;
                 }
+                if runs_memory {
+                    memory_rounds += 1;
+                }
                 let remaining_at_start =
                     context.web_search.as_ref().map(web_search::Turn::remaining);
                 let blocked = |name: &str| {
                     if name == web_search::NAME {
                         (!web_search_open).then_some("当前模型服务不支持网页搜索")
+                    } else if name == memory_policy::TOOL_NAME {
+                        (!memory_open).then_some("本轮记忆判断已结束")
                     } else if name == coverage_tool {
                         (!coverage_open).then_some("本轮资料核对不可继续，请依据已有结果回答")
                     } else if tool_history::is_lookup(name) {
@@ -922,6 +914,7 @@ where
                 Ok(report) => {
                     trace.record("memory_proposal_validation", || {
                         json!({"toolCallId": call_id, "stagedCount": report.staged_count,
+                            "explicitRequest": report.explicit_request,
                             "proposals": report.proposals})
                     });
                     Ok(report.tool_result())

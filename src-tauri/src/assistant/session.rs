@@ -1355,7 +1355,7 @@ impl Session {
         match result {
             Ok(mut turn) => {
                 let trace = self.trace_scope().turn(id);
-                let feedback = turn.memory.map(|staged| {
+                let mut feedback = turn.memory.map(|staged| {
                     let staged_count = staged.changes.len();
                     let feedback = commit_memory(staged);
                     trace.record("memory_commit", || {
@@ -1376,6 +1376,11 @@ impl Session {
                     });
                     feedback
                 });
+                if turn.explicit_memory {
+                    feedback
+                        .get_or_insert_with(MemoryFeedback::default)
+                        .report_no_write();
+                }
                 if let Some(index) = display_index {
                     self.messages[index].total_tokens = turn.total_tokens;
                     self.messages[index].used_skills = turn.used_skills;

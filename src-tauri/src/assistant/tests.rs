@@ -679,6 +679,7 @@ fn add_completed_turn(state: &mut Session, user: &str, assistant: &str) {
                 document_coverage: None,
                 has_attachment_reference: false,
                 memory: None,
+                explicit_memory: false,
             }),
         )
         .unwrap();
@@ -1407,13 +1408,29 @@ async fn new_chat_sends_saved_memory_without_a_text_match() {
             system.contains(fact),
             "saved name is missing from the prompt"
         );
+        let (socket, decision) = recv_request(&listener);
+        assert_eq!(
+            decision["tool_choice"]["function"]["name"],
+            "propose_memory"
+        );
+        let arguments = json!({"explicitRequest":false,"proposals":[{
+            "action":"new","memoryType":"个人背景","text":"用户不记得自己的名字","evidence":question
+        }]});
+        reply(
+            socket,
+            json!({"tool_calls":[{"index":0,"id":"decision","type":"function",
+            "function":{"name":"propose_memory","arguments":arguments.to_string()}}]}),
+            "tool_calls",
+        );
     });
     let mut session = Session::default();
     let mut context = session.begin_reply(question.into(), "提示".into()).unwrap();
     context.memory = Capture::prepare(snapshot, question.into(), 12_000);
-    complete_turn(&client, "sk-test", context, |_| {})
+    let result = complete_turn(&client, "sk-test", context, |_| {})
         .await
         .unwrap();
+    assert!(result.memory.is_none());
+    assert!(!result.explicit_memory);
     server.join().unwrap();
 }
 
@@ -1448,7 +1465,11 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
             tool["function"]["parameters"]["properties"]["proposals"]["items"]["required"],
             json!(["action", "text", "memoryType", "evidence"])
         );
-        let arguments = json!({"proposals":[
+        assert_eq!(
+            tool["function"]["parameters"]["required"],
+            json!(["explicitRequest", "proposals"])
+        );
+        let arguments = json!({"explicitRequest":false,"proposals":[
             {"action":"new","memoryType":"偏好与习惯","text":"提交说明使用中文","evidence":rule},
             {"action":"new","memoryType":"个人背景","text":"用户现居杭州","evidence":residence},
             {"action":"new","memoryType":"个人背景","text":"用户现居杭州","evidence":background},
@@ -1530,7 +1551,7 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
                 )
                 .unwrap()
                 .saved,
-            error: None,
+            ..Feedback::default()
         })
         .unwrap();
     let snapshot = serde_json::to_value(session.snapshot()).unwrap();
@@ -1656,11 +1677,12 @@ fn memory_commit_trace_distinguishes_no_changes_and_write_failure() {
                     memory_type: MemoryType::Background,
                 })],
             }),
+            explicit_memory: false,
         };
         session
             .finish_reply_with_memory(context.id, Ok(result), |_| Feedback {
-                saved: Vec::new(),
                 error: error.map(str::to_owned),
+                ..Feedback::default()
             })
             .unwrap();
     }
@@ -1715,7 +1737,7 @@ async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
         let tool_call = |id, proposals| {
             json!({"tool_calls":[{
                 "index":0, "id":id, "type":"function",
-                "function":{"name":TOOL_NAME, "arguments":json!({"proposals":proposals}).to_string()},
+                "function":{"name":TOOL_NAME, "arguments":json!({"explicitRequest":false,"proposals":proposals}).to_string()},
             }]})
         };
         let tool_result = |body: &Value| {
@@ -1834,6 +1856,126 @@ fn memory_review_reply(socket: BufReader<TcpStream>, decisions: Vec<Value>) {
 }
 
 #[tokio::test]
+async fn an_explicit_memory_request_recovers_a_missing_proposal_and_reports_the_result() {
+    use crate::assistant::memory::{
+        turn::{Capture, Feedback},
+        Evidence, Source, Store,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let first_text = "以后聊天时，请把我是新苏州人当作我的背景。";
+    let second_text = "请记住，这份文件只改这一次。";
+    let identity = "用户是新苏州人。";
+    let server = thread::spawn(move || {
+        for (text, proposals) in [
+            (
+                first_text,
+                vec![
+                    json!({"action":"new","memoryType":"个人背景","text":identity,"evidence":first_text}),
+                ],
+            ),
+            (second_text, vec![]),
+        ] {
+            let (socket, main) = recv_request(&listener);
+            assert!(main["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "propose_memory"));
+            reply(socket, json!({"content":"好的，记住了。"}), "stop");
+
+            let (socket, extraction) = recv_request(&listener);
+            assert_eq!(extraction["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                extraction["tool_choice"]["function"]["name"],
+                "propose_memory"
+            );
+            let input: Value =
+                serde_json::from_str(extraction["messages"][1]["content"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(
+                input["dialogue"].as_array().unwrap().last().unwrap()["text"],
+                text
+            );
+            reply(
+                socket,
+                json!({"tool_calls":[{"index":0,"id":"explicit","type":"function",
+                "function":{"name":"propose_memory","arguments":json!({"explicitRequest":true,"proposals":proposals}).to_string()}}]}),
+                "tool_calls",
+            );
+
+            if text == first_text {
+                let (socket, review) = recv_request(&listener);
+                assert_eq!(
+                    review["tool_choice"]["function"]["name"],
+                    "return_memory_review"
+                );
+                memory_review_reply(
+                    socket,
+                    vec![direct_memory_review(0, first_text, "background")],
+                );
+            }
+        }
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("memory.json");
+    let store = Store::open(path.clone()).unwrap();
+    let mut session = Session::default();
+    for text in [first_text, second_text] {
+        let mut context = session.begin_reply(text.into(), "提示".into()).unwrap();
+        let id = context.id;
+        context.memory = Capture::prepare(store.snapshot().unwrap(), text.into(), 12_000);
+        let result = complete_turn(&client, "sk-test", context, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(result.messages.len(), 2);
+        session.append_reply(id, "好的，记住了。").unwrap();
+        session
+            .finish_reply_with_memory(id, Ok(result), |staged| {
+                assert_eq!(text, first_text);
+                let result = store
+                    .apply_writes(
+                        staged.changes,
+                        Evidence {
+                            source: Source::Auto,
+                            key: "explicit-test".into(),
+                        },
+                        staged.revision,
+                    )
+                    .unwrap();
+                Feedback {
+                    saved: result.saved,
+                    ..Feedback::default()
+                }
+            })
+            .unwrap();
+    }
+    server.join().unwrap();
+    let snapshot = serde_json::to_value(session.snapshot()).unwrap();
+    assert_eq!(
+        snapshot["messages"][1]["memoryFeedback"]["saved"][0]["text"],
+        identity
+    );
+    assert_eq!(
+        snapshot["messages"][3]["memoryFeedback"]["saved"],
+        json!([])
+    );
+    assert_eq!(
+        snapshot["messages"][3]["memoryFeedback"]["notice"],
+        "本轮没有新增或修改个性记忆。"
+    );
+    let reopened = serde_json::to_value(Store::open(path).unwrap().sections().unwrap()).unwrap();
+    assert_eq!(reopened["sections"][0]["text"], identity);
+}
+
+#[tokio::test]
 async fn memory_proposals_retry_calendar_years_absent_from_the_users_words() {
     use crate::assistant::memory::{turn::Capture, Snapshot};
 
@@ -1848,7 +1990,7 @@ async fn memory_proposals_retry_calendar_years_absent_from_the_users_words() {
     let server = thread::spawn(move || {
         let propose = |id, text| {
             json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{
-                "name":"propose_memory","arguments":json!({"proposals":[
+                "name":"propose_memory","arguments":json!({"explicitRequest":false,"proposals":[
                     {"action":"new","memoryType":"持续事项","text":text,"evidence":utterance}
                 ]}).to_string()
             }}]})
@@ -1928,7 +2070,7 @@ async fn complete_memory_scenario(
             socket,
             json!({"tool_calls":[{
                 "index":0,"id":"memory","type":"function","function":{
-                    "name":"propose_memory","arguments":json!({"proposals":proposals}).to_string()
+                    "name":"propose_memory","arguments":json!({"explicitRequest":false,"proposals":proposals}).to_string()
                 }
             }]}),
             "tool_calls",
@@ -1959,7 +2101,10 @@ async fn complete_memory_scenario(
                 )
                 .unwrap()
                 .saved;
-            Feedback { saved, error: None }
+            Feedback {
+                saved,
+                ..Feedback::default()
+            }
         })
         .unwrap();
     serde_json::to_value(session.snapshot()).unwrap()["messages"]
@@ -1988,7 +2133,7 @@ async fn repeated_memory_calls_do_not_fail_the_chat_reply() {
                 socket,
                 json!({"tool_calls":[{
                     "index":0,"id":format!("memory_{attempt}"),"type":"function",
-                    "function":{"name":"propose_memory","arguments":"{\"proposals\":[]}"}
+                    "function":{"name":"propose_memory","arguments":"{\"explicitRequest\":false,\"proposals\":[]}"}
                 }]}),
                 "tool_calls",
             );
@@ -2198,12 +2343,18 @@ struct MemoryAcceptanceCase {
     #[serde(default)]
     excludes: Vec<String>,
     #[serde(default)]
+    contains_once: Vec<String>,
+    #[serde(default)]
     existing: Vec<crate::assistant::memory::writing::EntryContent>,
+    #[serde(default)]
+    manual: Vec<crate::assistant::memory::writing::EntryContent>,
     count: Option<usize>,
     #[serde(default, rename = "retainFirstExistingId")]
     retain_first_existing_id: bool,
     #[serde(default, rename = "expectsMerge")]
     expects_merge: bool,
+    #[serde(rename = "explicitRequest")]
+    explicit_request: Option<bool>,
 }
 
 #[tokio::test]
@@ -2282,6 +2433,9 @@ async fn check_memory_acceptance(
             0,
         )?;
     }
+    for document in case.manual {
+        store.replace_section(document.memory_type, "", &document.text)?;
+    }
     let before = store.snapshot()?;
     let mut session = Session::default();
     let (current, history) = case.dialogue.split_last().unwrap();
@@ -2308,6 +2462,12 @@ async fn check_memory_acceptance(
     )
     .await
     .map_err(|error| error.to_string())?;
+    if case
+        .explicit_request
+        .is_some_and(|expected| expected != result.explicit_memory)
+    {
+        return Err("显式记忆意图判断与预期不符".into());
+    }
     session.finish_reply_with_memory(id, Ok(result), |staged| {
         match store.apply_writes(
             staged.changes,
@@ -2319,11 +2479,11 @@ async fn check_memory_acceptance(
         ) {
             Ok(result) => Feedback {
                 saved: result.saved,
-                error: None,
+                ..Feedback::default()
             },
             Err(error) => Feedback {
-                saved: vec![],
                 error: Some(error),
+                ..Feedback::default()
             },
         }
     })?;
@@ -2375,7 +2535,11 @@ async fn check_memory_acceptance(
         && case
             .excludes
             .iter()
-            .all(|word| !folded.contains(&word.to_lowercase()));
+            .all(|word| !folded.contains(&word.to_lowercase()))
+        && case
+            .contains_once
+            .iter()
+            .all(|word| folded.matches(&word.to_lowercase()).count() == 1);
     correct
         .then_some(())
         .ok_or_else(|| format!("类型或正文与预期不符：{types:?} {texts}"))
@@ -2398,7 +2562,7 @@ async fn automatic_memory_writes_only_the_entries_supported_by_independent_revie
             socket,
             json!({"tool_calls":[{
                 "index":0,"id":"memory","type":"function","function":{
-                    "name":"propose_memory","arguments":json!({"proposals":[
+                    "name":"propose_memory","arguments":json!({"explicitRequest":false,"proposals":[
                         {"action":"new","memoryType":"个人背景","text":"用户常住杭州。","evidence":"我常住杭州"},
                         {"action":"new","memoryType":"偏好与习惯","text":"给同事的文档用英文。","evidence":"这次给同事的文档用英文"}
                     ]}).to_string()
@@ -2461,7 +2625,7 @@ async fn automatic_memory_writes_only_the_entries_supported_by_independent_revie
                 .unwrap();
             crate::assistant::memory::turn::Feedback {
                 saved: result.saved,
-                error: None,
+                ..Default::default()
             }
         })
         .unwrap();
@@ -2496,6 +2660,7 @@ fn memory_cannot_commit_after_the_original_reply_was_cancelled() {
             revision: 0,
             changes: Vec::new(),
         }),
+        explicit_memory: false,
     };
     assert!(session
         .finish_reply_with_memory(context.id, Ok(result), |_| {

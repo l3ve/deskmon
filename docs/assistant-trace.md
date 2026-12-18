@@ -36,7 +36,8 @@ jq -c 'select(.type == "llm_request") | {turnId, requestId, body: .data.body}' /
 | 事件 | 如何判断 |
 | --- | --- |
 | `llm_request` / `llm_response` | 在请求的 `body.tools` 中查看是否提供 `propose_memory`。响应的 `memoryToolCallCount` 缺省表示未调用。 |
-| `memory_proposal_validation` | `toolCallId` 对应模型调用。每条提案按提交顺序记录 `action`、已有词条的 `candidateId` 及 `rejection`。`rejection` 为 `null` 表示已暂存等待复核。格式错误以 `error` 记录。 |
+| `memory_proposal_validation` | `toolCallId` 对应模型调用。`explicitRequest` 是模型判定的主动保存意图。每条提案按提交顺序记录 `action`、已有词条的 `candidateId` 及 `rejection`。`rejection` 为 `null` 表示已暂存等待复核。格式错误以 `error` 记录。 |
+| `memory_request_decision` | 对话模型漏交结构化判断时补问一次。记录 `explicitRequest`、候选校验结果及 `stagedCount`，或请求失败类别。完整提示、原话和模型输出保持私密。旧版同类事件叫 `memory_explicit_extraction`。 |
 | `memory_review` | `proposed` 是候选数量，`accepted` 是复核后通过本地准入检查的数量。`status` 区分完成、请求失败、复核结果无效及无法构建请求。日志仅记录状态与计数，复核输入、证据和模型输出保持私密。 |
 | `memory_commit` | 提交已暂存的提案时记录 `stagedCount`、`savedCount` 和 `status`。`saved` 表示有词条入库，`no_changes` 表示提交未产生新记录，`failed` 会附上本地提交错误。取消或模型回复失败可以对照 `cancel_requested`、`turn_cancelled` 或 `turn_error`。 |
 
@@ -45,7 +46,7 @@ jq -c 'select(.type == "llm_request") | {turnId, requestId, body: .data.body}' /
 模型会在工具结果中收到被拒提案的序号和原因。找不到本轮引文时，结果附带重新摘录原话的提示。模型重提时，同一轮会出现另一条 `memory_proposal_validation`。完整工具结果继续按原规则脱敏。
 
 ```sh
-jq -c 'select(.type == "memory_proposal_validation" or .type == "memory_review" or .type == "memory_commit") | {turnId, type, data}' /path/to/conversation.jsonl
+jq -c 'select(.type == "memory_proposal_validation" or .type == "memory_request_decision" or .type == "memory_review" or .type == "memory_commit") | {turnId, type, data}' /path/to/conversation.jsonl
 ```
 
 ## 资料集检索日志

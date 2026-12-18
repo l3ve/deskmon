@@ -53,6 +53,8 @@ struct Database {
     manual_claims: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     candidate_redirects: BTreeMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    section_trailing: BTreeMap<MemoryType, String>,
 }
 
 impl Default for Database {
@@ -67,6 +69,7 @@ impl Default for Database {
             receipts: Vec::new(),
             manual_claims: BTreeMap::new(),
             candidate_redirects: BTreeMap::new(),
+            section_trailing: BTreeMap::new(),
         }
     }
 }
@@ -110,6 +113,8 @@ struct Candidate {
     source: Source,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memory_type: Option<MemoryType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    section_prefix: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -454,6 +459,7 @@ impl Database {
                     topic_id: topic.id,
                     candidate_id: id,
                     text: topic.candidates[candidate].text.clone(),
+                    memory_type: topic.candidates[candidate].memory_type,
                 })
             })
             .collect()
@@ -630,6 +636,7 @@ impl Topic {
             last_evidence: None,
             source,
             memory_type: None,
+            section_prefix: None,
         }
     }
 

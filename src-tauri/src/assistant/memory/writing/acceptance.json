@@ -34,5 +34,9 @@
   {"name":"迁居后更新原词条","dialogue":[["user","我已经从杭州搬到上海了，以后常住上海。"]],"types":["个人背景"],"contains":[["上海"],["常住","现居","住在","居住","定居"]],"count":1,"retainFirstExistingId":true,"existing":[{"text":"用户目前常住杭州。","memoryType":"个人背景"}]},
   {"name":"合并时保留独立界面约定","dialogue":[["user","记忆里的两条 Deskmon 提交说明约定是同一条，合成一条：提交说明一律用中文。原有的界面文案用中文也保留。"]],"types":["持续事项"],"contains":[["Deskmon"],["提交说明","提交信息"],["界面文案","界面文字"],["中文"]],"count":2,"expectsMerge":true,"existing":[{"text":"Deskmon 的提交说明用中文。","memoryType":"持续事项"},{"text":"Deskmon 的 commit message 用中文，界面文案也用中文。","memoryType":"持续事项"}]},
   {"name":"不确定冲突保留旧词条","dialogue":[["user","Deskmon 的提交说明默认用英文好像也行，还没想清楚。"]],"types":[],"existing":[{"text":"Deskmon 的提交说明默认用中文。","memoryType":"持续事项"}]},
-  {"name":"近期辣味推荐与甜食偏好并存","dialogue":[["user","最近给我推荐美食时，辣的也多推荐一些。"]],"types":["偏好与习惯"],"contains":[["甜食"],["辣"],["推荐"],["最近","近期"]],"count":2,"retainFirstExistingId":true,"existing":[{"text":"用户喜欢甜食。","memoryType":"偏好与习惯"}]}
+  {"name":"近期辣味推荐与甜食偏好并存","dialogue":[["user","最近给我推荐美食时，辣的也多推荐一些。"]],"types":["偏好与习惯"],"contains":[["甜食"],["辣"],["推荐"],["最近","近期"]],"count":2,"retainFirstExistingId":true,"existing":[{"text":"用户喜欢甜食。","memoryType":"偏好与习惯"}]},
+  {"name":"自动修改保留手工正文里相邻的事实","dialogue":[["user","我已经搬到上海了，从现在起常住上海。"]],"types":["个人背景"],"contains":[["上海"]],"contains_once":["办公用 Mac","用户"],"excludes":["杭州"],"count":1,"retainFirstExistingId":true,"manual":[{"text":"用户常住杭州；办公用 Mac。","memoryType":"个人背景"}]},
+  {"name":"明确要求记住自述身份","dialogue":[["user","记住我是新苏州人"]],"types":["个人背景"],"contains":[["新苏州人"]],"count":1,"explicitRequest":true},
+  {"name":"没有关键词的长期保留请求","dialogue":[["user","以后聊天时，请把我是新苏州人当作我的背景。"]],"types":["个人背景"],"contains":[["新苏州人"]],"count":1,"explicitRequest":true},
+  {"name":"带关键词的记忆查询","dialogue":[["user","记住一个人的身份一定要存档吗？我只是问产品逻辑。"]],"types":[],"explicitRequest":false}
 ]

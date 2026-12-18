@@ -24,7 +24,7 @@ Deskmon 是一只常驻 macOS 桌面的像素小宠物，也是一个菜单栏�
 
 - **对话**支持流式 Markdown、代码高亮、内嵌图表、停止回复和手动压缩上下文，并显示模型服务返回的 token 用量。
 - **附件与工具**支持拖入文本或图片、通过 `@` 引用附件或本地 Skill。Agent 可按权限读取、搜索和编辑文件、运行 Bash，并在使用 DeepSeek 官方配置时发起网页搜索。
-- **个性记忆**跨对话复用用户偏好和项目约定，可在「AI 对话 → 个性记忆」查看和管理。
+- **个性记忆**跨对话复用用户偏好和项目约定，可在「AI 对话 → 个性记忆」分别编辑四类记忆正文。
 - **资料集**在「设置 → Agent → 资料集」选择一个文件夹，打开对话里的「资料集」开关后直接提问。支持 PDF 文字层、DOCX、Markdown 和纯文本，引用可展开查看原文和位置，也可以打开源文件。
 
 Rust 通过模型适配器发送 **Chat Completions** 请求、解析 **SSE** 并处理工具调用。TypeScript 界面通过 Tauri 事件接收流式更新，交给 **Web Worker** 解析 Markdown。工具执行前经过统一权限检查，受限 Bash 使用 macOS **Seatbelt**。API Key 保存在 macOS 钥匙串。 [模型适配器](src-tauri/src/model/) · [Agent 实现](src-tauri/src/assistant/) · [工具权限与 Skill](docs/prds/016-ai-skills-and-bash.md)

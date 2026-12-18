@@ -46,6 +46,127 @@ fn edit(store: &Store, action: Action) -> Snapshot {
 }
 
 #[test]
+fn section_edits_preserve_text_and_only_conflict_with_changes_to_the_same_section() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("memory.json");
+    let store = Store::open(path.clone()).unwrap();
+    let background = "\n  常住杭州。\n\n主力电脑是 Mac。  \n\n";
+    save(&store, vec![draft("旧词条")], Source::Auto, "legacy");
+    assert!(store
+        .sections()
+        .unwrap()
+        .sections
+        .iter()
+        .all(|section| section.text.is_empty()));
+
+    store
+        .replace_section(MemoryType::Background, "", background)
+        .unwrap();
+    store
+        .replace_section(MemoryType::Preference, "", "先看结论。")
+        .unwrap();
+    assert!(store
+        .replace_section(MemoryType::Background, "", "过期草稿")
+        .is_err());
+    let reopened = Store::open(path).unwrap();
+    let snapshot = reopened.sections().unwrap();
+    assert_eq!(snapshot.sections[0].text, background);
+    assert_eq!(snapshot.sections[1].text, "先看结论。");
+    assert_eq!(snapshot.sections[2].memory_type, MemoryType::OngoingMatter);
+
+    let saved = reopened
+        .replace_section(MemoryType::Background, background, "")
+        .unwrap();
+    assert!(saved.sections[0].text.is_empty());
+    assert_eq!(saved.sections[1].text, "先看结论。");
+}
+
+#[test]
+fn approved_memory_changes_patch_the_intended_text_in_the_section() {
+    use super::writing::{Change, EntryContent};
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("memory.json");
+    let store = Store::open(path.clone()).unwrap();
+    let background = "  常住杭州；办公用 Mac。\n\n和妹妹照顾猫。\n";
+    store
+        .replace_section(MemoryType::Background, "", background)
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let id = snapshot.topics[0].candidates[0].id;
+    let mut capture =
+        turn::Capture::prepare(snapshot.clone(), "我搬到上海了".into(), 12_000).unwrap();
+    let mut proposal = json!({
+        "action":"update","candidateId":id,"memoryType":"个人背景","text":"常住上海",
+        "evidence":"我搬到上海了",
+    });
+    let rejected: serde_json::Value = serde_json::from_str(
+        &capture
+            .stage(&json!({"explicitRequest":false,"proposals":[proposal]}).to_string())
+            .unwrap()
+            .tool_result(),
+    )
+    .unwrap();
+    assert_eq!(rejected["rejections"][0]["reason"], "invalid_target_quote");
+    proposal["targetQuote"] = json!("常住杭州");
+    assert_eq!(
+        capture
+            .stage(&json!({"explicitRequest":false,"proposals":[proposal]}).to_string())
+            .unwrap()
+            .staged_count,
+        0
+    );
+    proposal["text"] = json!("常住上海；办公用 Mac。；办公用 Mac。");
+    assert_eq!(
+        capture
+            .stage(&json!({"explicitRequest":false,"proposals":[proposal]}).to_string())
+            .unwrap()
+            .staged_count,
+        0
+    );
+    proposal["text"] = json!("常住上海；办公用 Mac。");
+    assert_eq!(
+        capture
+            .stage(&json!({"explicitRequest":false,"proposals":[proposal]}).to_string())
+            .unwrap()
+            .staged_count,
+        1
+    );
+    let saved = store
+        .apply_writes(
+            vec![
+                Change::Update {
+                    id,
+                    entry: EntryContent {
+                        text: "常住上海；办公用 Mac。".into(),
+                        memory_type: MemoryType::Background,
+                    },
+                    target_quote: Some("常住杭州".into()),
+                },
+                Change::New(EntryContent {
+                    text: "推荐美食时也考虑辣味。".into(),
+                    memory_type: MemoryType::Preference,
+                }),
+            ],
+            Evidence {
+                source: Source::Auto,
+                key: "automatic-write".into(),
+            },
+            snapshot.revision,
+        )
+        .unwrap();
+    assert_eq!(saved.saved[0].candidate_id, id);
+    assert_eq!(saved.saved[1].memory_type, Some(MemoryType::Preference));
+    let reopened = Store::open(path).unwrap();
+    let sections = reopened.sections().unwrap().sections;
+    assert_eq!(
+        sections[0].text,
+        "  常住上海；办公用 Mac。\n\n和妹妹照顾猫。\n"
+    );
+    assert_eq!(sections[1].text, "推荐美食时也考虑辣味。");
+}
+
+#[test]
 fn scores_reflect_frequency_and_exactly_one_recency_bonus() {
     let directory = tempdir().unwrap();
     let store = Store::open(directory.path().join("memory.json")).unwrap();
