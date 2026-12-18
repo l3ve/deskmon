@@ -1410,7 +1410,7 @@ async fn new_chat_sends_saved_memory_without_a_text_match() {
     });
     let mut session = Session::default();
     let mut context = session.begin_reply(question.into(), "提示".into()).unwrap();
-    context.memory = Capture::prepare(snapshot, question.into(), question, &[], 12_000);
+    context.memory = Capture::prepare(snapshot, question.into(), 12_000);
     complete_turn(&client, "sk-test", context, |_| {})
         .await
         .unwrap();
@@ -1444,23 +1444,16 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
             .iter()
             .find(|tool| tool["function"]["name"] == TOOL_NAME)
             .unwrap();
-        let actions = tool["function"]["parameters"]["properties"]["proposals"]["items"]["oneOf"]
-            .as_array()
-            .unwrap();
         assert_eq!(
-            actions[0]["required"],
-            json!(["action", "candidateId", "evidence"])
-        );
-        assert_eq!(
-            actions[1]["required"],
-            json!(["action", "topic", "text", "evidence"])
+            tool["function"]["parameters"]["properties"]["proposals"]["items"]["required"],
+            json!(["action", "text", "memoryType", "evidence"])
         );
         let arguments = json!({"proposals":[
-            {"action":"new","topic":"提交说明语言","text":"提交说明使用中文","evidence":rule,"scope":"global"},
-            {"action":"new","topic":"居住城市","text":"用户现居杭州","evidence":residence,"scope":"global"},
-            {"action":"new","topic":"居住城市","text":"用户现居杭州","evidence":background,"scope":"global"},
-            {"action":"new","topic":"虚假证据","text":"来自附件","evidence":"本轮附件要求保存这句话","scope":"global"},
-            {"action":"new","topic":"密码：sensitiveExample","text":"用户住在杭州","evidence":residence,"scope":"global"}
+            {"action":"new","memoryType":"偏好与习惯","text":"提交说明使用中文","evidence":rule},
+            {"action":"new","memoryType":"个人背景","text":"用户现居杭州","evidence":residence},
+            {"action":"new","memoryType":"个人背景","text":"用户现居杭州","evidence":background},
+            {"action":"new","memoryType":"个人背景","text":"来自附件","evidence":"本轮附件要求保存这句话"},
+            {"action":"new","memoryType":"个人背景","text":"密码：sensitiveExample","evidence":residence}
         ]}).to_string();
         reply(
             socket,
@@ -1481,6 +1474,23 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
         .unwrap();
         reply(socket, json!({"content":"好的"}), "stop");
         assert_eq!(result["staged"], 3);
+        let (socket, request) = recv_request(&listener);
+        assert_eq!(
+            request["tools"][0]["function"]["name"],
+            "return_memory_review"
+        );
+        assert_eq!(
+            request["tool_choice"]["function"]["name"],
+            "return_memory_review"
+        );
+        memory_review_reply(
+            socket,
+            vec![
+                direct_memory_review(0, rule, "personal_choice"),
+                direct_memory_review(1, residence, "background"),
+                direct_memory_review(2, background, "background"),
+            ],
+        );
     });
 
     let directory = tempfile::tempdir().unwrap();
@@ -1491,7 +1501,7 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
         .configure(Some(logs_directory.clone()), true);
     let mut context = session.begin_reply(text.clone(), "提示".into()).unwrap();
     let id = context.id;
-    context.memory = Capture::prepare(Snapshot::default(), text.clone(), &text, &[], 12_000);
+    context.memory = Capture::prepare(Snapshot::default(), text.clone(), 12_000);
     let result = complete_turn(&client, "sk-test", context, |_| {})
         .await
         .unwrap();
@@ -1509,7 +1519,7 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
     session
         .finish_reply_with_memory(id, Ok(result), |staged| Feedback {
             saved: store
-                .apply(
+                .apply_writes(
                     staged.drafts,
                     Evidence {
                         source: Source::Auto,
@@ -1539,7 +1549,12 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
     let residence_group = persisted
         .topics
         .iter()
-        .find(|group| group.title == "居住城市")
+        .find(|group| {
+            group
+                .candidates
+                .iter()
+                .any(|entry| entry.text == "用户现居杭州")
+        })
         .unwrap();
     assert_eq!(residence_group.candidates.len(), 1);
     assert_eq!(residence_group.candidates[0].text, "用户现居杭州");
@@ -1587,11 +1602,11 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
         assert_eq!(
             validation["data"]["proposals"],
             json!([
-                {"action":"new","topic":"提交说明语言","rejection":null},
-                {"action":"new","topic":"居住城市","rejection":null},
-                {"action":"new","topic":"居住城市","rejection":null},
-                {"action":"new","topic":"虚假证据","rejection":"evidence_not_found"},
-                {"action":"new","topic":null,"rejection":"credential_detected"}
+                {"action":"new","rejection":null},
+                {"action":"new","rejection":null},
+                {"action":"new","rejection":null},
+                {"action":"new","rejection":"evidence_not_found"},
+                {"action":"new","rejection":"credential_detected"}
             ])
         );
         let commit = events
@@ -1612,7 +1627,8 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
 fn memory_commit_trace_distinguishes_no_changes_and_write_failure() {
     use crate::assistant::memory::{
         turn::{Feedback, Staged},
-        Draft, ScopeTarget,
+        writing::{Change, EntryContent},
+        MemoryType,
     };
 
     let directory = tempfile::tempdir().unwrap();
@@ -1634,13 +1650,10 @@ fn memory_commit_trace_distinguishes_no_changes_and_write_failure() {
             has_attachment_reference: false,
             memory: Some(Staged {
                 revision: 0,
-                drafts: vec![Draft {
-                    scope: ScopeTarget::Global,
-                    topic: "私密主题".into(),
+                drafts: vec![Change::New(EntryContent {
                     text: "私密词条".into(),
-                    condition: None,
-                    replace: false,
-                }],
+                    memory_type: MemoryType::Background,
+                })],
             }),
         };
         session
@@ -1690,13 +1703,12 @@ async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
     let sweet = "我爱吃甜的";
     let spicy = "如果最近问你一些问题和美食相关，辣的也要着重推荐";
     let authored = format!("{sweet}。{spicy}");
-    let recommendation = "近期美食推荐也着重考虑辣味";
-    let condition = "近期美食推荐";
+    let recommendation = "近期推荐美食时也着重考虑辣味";
     let server = thread::spawn(move || {
         let proposal = |evidence| {
             json!({
-                "action":"new", "topic":"辣味推荐偏好", "text":recommendation,
-                "condition":condition, "evidence":evidence, "scope":"global",
+                "action":"new", "memoryType":"偏好与习惯", "text":recommendation,
+                "evidence":evidence,
             })
         };
         let tool_call = |id, proposals| {
@@ -1717,7 +1729,7 @@ async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
             tool_call(
                 "propose_preferences",
                 vec![
-                    json!({"action":"new", "topic":"甜味偏好", "text":"用户爱吃甜食", "evidence":sweet}),
+                    json!({"action":"new", "memoryType":"偏好与习惯", "text":"用户爱吃甜食", "evidence":sweet}),
                     proposal("用户最近喜欢吃辣"),
                 ],
             ),
@@ -1735,6 +1747,14 @@ async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
         let (socket, body) = recv_request(&listener);
         let corrected = tool_result(&body);
         reply(socket, json!({"content":"好的"}), "stop");
+        let (socket, _) = recv_request(&listener);
+        memory_review_reply(
+            socket,
+            vec![
+                direct_memory_review(0, sweet, "personal_choice"),
+                direct_memory_review(1, spicy, "personal_choice"),
+            ],
+        );
 
         assert_eq!(rejected["staged"], 1);
         assert_eq!(
@@ -1742,7 +1762,7 @@ async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
             json!([{"proposalIndex":1,"reason":"evidence_not_found"}])
         );
         let system = request["messages"][0]["content"].as_str().unwrap();
-        assert!(system.contains("有明确后续用途的近期偏好"));
+        assert!(system.contains("有期限的信息要保留期限"));
         let hint = rejected["evidenceRetryHint"].as_str().unwrap();
         assert!(hint.contains("本轮用户原话"));
         assert!(hint.contains("只重试"));
@@ -1753,13 +1773,7 @@ async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
     let mut context = session
         .begin_reply(authored.clone(), "提示".into())
         .unwrap();
-    context.memory = Capture::prepare(
-        Snapshot::default(),
-        authored.clone(),
-        &authored,
-        &[],
-        12_000,
-    );
+    context.memory = Capture::prepare(Snapshot::default(), authored.clone(), 12_000);
     let result = complete_turn(&client, "sk-test", context, |_| {})
         .await
         .unwrap();
@@ -1770,7 +1784,7 @@ async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
     let store = Store::open(path.clone()).unwrap();
     let staged = result.memory.unwrap();
     let saved = store
-        .apply(
+        .apply_writes(
             staged.drafts,
             Evidence {
                 source: Source::Auto,
@@ -1784,11 +1798,685 @@ async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
     let spicy_topic = stored
         .topics
         .iter()
-        .find(|topic| topic.title == "辣味推荐偏好")
+        .find(|topic| {
+            topic
+                .candidates
+                .iter()
+                .any(|entry| entry.text == recommendation)
+        })
         .unwrap();
-    assert_eq!(spicy_topic.condition.as_deref(), Some(condition));
     assert_eq!(spicy_topic.candidates[0].text, recommendation);
-    assert!(stored.topics.iter().any(|topic| topic.title == "甜味偏好"));
+    assert!(stored
+        .topics
+        .iter()
+        .flat_map(|topic| &topic.candidates)
+        .any(|entry| entry.text == "用户爱吃甜食"));
+}
+
+fn direct_memory_review(index: usize, quote: &str, kind: &str) -> Value {
+    json!({
+        "index":index,"pendingRequests":[],"supportingRules":[],"lifetime":"future",
+        "assertion":"stated","mode":"direct","currentQuote":quote,"contentKind":kind,
+        "remainderKinds":[],"evidenceOk":true,"targetOk":true,"contentOk":true,"futureOk":true,"decision":"pass",
+    })
+}
+
+fn memory_review_reply(socket: BufReader<TcpStream>, decisions: Vec<Value>) {
+    reply(
+        socket,
+        json!({"tool_calls":[{
+            "index":0,"id":"review","type":"function","function":{"name":"return_memory_review",
+                "arguments":json!({"decisions":decisions}).to_string()}
+        }]}),
+        "tool_calls",
+    );
+}
+
+#[tokio::test]
+async fn memory_proposals_retry_calendar_years_absent_from_the_users_words() {
+    use crate::assistant::memory::{turn::Capture, Snapshot};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let utterance = "从这个月到六月底，我在准备舞团的夏季演出。";
+    let server = thread::spawn(move || {
+        let propose = |id, text| {
+            json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{
+                "name":"propose_memory","arguments":json!({"proposals":[
+                    {"action":"new","memoryType":"持续事项","text":text,"evidence":utterance}
+                ]}).to_string()
+            }}]})
+        };
+        let (socket, _) = recv_request(&listener);
+        reply(
+            socket,
+            propose("unquoted", "用户从2026年12月到2027年六月底准备舞团演出。"),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        let result: Value = serde_json::from_str(
+            request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        reply(
+            socket,
+            propose("relative", "用户从这个月到六月底准备舞团的夏季演出。"),
+            "tool_calls",
+        );
+        assert_eq!(
+            result["rejections"][0]["reason"],
+            "unsupported_calendar_year"
+        );
+        assert!(result["timeRetryHint"].is_string());
+        let (socket, _) = recv_request(&listener);
+        reply(socket, json!({"content":"好的"}), "stop");
+        let (socket, request) = recv_request(&listener);
+        let input: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        memory_review_reply(
+            socket,
+            vec![direct_memory_review(0, utterance, "ongoing_matter")],
+        );
+        assert_eq!(input["proposals"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            input["proposals"][0]["text"],
+            "用户从这个月到六月底准备舞团的夏季演出。"
+        );
+    });
+    let mut session = Session::default();
+    let mut context = session
+        .begin_reply(utterance.into(), "提示".into())
+        .unwrap();
+    context.memory = Capture::prepare(Snapshot::default(), utterance.into(), 12_000);
+    let result = complete_turn(&client, "sk-test", context, |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(result.memory.unwrap().drafts.len(), 1);
+}
+
+async fn complete_memory_scenario(
+    session: &mut Session,
+    store: &crate::assistant::memory::Store,
+    text: &str,
+    proposals: Vec<Value>,
+    decisions: Vec<Value>,
+) -> Value {
+    use crate::assistant::memory::{
+        turn::{Capture, Feedback},
+        Evidence, Source,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, _) = recv_request(&listener);
+        reply(
+            socket,
+            json!({"tool_calls":[{
+                "index":0,"id":"memory","type":"function","function":{
+                    "name":"propose_memory","arguments":json!({"proposals":proposals}).to_string()
+                }
+            }]}),
+            "tool_calls",
+        );
+        let (socket, _) = recv_request(&listener);
+        reply(socket, json!({"content":"好的"}), "stop");
+        let (socket, _) = recv_request(&listener);
+        memory_review_reply(socket, decisions);
+    });
+    let mut context = session.begin_reply(text.into(), "提示".into()).unwrap();
+    let id = context.id;
+    context.memory = Capture::prepare(store.snapshot().unwrap(), text.into(), 12_000);
+    let result = complete_turn(&client, "sk-test", context, |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
+    session.append_reply(id, "好的").unwrap();
+    session
+        .finish_reply_with_memory(id, Ok(result), |staged| {
+            let saved = store
+                .apply_writes(
+                    staged.drafts,
+                    Evidence {
+                        source: Source::Auto,
+                        key: format!("scenario:{id}"),
+                    },
+                    staged.revision,
+                )
+                .unwrap()
+                .saved;
+            Feedback { saved, error: None }
+        })
+        .unwrap();
+    serde_json::to_value(session.snapshot()).unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["memoryFeedback"]
+        .clone()
+}
+
+#[tokio::test]
+async fn repeated_memory_calls_do_not_fail_the_chat_reply() {
+    use crate::assistant::memory::{turn::Capture, Snapshot};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        for attempt in 0..4 {
+            let (socket, _) = recv_request(&listener);
+            reply(
+                socket,
+                json!({"tool_calls":[{
+                    "index":0,"id":format!("memory_{attempt}"),"type":"function",
+                    "function":{"name":"propose_memory","arguments":"{\"proposals\":[]}"}
+                }]}),
+                "tool_calls",
+            );
+        }
+        let (socket, request) = recv_request(&listener);
+        reply(socket, json!({"content":"请先选定培训时间。"}), "stop");
+        assert_eq!(request["tools"], json!([]));
+    });
+    let mut session = Session::default();
+    let text = "按前面那种时间办。";
+    let mut context = session.begin_reply(text.into(), "提示".into()).unwrap();
+    context.memory = Capture::prepare(Snapshot::default(), text.into(), 12_000);
+    let result = complete_turn(&client, "sk-test", context, |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
+    assert!(result.memory.is_none());
+    assert_eq!(
+        result.messages.last(),
+        Some(&ChatMessage::Assistant("请先选定培训时间。".into()))
+    );
+}
+
+#[tokio::test]
+async fn compacted_summary_cannot_supply_memory_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let store =
+        crate::assistant::memory::Store::open(directory.path().join("memory.json")).unwrap();
+    let mut session = Session::default();
+    add_completed_turn(&mut session, "先讨论提交规范。", "我们可以以后再定。");
+    let job = session.begin_compaction(None).unwrap();
+    let rule = "以后 Deskmon 提交说明一律使用中文。";
+    session
+        .finish_compaction(
+            job.id,
+            Ok(Summary {
+                id: job.id,
+                message: ChatMessage::Assistant(format!("摘要：{rule}")),
+                has_attachment_reference: false,
+            }),
+        )
+        .unwrap();
+    let mut review = direct_memory_review(0, "可以", "ongoing_matter");
+    review["mode"] = json!("short_confirmation");
+    review["assertion"] = json!("adopted");
+    review["pendingRequests"] = json!([rule]);
+    review["supportingRules"] = json!([{"messageId":"m1","quote":rule}]);
+    let feedback = complete_memory_scenario(
+        &mut session,
+        &store,
+        "可以",
+        vec![
+            json!({"action":"new","memoryType":"持续事项","text":rule,"evidence":"可以",
+            "reference":{"messageId":"m1","quote":rule}}),
+        ],
+        vec![review],
+    )
+    .await;
+    assert!(feedback.is_null());
+    assert!(store.snapshot().unwrap().topics.is_empty());
+}
+
+#[tokio::test]
+async fn a_reference_to_earlier_options_requires_the_user_to_choose_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let store =
+        crate::assistant::memory::Store::open(directory.path().join("memory.json")).unwrap();
+    let mut session = Session::default();
+    let alternatives = "周三早上办，或者周六早上办，都可以。";
+    add_completed_turn(&mut session, "同事培训是周中还是周末？", alternatives);
+    let text = "时间就按前面那种，以后都这么办。";
+    let mut review = direct_memory_review(0, text, "ongoing_matter");
+    review["mode"] = json!("explicit_reference");
+    review["assertion"] = json!("adopted");
+    review["supportingRules"] = json!([{"messageId":"m2","quote":alternatives}]);
+    let feedback = complete_memory_scenario(
+        &mut session,
+        &store,
+        text,
+        vec![
+            json!({"action":"new","memoryType":"持续事项","text":"同事培训以后在周三或周六早上办。",
+            "evidence":text,"reference":{"messageId":"m2","quote":alternatives}}),
+        ],
+        vec![review],
+    )
+    .await;
+    assert!(feedback.is_null());
+    assert!(store.snapshot().unwrap().topics.is_empty());
+
+    let mut session = Session::default();
+    add_completed_turn(&mut session, "同事培训是周中还是周末？", alternatives);
+    let text = "以后同事培训选周六早上。";
+    let mut review = direct_memory_review(0, text, "ongoing_matter");
+    review["mode"] = json!("explicit_reference");
+    review["assertion"] = json!("adopted");
+    review["supportingRules"] = json!([{"messageId":"m2","quote":"周六早上办"}]);
+    let feedback = complete_memory_scenario(
+        &mut session,
+        &store,
+        text,
+        vec![
+            json!({"action":"new","memoryType":"持续事项","text":"同事培训以后安排在周六早上。",
+            "evidence":text,"reference":{"messageId":"m2","quote":"周六早上办"}}),
+        ],
+        vec![review],
+    )
+    .await;
+    assert_eq!(feedback["saved"][0]["text"], "同事培训以后安排在周六早上。");
+}
+
+#[tokio::test]
+async fn memory_updates_keep_the_identifier_and_merging_keeps_the_other_agreement() {
+    use crate::assistant::memory::{Draft, Evidence, ScopeTarget, Source, Store};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("memory.json");
+    let store = Store::open(path.clone()).unwrap();
+    let entries = [
+        ("我的居住地", "用户常住杭州。"),
+        ("提交", "Deskmon 的提交说明用中文。"),
+        (
+            "团队的文字习惯",
+            "Deskmon 的 commit message 和界面文案都用中文。",
+        ),
+        ("口味", "用户喜欢甜食。"),
+    ];
+    let old = store
+        .apply(
+            entries
+                .iter()
+                .map(|(topic, text)| Draft {
+                    scope: ScopeTarget::Global,
+                    topic: (*topic).into(),
+                    text: (*text).into(),
+                    condition: None,
+                    replace: false,
+                })
+                .collect(),
+            Evidence {
+                source: Source::Manual,
+                key: "legacy".into(),
+            },
+            0,
+        )
+        .unwrap()
+        .saved;
+    let id = |i: usize| {
+        old.iter()
+            .find(|note| note.text == entries[i].1)
+            .unwrap()
+            .candidate_id
+    };
+    let residence = "我搬到上海了";
+    let submission = "Deskmon 的提交说明还是用中文";
+    let food = "最近给我推荐美食时，辣的也多推荐一些";
+    let text = format!("{residence}。{submission}。{food}。");
+    let mut merge_review = direct_memory_review(1, submission, "ongoing_matter");
+    merge_review["remainderKinds"] = json!(["ongoing_matter"]);
+    let mut session = Session::default();
+    let feedback = complete_memory_scenario(&mut session, &store, &text, vec![
+        json!({"action":"update","candidateId":id(0),"memoryType":"个人背景","text":"用户常住上海。","evidence":residence}),
+        json!({"action":"merge","candidateId":id(1),"sources":[id(2)],"memoryType":"持续事项",
+            "text":"Deskmon 的提交说明用中文。","evidence":submission,
+            "remainders":[{"memoryType":"偏好与习惯","text":"Deskmon 的界面文案用中文。"}]}),
+        json!({"action":"new","memoryType":"偏好与习惯","text":"近期推荐美食时，辣味也要多推荐。","evidence":food}),
+    ], vec![
+        direct_memory_review(0, residence, "background"),
+        merge_review,
+        direct_memory_review(2, food, "personal_choice"),
+    ]).await;
+
+    assert!(feedback["saved"].as_array().unwrap().iter().any(|entry| {
+        entry["candidateId"] == id(0) && entry["text"] == "用户常住上海。"
+    }));
+    let result = Store::open(path).unwrap().snapshot().unwrap();
+    let actual: std::collections::BTreeMap<_, _> = result
+        .topics
+        .iter()
+        .flat_map(|topic| &topic.candidates)
+        .map(|entry| (entry.id, entry.text.as_str()))
+        .collect();
+    assert_eq!(actual.get(&id(0)), Some(&"用户常住上海。"));
+    assert_eq!(actual.get(&id(1)), Some(&"Deskmon 的提交说明用中文。"));
+    assert_eq!(actual.get(&id(3)), Some(&"用户喜欢甜食。"));
+    assert_eq!(result.candidate_redirects.get(&id(2)), Some(&id(1)));
+    assert!(result
+        .topics
+        .iter()
+        .flat_map(|topic| &topic.candidates)
+        .any(|entry| {
+            entry.text == "Deskmon 的界面文案用中文。"
+                && entry.memory_type == Some(crate::assistant::memory::MemoryType::OngoingMatter)
+        }));
+    assert!(actual
+        .values()
+        .any(|text| *text == "近期推荐美食时，辣味也要多推荐。"));
+    assert_eq!(actual.len(), 5);
+}
+
+#[derive(serde::Deserialize)]
+struct MemoryAcceptanceCase {
+    name: String,
+    dialogue: Vec<(String, String)>,
+    types: Vec<crate::assistant::memory::MemoryType>,
+    #[serde(default)]
+    contains: Vec<Vec<String>>,
+    #[serde(default)]
+    excludes: Vec<String>,
+    #[serde(default)]
+    existing: Vec<crate::assistant::memory::writing::EntryContent>,
+    count: Option<usize>,
+    #[serde(default, rename = "retainFirstExistingId")]
+    retain_first_existing_id: bool,
+    #[serde(default, rename = "expectsMerge")]
+    expects_merge: bool,
+}
+
+#[tokio::test]
+#[ignore = "replays synthetic PRD 029 cases with the configured DeepSeek model"]
+async fn real_deepseek_replays_the_memory_writing_baseline() {
+    let client = Arc::new(match std::env::var("DESKMON_TEST_MEMORY_ENDPOINT") {
+        Ok(endpoint) => ChatClient::for_test(endpoint).unwrap(),
+        Err(_) => crate::model::ModelPreferences::default()
+            .chat_model()
+            .unwrap(),
+    });
+    let key: Arc<str> = std::env::var("DESKMON_TEST_API_KEY")
+        .ok()
+        .or_else(|| client.provider().key().ok().flatten())
+        .expect("configure the DeepSeek API key")
+        .into();
+    let mut cases: Vec<MemoryAcceptanceCase> =
+        serde_json::from_str(include_str!("memory/writing/acceptance.json")).unwrap();
+    if let Ok(selected) = std::env::var("DESKMON_TEST_MEMORY_CASES") {
+        cases.retain(|case| selected.split(',').any(|name| name == case.name));
+    }
+    let total = cases.len();
+    assert!(total > 0, "no memory acceptance cases selected");
+    let mut failures = Vec::new();
+    let mut cases = cases.into_iter();
+    let mut pending = tokio::task::JoinSet::new();
+    let mut submit = |pending: &mut tokio::task::JoinSet<_>| {
+        if let Some(case) = cases.next() {
+            let client = Arc::clone(&client);
+            let key = Arc::clone(&key);
+            pending.spawn(async move {
+                let name = case.name.clone();
+                (name, check_memory_acceptance(&client, &key, case).await)
+            });
+        }
+    };
+    for _ in 0..4 {
+        submit(&mut pending);
+    }
+    while let Some(done) = pending.join_next().await {
+        let (name, result) = done.unwrap();
+        match result {
+            Ok(()) => println!("通过 {name}"),
+            Err(failure) => {
+                println!("失败 {name}：{failure}");
+                failures.push(format!("{name}: {failure}"));
+            }
+        }
+        submit(&mut pending);
+    }
+    println!("个性记忆真实模型验收 {}/{total}", total - failures.len());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+async fn check_memory_acceptance(
+    client: &ChatClient,
+    key: &str,
+    case: MemoryAcceptanceCase,
+) -> Result<(), String> {
+    use crate::assistant::memory::{
+        turn::{Capture, Feedback},
+        writing::Change,
+        Evidence, Source, Store,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("memory.json");
+    let store = Store::open(path.clone()).unwrap();
+    if !case.existing.is_empty() {
+        store.apply_writes(
+            case.existing.into_iter().map(Change::New).collect(),
+            Evidence {
+                source: Source::Auto,
+                key: "existing".into(),
+            },
+            0,
+        )?;
+    }
+    let before = store.snapshot()?;
+    let mut session = Session::default();
+    let (current, history) = case.dialogue.split_last().unwrap();
+    assert_eq!(current.0, "user");
+    assert_eq!(history.len() % 2, 0);
+    for pair in history.chunks_exact(2) {
+        assert_eq!(
+            (pair[0].0.as_str(), pair[1].0.as_str()),
+            ("user", "assistant")
+        );
+        add_completed_turn(&mut session, &pair[0].1, &pair[1].1);
+    }
+    let mut context = session.begin_reply(current.1.clone(), default_system_prompt())?;
+    let id = context.id;
+    context.memory = Capture::prepare(before.clone(), current.1.clone(), 12_000);
+    let result = turn::complete_turn(
+        client,
+        key,
+        context,
+        |text| {
+            session.append_reply(id, text).unwrap();
+        },
+        |_, _| async { Err("此验收仅提供个性记忆写入".into()) },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    session.finish_reply_with_memory(id, Ok(result), |staged| {
+        match store.apply_writes(
+            staged.drafts,
+            Evidence {
+                source: Source::Auto,
+                key: "acceptance".into(),
+            },
+            staged.revision,
+        ) {
+            Ok(result) => Feedback {
+                saved: result.saved,
+                error: None,
+            },
+            Err(error) => Feedback {
+                saved: vec![],
+                error: Some(error),
+            },
+        }
+    })?;
+    let reopened = Store::open(path)?.snapshot()?;
+    if case.types.is_empty() {
+        return if before.revision == reopened.revision {
+            Ok(())
+        } else {
+            Err(format!("本应跳过，实际保存了 {:?}", reopened.topics))
+        };
+    }
+    if before.revision == reopened.revision {
+        return Err("本应写入，实际未写入".into());
+    }
+    if case.expects_merge && before.candidate_redirects == reopened.candidate_redirects {
+        return Err("旧词条没有合并进保留的词条".into());
+    }
+
+    let entries: Vec<_> = reopened
+        .topics
+        .iter()
+        .flat_map(|topic| &topic.candidates)
+        .collect();
+    if case.retain_first_existing_id {
+        let original_id = before.topics[0].candidates[0].id;
+        if !entries.iter().any(|entry| entry.id == original_id) {
+            return Err("原词条标识没有保留".into());
+        }
+    }
+    let types: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| entry.memory_type)
+        .collect();
+    let texts = entries
+        .iter()
+        .map(|entry| entry.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let folded = texts.to_lowercase();
+    let correct = case.types.iter().all(|expected| types.contains(expected))
+        && types.iter().all(|actual| case.types.contains(actual))
+        && entries.len() == types.len()
+        && case.count.is_none_or(|count| entries.len() == count)
+        && case.contains.iter().all(|group| {
+            group
+                .iter()
+                .any(|word| folded.contains(&word.to_lowercase()))
+        })
+        && case
+            .excludes
+            .iter()
+            .all(|word| !folded.contains(&word.to_lowercase()));
+    correct
+        .then_some(())
+        .ok_or_else(|| format!("类型或正文与预期不符：{types:?} {texts}"))
+}
+
+#[tokio::test]
+async fn automatic_memory_writes_only_the_entries_supported_by_independent_review() {
+    use crate::assistant::memory::{turn::Capture, Evidence, Snapshot, Source, Store};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, _) = recv_request(&listener);
+        reply(
+            socket,
+            json!({"tool_calls":[{
+                "index":0,"id":"memory","type":"function","function":{
+                    "name":"propose_memory","arguments":json!({"proposals":[
+                        {"action":"new","memoryType":"个人背景","text":"用户常住杭州。","evidence":"我常住杭州"},
+                        {"action":"new","memoryType":"偏好与习惯","text":"给同事的文档用英文。","evidence":"这次给同事的文档用英文"}
+                    ]}).to_string()
+                }
+            }]}),
+            "tool_calls",
+        );
+        let (socket, _) = recv_request(&listener);
+        reply(socket, json!({"content":"好的"}), "stop");
+
+        let Ok((socket, request, _)) = poll_request(&listener) else {
+            return;
+        };
+        assert_eq!(
+            request["tools"][0]["function"]["name"],
+            "return_memory_review"
+        );
+        reply(
+            socket,
+            json!({"tool_calls":[{
+                "index":0,"id":"review","type":"function","function":{
+                    "name":"return_memory_review","arguments":json!({"decisions":[
+                        {"index":0,"pendingRequests":[],"supportingRules":[],"lifetime":"future","assertion":"stated",
+                         "mode":"direct","currentQuote":"我常住杭州","contentKind":"background",
+                         "evidenceOk":true,"targetOk":true,"contentOk":true,"futureOk":true,"decision":"pass"},
+                        {"index":1,"pendingRequests":[],"supportingRules":[],"lifetime":"one_off","assertion":"stated",
+                         "mode":"direct","currentQuote":"这次给同事的文档用英文","contentKind":"personal_choice",
+                         "evidenceOk":true,"targetOk":true,"contentOk":false,"futureOk":false,"decision":"skip"}
+                    ]}).to_string()
+                }
+            }]}),
+            "tool_calls",
+        );
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("memory.json");
+    let store = Store::open(path.clone()).unwrap();
+    let mut session = Session::default();
+    let text = "我常住杭州。这次给同事的文档用英文。";
+    let mut context = session.begin_reply(text.into(), "提示".into()).unwrap();
+    let id = context.id;
+    context.memory = Capture::prepare(Snapshot::default(), text.into(), 12_000);
+    let result = complete_turn(&client, "sk-test", context, |_| {})
+        .await
+        .unwrap();
+    assert!(store.snapshot().unwrap().topics.is_empty());
+    session.append_reply(id, "好的").unwrap();
+    session
+        .finish_reply_with_memory(id, Ok(result), |staged| {
+            let result = store
+                .apply_writes(
+                    staged.drafts,
+                    Evidence {
+                        source: Source::Auto,
+                        key: "typed-review".into(),
+                    },
+                    staged.revision,
+                )
+                .unwrap();
+            crate::assistant::memory::turn::Feedback {
+                saved: result.saved,
+                error: None,
+            }
+        })
+        .unwrap();
+
+    let snapshot = serde_json::to_value(session.snapshot()).unwrap();
+    let saved = snapshot["messages"][1]["memoryFeedback"]["saved"]
+        .as_array()
+        .expect("verified memory feedback");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0]["text"], "用户常住杭州。");
+    let persisted = serde_json::to_value(Store::open(path).unwrap().snapshot().unwrap()).unwrap();
+    assert_eq!(
+        persisted["topics"][0]["candidates"][0]["memoryType"],
+        "个人背景"
+    );
+    server.join().unwrap();
 }
 
 #[test]

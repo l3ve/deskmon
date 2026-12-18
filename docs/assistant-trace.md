@@ -36,15 +36,16 @@ jq -c 'select(.type == "llm_request") | {turnId, requestId, body: .data.body}' /
 | 事件 | 如何判断 |
 | --- | --- |
 | `llm_request` / `llm_response` | 在请求的 `body.tools` 中查看是否提供 `propose_memory`。响应的 `memoryToolCallCount` 缺省表示未调用。 |
-| `memory_proposal_validation` | `toolCallId` 对应模型调用。每条提案记录 `action` 和 `rejection`，顺序与模型提交一致。`new` 记录模型提交的 `topic`，`reaffirm` 记录引用的 `candidateId`。`rejection` 为 `null` 表示已暂存。无法解析整批提案时记录 `error` 类别。 |
+| `memory_proposal_validation` | `toolCallId` 对应模型调用。每条提案按提交顺序记录 `action`、已有词条的 `candidateId` 及 `rejection`。`rejection` 为 `null` 表示已暂存等待复核。格式错误以 `error` 记录。 |
+| `memory_review` | `proposed` 是候选数量，`accepted` 是复核后通过本地准入检查的数量。`status` 区分完成、请求失败、复核结果无效及无法构建请求。日志仅记录状态与计数，复核输入、证据和模型输出保持私密。 |
 | `memory_commit` | 提交已暂存的提案时记录 `stagedCount`、`savedCount` 和 `status`。`saved` 表示有词条入库，`no_changes` 表示提交未产生新记录，`failed` 会附上本地提交错误。取消或模型回复失败可以对照 `cancel_requested`、`turn_cancelled` 或 `turn_error`。 |
 
-`evidence_not_found` 表示本轮用户文本中找不到引用。`invalid_topic_reference` 表示主题 ID 不存在或作用域、适用条件不匹配。`invalid_candidate_reference` 表示词条 ID 不存在或已撤销。`candidate_reference_requires_reaffirmation` 表示模型在 `new` 操作中提供了用于重申的词条 ID。旧版日志中的 `topic_mismatch`、`content_mismatch` 和 `missing_durability_signal` 来自当时的本地语义校验。诊断事件只写入开启日志后的本机文件，既有日志保留写入时的字段。
+`evidence_not_found` 表示本轮用户文本中找不到引用。`invalid_entry_reference` 表示提案的词条标识缺失、不可用或与操作类型不相符。旧日志可能保留 `topic`、`reaffirm` 以及当时的主题、词条和作用域拒绝原因。诊断事件只写入开启日志后的本机文件。
 
-模型会在工具结果中收到被拒提案的序号和原因。证据找不到、为空或过长时，结果附带重新摘录本轮原话的提示。模型重提时，同一轮会出现另一条 `memory_proposal_validation`。完整工具结果继续按原规则脱敏。
+模型会在工具结果中收到被拒提案的序号和原因。找不到本轮引文时，结果附带重新摘录原话的提示。模型重提时，同一轮会出现另一条 `memory_proposal_validation`。完整工具结果继续按原规则脱敏。
 
 ```sh
-jq -c 'select(.type == "memory_proposal_validation" or .type == "memory_commit") | {turnId, type, data}' /path/to/conversation.jsonl
+jq -c 'select(.type == "memory_proposal_validation" or .type == "memory_review" or .type == "memory_commit") | {turnId, type, data}' /path/to/conversation.jsonl
 ```
 
 ## 资料集检索日志

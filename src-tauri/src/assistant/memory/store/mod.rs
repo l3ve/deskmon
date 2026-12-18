@@ -1,4 +1,5 @@
 mod organization;
+mod writing;
 
 pub(crate) use organization::{OrganizationPreview, ORGANIZATION_PROMPT};
 use organization::{OrganizationRun, OrganizationUndo};
@@ -7,8 +8,8 @@ use super::{
     policy::{
         field, AUTO_WEIGHT, LATEST_BONUS, MANUAL_WEIGHT, MAX_PROJECT_PATH, MAX_TERM, MAX_TEXT,
     },
-    Action, ApplyResult, CandidateView, Draft, Evidence, SavedEntry, Scope, ScopeTarget, Snapshot,
-    Source, TopicView,
+    Action, ApplyResult, CandidateView, Draft, Evidence, MemoryType, SavedEntry, Scope,
+    ScopeTarget, Snapshot, Source, TopicView,
 };
 use crate::platform::atomic_file::{self, Access};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -107,6 +108,8 @@ struct Candidate {
     updated_at: u64,
     last_evidence: Option<u64>,
     source: Source,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_type: Option<MemoryType>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -626,6 +629,7 @@ impl Topic {
             updated_at: time,
             last_evidence: None,
             source,
+            memory_type: None,
         }
     }
 
@@ -768,6 +772,7 @@ impl Candidate {
             available,
             updated_at: self.updated_at,
             source: self.source,
+            memory_type: self.memory_type,
         }
     }
 }

@@ -2,6 +2,7 @@
 
 - **状态** 首版已实现并覆盖安装。自动化测试、模拟界面和新版启动已验证，真实模型及原生交互端到端待验收。
 - **创建日期** 2026-12-03
+- **写入更新** [PRD 029 · 个性记忆的定义与写入](029-ai-assistant-memory-writing.md)已接入独立词条和自动新增、修改、合并与冲突规则。本文的自动写入描述记录首版设计。读取、手动总结、管理和整理仍按本文。
 - **追踪** [个性记忆首版 #28](https://github.com/l3ve/deskmon/issues/28) · [整理记忆 #35](https://github.com/l3ve/deskmon/issues/35)。
 - **相关需求** [PRD 012 · Deskmon 记忆链](012-memory-chain.md)、[PRD 013 · AI 文件工具权限](013-ai-file-tool-permissions.md)、[PRD 015 · AI 对话附件](015-ai-conversation-attachments.md)、[PRD 016 · AI 对话 Skill 与 Bash 工具](016-ai-skills-and-bash.md)。
 

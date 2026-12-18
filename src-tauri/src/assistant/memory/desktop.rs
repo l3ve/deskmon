@@ -123,18 +123,16 @@ pub(in crate::assistant) fn clear_pending(app: &AppHandle) {
 pub(in crate::assistant) fn prepare(
     app: &AppHandle,
     authored: String,
-    task: &str,
-    recent: &[String],
     budget: usize,
 ) -> Option<Capture> {
     let snapshot = Runtime::get(app).store(app).ok()?.snapshot().ok()?;
-    Capture::prepare(snapshot, authored, task, recent, budget)
+    Capture::prepare(snapshot, authored, budget)
 }
 
 pub(in crate::assistant) fn commit_turn(app: &AppHandle, id: u64, staged: Staged) -> Feedback {
     let runtime = Runtime::get(app);
     let result = runtime.store(app).and_then(|store| {
-        store.apply(
+        store.apply_writes(
             staged.drafts,
             runtime.evidence(Source::Auto, &format!("turn:{id}")),
             staged.revision,

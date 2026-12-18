@@ -5,7 +5,7 @@ use super::{
 use crate::assistant::memory::{Scope, Snapshot, TopicView};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::json;
-use std::cmp::Reverse;
+use std::{cmp::Reverse, collections::HashSet};
 
 const MAX_CATALOG: usize = 1800;
 
@@ -17,9 +17,18 @@ const MEMORY_HEADER: &str = concat!(
     "在同组可用候选之间，默认选置信度较高的，置信度相同时优先最近更新的证据。\n"
 );
 
+#[cfg(test)]
 pub(crate) fn history_prompt(snapshot: &Snapshot, budget: usize) -> String {
+    history_prompt_with_ids(snapshot, budget).0
+}
+
+pub(crate) fn history_prompt_with_ids(
+    snapshot: &Snapshot,
+    budget: usize,
+) -> (String, HashSet<u64>) {
+    let mut visible = HashSet::new();
     if budget <= MEMORY_HEADER.len() {
-        return String::new();
+        return (String::new(), visible);
     }
     let mut text = MEMORY_HEADER.to_owned();
     for topic in &snapshot.topics {
@@ -43,7 +52,7 @@ pub(crate) fn history_prompt(snapshot: &Snapshot, budget: usize) -> String {
             "topic": topic.title,
             "scope": topic.scope,
             "condition": topic.condition,
-            "candidates": candidates.into_iter().map(|entry| {
+            "candidates": candidates.iter().map(|entry| {
                 let updated_at = i64::try_from(entry.updated_at).ok()
                     .and_then(DateTime::<Utc>::from_timestamp_millis)
                     .map(|date| date.to_rfc3339_opts(SecondsFormat::Millis, true));
@@ -53,12 +62,16 @@ pub(crate) fn history_prompt(snapshot: &Snapshot, budget: usize) -> String {
                 })
             }).collect::<Vec<_>>()
         });
+        let before = text.len();
         append_if_fits(&mut text, &group.to_string(), budget);
+        if text.len() != before {
+            visible.extend(candidates.iter().map(|entry| entry.id));
+        }
     }
     if text.len() == MEMORY_HEADER.len() {
-        return String::new();
+        return (String::new(), visible);
     }
-    text
+    (text, visible)
 }
 
 fn scope_label(scope: &Scope) -> &str {
@@ -242,7 +255,7 @@ fn relevance(query: &str, topic: &TopicView) -> usize {
     )
 }
 
-pub(super) fn shared_term(query: &str, target: &str) -> usize {
+pub(in crate::assistant::memory) fn shared_term(query: &str, target: &str) -> usize {
     let latin = target
         .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
         .filter(|word| {

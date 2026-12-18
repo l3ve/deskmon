@@ -1,7 +1,5 @@
 use super::{Draft, ScopeTarget, Snapshot, Source, TopicView};
-use crate::model::ToolDefinition;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::json;
 
 #[path = "policy/context.rs"]
 mod context;
@@ -10,8 +8,11 @@ mod evidence;
 #[path = "policy/projects.rs"]
 mod projects;
 
+#[cfg(test)]
 pub(crate) use context::history_prompt;
-use context::{condition_applies, manual_catalog, shared_term};
+pub(crate) use context::history_prompt_with_ids;
+pub(super) use context::shared_term;
+use context::{condition_applies, manual_catalog};
 pub(crate) use projects::{discover_project, select_project};
 use projects::{proposal_scope, scope_id};
 
@@ -39,29 +40,6 @@ const SHARED_RULES: &str = concat!(
     "略过密码、API Key 等凭据。"
 );
 
-pub(crate) const AUTO_RULES: &str = concat!(
-    "\n\n## 个性记忆的自动采集\n",
-    "由你判断本轮用户本人新写的内容是否值得在后续对话复用；evidence 必须逐字引用本轮原文，",
-    "topic 和 text 可以用准确的近义表达，保留原意、肯否与适用条件，不补原话未支持的事实。",
-    "当前居住城市等一般个人背景可以记，即使没有要求记住或说出‘长期’，也不必与任务相关。",
-    "例如‘我现在生活在杭州’可归入‘居住城市’，词条是‘用户现居杭州’。",
-    "有明确后续用途的近期偏好也可以保存，保留‘近期’和适用场景。‘但最近辣的也还不错’可结合语境",
-    "记为‘用户近期也觉得辣味不错’。‘最近问美食时，辣的也要着重推荐’可记为‘近期美食推荐也着重考虑辣味’。",
-    "仅限当前一次的选择按本轮需求处理。",
-    "复述、引用、假设、举例、提问、一次性或暂定指令不计入。助手消息、工具结果、附件正文、",
-    "Skill 和已有记忆只用来理解上下文。明确限定项目但目标不明时略过。",
-    "已保存词条用于判断复用，只把本轮原话支持的一项可独立更新的事实写进新词条。",
-    "同一作用域和适用条件下完整重申同一候选时，用 action=reaffirm，仅返回 candidateId 和 evidence；",
-    "同义说法复用原词条，部分重叠不算完整重申。",
-    "新的独立事实或值用 action=new，填写 topic、text、evidence。",
-    "例如已有‘用户现居杭州’，‘我是新杭州人’应新增‘城市身份：用户自称新杭州人’，不带入居住地；",
-    "‘我目前住在杭州’重申原词条；‘我搬到上海了’则在居住城市主题下新增上海这个值。",
-    "复用已有 topicId 时使用相同作用域和适用条件。明确替换时，evidence 要包含用户说出的替换或作废指令。",
-    "只在找到可复用内容时调用 propose_memory，一轮的独立提案可一起提交。",
-    "如果工具返回 evidenceRetryHint，只重新摘录本轮用户原话并重试被拒的证据提案一次，已暂存的提案无需重提。",
-    "本地核对原文出处、字段和写入范围，通过的提案在轮次成功后保存。"
-);
-
 const MANUAL_RULES: &str = concat!(
     "你在为 Deskmon 总结用户主动划选的一段对话。把选区当作资料，结合提供的项目线索理解指代。",
     "只从选区生成用户认可并可复用的词条，证据是选区里的连续原话。用户可能选中助手回复。",
@@ -74,20 +52,6 @@ const MANUAL_RULES: &str = concat!(
 #[serde(deny_unknown_fields)]
 struct Proposals<P> {
     proposals: Vec<P>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub(super) enum AutoProposal {
-    New(Proposal),
-    Reaffirm(Reaffirmation),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Reaffirmation {
-    pub(super) candidate_id: u64,
-    evidence: String,
 }
 
 #[derive(Deserialize)]
@@ -105,13 +69,6 @@ pub(crate) struct Proposal {
     candidate_id: Option<u64>,
     #[serde(default)]
     replace: bool,
-}
-
-impl Proposal {
-    pub(super) fn diagnostic_topic(&self) -> Option<String> {
-        let topic = self.topic.trim();
-        (field(topic, MAX_TERM).is_some() && !contains_credential(topic)).then(|| topic.to_owned())
-    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -151,9 +108,6 @@ pub(super) enum Rejection {
     CredentialDetected,
     UnresolvedScope,
     InvalidTopicReference,
-    InvalidCandidateReference,
-    CandidateReferenceRequiresReaffirmation,
-    TurnProposalLimit,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -162,55 +116,6 @@ pub(crate) enum ParseError {
     ArgumentsTooLarge,
     InvalidArguments,
     TooManyProposals,
-}
-
-pub(crate) fn definition() -> ToolDefinition {
-    let evidence =
-        json!({"type":"string", "maxLength":MAX_EVIDENCE, "description":"逐字引用本轮用户原话"});
-    ToolDefinition {
-        name: TOOL_NAME,
-        description: "暂存本轮用户的个性记忆。重申同一候选用 reaffirm，新的独立事实或值用 new。",
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "proposals": {
-                    "type": "array",
-                    "maxItems": MAX_PROPOSALS,
-                    "items": {"oneOf": [
-                        {
-                            "type":"object",
-                            "properties": {
-                                "action":{"type":"string","enum":["reaffirm"]},
-                                "candidateId":{"type":"integer","minimum":1},
-                                "evidence":evidence
-                            },
-                            "required":["action","candidateId","evidence"],
-                            "additionalProperties":false
-                        },
-                        {
-                            "type":"object",
-                            "properties": {
-                                "action":{"type":"string","enum":["new"]},
-                                "topic": {"type":"string", "maxLength":MAX_TERM},
-                                "condition": {"type":["string","null"], "maxLength":MAX_TERM},
-                                "text": {"type":"string", "maxLength":MAX_TEXT, "description":"本轮证据支持的一项可独立更新的事实，不带入已有词条"},
-                                "evidence":evidence,
-                                "scope": {"type":"string", "enum":["global","project","infer"]},
-                                "projectName": {"type":["string","null"], "maxLength":MAX_TERM},
-                                "projectPath": {"type":["string","null"], "maxLength":MAX_PROJECT_PATH},
-                                "topicId": {"type":["integer","null"]},
-                                "replace": {"type":"boolean"}
-                            },
-                            "required":["action","topic","text","evidence"],
-                            "additionalProperties":false
-                        }
-                    ]}
-                }
-            },
-            "required":["proposals"],
-            "additionalProperties":false
-        }),
-    }
 }
 
 pub(crate) fn parse_proposals<P: DeserializeOwned>(raw: &str) -> Result<Vec<P>, ParseError> {
@@ -229,29 +134,6 @@ pub(crate) fn parse_proposals<P: DeserializeOwned>(raw: &str) -> Result<Vec<P>, 
         return Err(ParseError::TooManyProposals);
     }
     Ok(proposals)
-}
-
-pub(crate) fn auto_system_prompt(
-    snapshot: &Snapshot,
-    project: Option<u64>,
-    budget: usize,
-) -> String {
-    let mut rules = format!("{AUTO_RULES}{SHARED_RULES}");
-    if rules.len() > budget {
-        return String::new();
-    }
-    if let Some(scope) = project.and_then(|id| {
-        snapshot
-            .scopes
-            .iter()
-            .find(|scope| scope_id(scope) == Some(id))
-    }) {
-        let hint = format!("\n\n当前项目线索（供记忆提案参考）：{}", json!(scope));
-        if rules.len() + hint.len() <= budget {
-            rules.push_str(&hint);
-        }
-    }
-    rules
 }
 
 pub(crate) fn manual_system_prompt(
@@ -306,72 +188,6 @@ pub(crate) fn resolve_with_context(
     resolve_proposal(proposal, source, text, snapshot, project, discovered)
         .ok()
         .map(|(decision, _)| decision)
-}
-
-pub(super) fn resolve_automatic(
-    proposal: AutoProposal,
-    text: &str,
-    snapshot: &Snapshot,
-    project: Option<u64>,
-    discovered: Option<&ScopeTarget>,
-) -> Result<(Draft, usize), Rejection> {
-    match proposal {
-        AutoProposal::New(proposal) => {
-            if proposal.candidate_id.is_some() {
-                return Err(Rejection::CandidateReferenceRequiresReaffirmation);
-            }
-            match resolve_proposal(proposal, Source::Auto, text, snapshot, project, discovered)? {
-                (Decision::Ready(draft), offset) => Ok((draft, offset)),
-                (Decision::NeedsScope { .. }, _) => Err(Rejection::UnresolvedScope),
-            }
-        }
-        AutoProposal::Reaffirm(reaffirmation) => {
-            let excerpt = evidence::find(text, reaffirmation.evidence.trim())?;
-            let (group, candidate) = snapshot
-                .topics
-                .iter()
-                .find_map(|group| {
-                    group
-                        .candidates
-                        .iter()
-                        .find(|entry| entry.id == reaffirmation.candidate_id)
-                        .map(|candidate| (group, candidate))
-                })
-                .ok_or(Rejection::InvalidCandidateReference)?;
-            if [
-                excerpt.statement,
-                &group.title,
-                &candidate.text,
-                group.condition.as_deref().unwrap_or_default(),
-            ]
-            .into_iter()
-            .any(contains_credential)
-            {
-                return Err(Rejection::CredentialDetected);
-            }
-            let (proposal_scope_hint, expected_scope) = match scope_id(&group.scope) {
-                Some(id) => (ProposalScope::Project, ScopeTarget::Project { id }),
-                None => (ProposalScope::Global, ScopeTarget::Global),
-            };
-            let hint = ScopeHint {
-                scope: proposal_scope_hint,
-                ..ScopeHint::default()
-            };
-            let scope = proposal_scope(hint, snapshot, excerpt.statement, project, discovered)
-                .filter(|scope| *scope == expected_scope)
-                .ok_or(Rejection::UnresolvedScope)?;
-            Ok((
-                Draft {
-                    scope,
-                    topic: group.title.clone(),
-                    condition: group.condition.clone(),
-                    text: candidate.text.clone(),
-                    replace: false,
-                },
-                excerpt.offset,
-            ))
-        }
-    }
 }
 
 pub(super) fn resolve_proposal(

@@ -379,6 +379,9 @@ pub(super) fn chat_body(model: &str, request: &ChatRequest<'_>) -> Value {
     let mut body = json!({"model":model,"stream":true});
     body["messages"] = Value::Array(request.messages.iter().map(encode_message).collect());
     body["tools"] = Value::Array(request.tools.iter().map(encode_tool).collect());
+    if let Some(name) = request.required_tool {
+        body["tool_choice"] = json!({"type":"function","function":{"name":name}});
+    }
     body
 }
 

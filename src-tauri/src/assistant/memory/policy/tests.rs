@@ -235,6 +235,7 @@ fn candidate(id: u64, content: &str, confidence: u8, available: bool) -> Candida
         available,
         updated_at: 1_796_269_200_000,
         source: Source::Auto,
+        memory_type: None,
     }
 }
 
@@ -321,84 +322,6 @@ fn auto_topic_id_reuses_a_valid_group_without_title_overlap() {
             Some(Rejection::InvalidTopicReference),
         );
     }
-}
-
-#[test]
-fn reaffirmation_checks_current_evidence_and_candidate_scope() {
-    let deskmon = project(1, "Deskmon", "/projects/Deskmon");
-    let poetry = project(2, "Poetry", "/projects/Poetry");
-    let mut topic = group(
-        10,
-        deskmon.clone(),
-        "提交说明语言",
-        Some("国内同事"),
-        vec![candidate(100, "国内同事的提交说明用中文", 100, true)],
-    );
-    topic
-        .revoked
-        .push(candidate(101, "国内同事的提交说明用英文", 0, false));
-    let snapshot = Snapshot {
-        scopes: vec![deskmon, poetry],
-        topics: vec![topic],
-        ..Snapshot::default()
-    };
-    let authored = "这条还是按给国内同事用汉语的约定来";
-    let read = |id, evidence: &str| {
-        parse_proposals::<AutoProposal>(
-            &json!({"proposals":[{
-                "action":"reaffirm", "candidateId":id, "evidence":evidence,
-            }]})
-            .to_string(),
-        )
-        .unwrap()
-        .pop()
-        .unwrap()
-    };
-    let (draft, _) =
-        resolve_automatic(read(100, authored), authored, &snapshot, Some(1), None).unwrap();
-    assert_eq!(draft.scope, ScopeTarget::Project { id: 1 });
-    assert_eq!(draft.condition.as_deref(), Some("国内同事"));
-    assert_eq!(draft.text, "国内同事的提交说明用中文");
-    assert!(!draft.replace);
-
-    for (id, evidence, current_project, rejection) in [
-        (100, authored, Some(2), Rejection::UnresolvedScope),
-        (100, "上一轮的原文", Some(1), Rejection::EvidenceNotFound),
-        (101, authored, Some(1), Rejection::InvalidCandidateReference),
-        (999, authored, Some(1), Rejection::InvalidCandidateReference),
-    ] {
-        assert_eq!(
-            resolve_automatic(
-                read(id, evidence),
-                authored,
-                &snapshot,
-                current_project,
-                None
-            )
-            .unwrap_err(),
-            rejection
-        );
-    }
-
-    let attempts_to_rename = json!({"proposals":[{
-        "action":"reaffirm", "candidateId":100, "text":"改成粤语", "evidence":authored,
-    }]});
-    assert!(matches!(
-        parse_proposals::<AutoProposal>(&attempts_to_rename.to_string()),
-        Err(ParseError::InvalidArguments)
-    ));
-
-    let mixed_operations = json!({"proposals":[{
-        "action":"new", "topic":"提交说明语言", "text":"改成粤语", "candidateId":100, "evidence":authored,
-    }]});
-    let proposal = parse_proposals::<AutoProposal>(&mixed_operations.to_string())
-        .unwrap()
-        .pop()
-        .unwrap();
-    assert_eq!(
-        resolve_automatic(proposal, authored, &snapshot, Some(1), None).unwrap_err(),
-        Rejection::CandidateReferenceRequiresReaffirmation
-    );
 }
 
 #[test]
@@ -494,13 +417,8 @@ fn matches_all_condition_terms_for_memory_proposals() {
 }
 
 #[test]
-fn model_receives_the_semantic_rules_and_its_condition_survives_validation() {
+fn preserves_the_condition_of_a_legacy_proposal() {
     let snapshot = Snapshot::default();
-    let prompt = auto_system_prompt(&snapshot, None, 10_000);
-    assert!(prompt.contains("复述、引用、假设、举例、提问、一次性或暂定指令不计入"));
-    assert!(prompt.contains("原话未支持的事实"));
-    assert!(prompt.contains("evidence 必须逐字引用本轮原文"));
-
     let source = "给国内同事的提交说明用中文，给海外同事的用英文";
     let result = resolve(
         proposal(

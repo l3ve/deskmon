@@ -73,6 +73,7 @@ pub(super) struct TurnContext {
     pub(super) text: String,
     pub(super) system_prompt: String,
     pub(super) history: Vec<ChatMessage>,
+    pub(super) has_history_summary: bool,
     pub(super) tool_history: Arc<tool_history::Archive>,
     pub(super) cancel: CancellationToken,
     pub(super) user_content: Option<ChatMessage>,
@@ -157,14 +158,18 @@ impl ModelRequests {
         let result = client
             .complete_with_context(key, messages, tools, cancel, Some(&record), on_text)
             .await;
+        self.add_usage(result.as_ref().ok().and_then(Completion::total_tokens));
+        result
+    }
+
+    fn add_usage(&self, tokens: Option<u64>) {
         let mut total = self
             .total_tokens
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *total = total
-            .zip(result.as_ref().ok().and_then(Completion::total_tokens))
+            .zip(tokens)
             .and_then(|(total, tokens)| total.checked_add(tokens));
-        result
     }
 
     fn total_tokens(&self) -> Option<u64> {
@@ -428,7 +433,7 @@ pub(super) fn request_tools(
         tools.push(document_collection::coverage_definition());
     }
     if memory.is_some_and(memory::Capture::proposing) {
-        tools.push(memory_policy::definition());
+        tools.push(memory::definition());
     }
     if tool_history.has_tool_records() {
         tools.extend(tool_history::definitions());
@@ -471,6 +476,7 @@ where
     )];
     messages.extend(context.history);
     let turn_start = messages.len();
+    let original_history_start = 1 + usize::from(context.has_history_summary);
     let display = ChatMessage::User(context.user_reference.unwrap_or(context.text));
     messages.push(context.user_content.unwrap_or_else(|| display.clone()));
 
@@ -586,9 +592,10 @@ where
         let completion = match completion {
             Completion::ToolCalls { total_tokens, .. } if answer_without_tools => {
                 // A model can emit a call even when it was asked for text without tools.
-                let reason = search_stop
-                    .expect("search stopped before synthesis")
-                    .reason();
+                let Some(stop) = search_stop else {
+                    return Err(TurnFailure::Request(TOOL_ROUNDS_LIMIT.into()));
+                };
+                let reason = stop.reason();
                 let content =
                     format!("{reason}。如有命中，可在本轮结果中查看。暂无法给出进一步核实的结论。");
                 on_text("\n\n");
@@ -623,6 +630,47 @@ where
                 skills.account_for(message_bytes([&message]));
                 messages.push(message);
                 on_text("");
+                let staged_memory = match memory.take() {
+                    Some(capture) if capture.candidate_count() > 0 => {
+                        let proposed = capture.candidate_count();
+                        if let Some(review) =
+                            capture.review_request(&messages[original_history_start..turn_start])
+                        {
+                            // The independent request contains raw dialogue and memory evidence.
+                            // Only its outcome is traced, even if the model answers in plain text.
+                            let response = client
+                                .complete_required_tool(
+                                    key,
+                                    &review.messages,
+                                    &review.tool,
+                                    &context.cancel,
+                                )
+                                .await;
+                            context.requests.add_usage(
+                                response.as_ref().ok().and_then(Completion::total_tokens),
+                            );
+                            let outcome =
+                                response.map_err(|_| "model_error").and_then(|response| {
+                                    capture
+                                        .finish(review, response)
+                                        .map_err(|_| "invalid_review")
+                                });
+                            trace.record("memory_review", || match &outcome {
+                                Ok(staged) => json!({"status":"checked","proposed":proposed,
+                                    "accepted":staged.as_ref().map_or(0, |staged| staged.drafts.len())}),
+                                Err(reason) => json!({"status":reason,"proposed":proposed,"accepted":0}),
+                            });
+                            outcome.ok().flatten()
+                        } else {
+                            trace.record(
+                                "memory_review",
+                                || json!({"status":"unavailable","proposed":proposed,"accepted":0}),
+                            );
+                            None
+                        }
+                    }
+                    _ => None,
+                };
                 let mut history = if uses_attachments || skills.has_loaded() {
                     // Tool calls and results can quote attachment or Skill contents.
                     vec![
@@ -644,7 +692,7 @@ where
                     document_citations: documents
                         .and_then(document_collection::Turn::into_citations),
                     has_attachment_reference,
-                    memory: memory.and_then(memory::Capture::finish),
+                    memory: staged_memory,
                 });
             }
             Completion::ToolCalls {
@@ -682,6 +730,19 @@ where
                     || runs_lookup
                     || unsupported_web_call)
                 {
+                    if !calls.is_empty()
+                        && calls
+                            .iter()
+                            .all(|call| call.name == memory_policy::TOOL_NAME)
+                    {
+                        answer_without_tools = true;
+                        add_system_guidance(
+                            &mut messages[0],
+                            memory.as_ref(),
+                            "记忆提案已结束，请直接用文字完成本轮回答。",
+                        );
+                        continue;
+                    }
                     break;
                 }
                 if runs_ordinary || unsupported_web_call {

@@ -1035,7 +1035,6 @@ struct DraftContext {
     has_attachment_history: bool,
     tool_history: tool_history::Availability,
     authored: String,
-    recent: Vec<String>,
     attachment_budget: usize,
     document_collection: Option<document_collection::Snapshot>,
 }
@@ -1101,7 +1100,6 @@ async fn resolve_draft(
         history_tokens,
         has_attachment_history,
         tool_history,
-        recent,
         document_collection,
     ) = with_state(app, |state| {
         (
@@ -1110,7 +1108,6 @@ async fn resolve_draft(
             state.history_tokens(),
             state.has_attachment_history(),
             state.tool_history_availability(),
-            state.recent_memory_context(usize::MAX),
             state.document_collection_for_turn(published),
         )
     })?;
@@ -1127,7 +1124,6 @@ async fn resolve_draft(
         has_attachment_history,
         tool_history,
         authored,
-        recent,
         attachment_budget: budget.saturating_sub(skills.prompt().len()),
         document_collection,
     };
@@ -1145,7 +1141,6 @@ async fn prepare_additions(
     client: &ChatClient,
     context: &DraftContext,
     mut skills: TurnSkills,
-    content: &str,
     content_bytes: usize,
     user_tokens: usize,
     has_attachments: bool,
@@ -1155,13 +1150,7 @@ async fn prepare_additions(
     let remaining = usage.limit.map_or(remaining_bytes, |limit| {
         remaining_bytes.min(context::send_threshold(limit).saturating_sub(usage.estimated_tokens))
     });
-    let memory = memory::prepare(
-        app,
-        context.authored.clone(),
-        content,
-        &context.recent,
-        remaining,
-    );
+    let memory = memory::prepare(app, context.authored.clone(), remaining);
     let remaining =
         remaining.saturating_sub(memory.as_ref().map_or(0, |memory| memory.prompt().len()));
     let registry = skill_desktop::registry(app)?;
@@ -1220,7 +1209,6 @@ pub(crate) async fn assistant_check_draft(
         &client,
         &context,
         skills,
-        &size.reference,
         content_bytes,
         user_tokens,
         has_attachments,
@@ -1301,7 +1289,6 @@ async fn send_reserved_draft(
         &client,
         &draft_context,
         skills,
-        &loaded.reference,
         content_bytes,
         user_tokens,
         has_attachments,

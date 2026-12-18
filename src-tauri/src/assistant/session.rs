@@ -865,6 +865,7 @@ impl Session {
             text,
             system_prompt,
             history: self.history_messages().cloned().collect(),
+            has_history_summary: self.summary.is_some(),
             tool_history: Arc::clone(&self.tool_history),
             cancel,
             user_content: None,

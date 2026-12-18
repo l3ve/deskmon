@@ -2,6 +2,7 @@ pub(crate) mod desktop;
 pub(crate) mod policy;
 mod store;
 pub(in crate::assistant) mod turn;
+pub(in crate::assistant) mod writing;
 
 #[cfg(test)]
 mod tests;
@@ -10,6 +11,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(crate) use store::{OrganizationPreview, Store, ORGANIZATION_PROMPT};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum MemoryType {
+    #[serde(rename = "个人背景")]
+    Background,
+    #[serde(rename = "偏好与习惯")]
+    Preference,
+    #[serde(rename = "持续事项")]
+    OngoingMatter,
+    #[serde(rename = "常用做法")]
+    Procedure,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -85,6 +98,8 @@ pub(crate) struct CandidateView {
     pub(crate) available: bool,
     pub(crate) updated_at: u64,
     pub(crate) source: Source,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) memory_type: Option<MemoryType>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

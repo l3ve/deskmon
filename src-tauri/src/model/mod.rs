@@ -59,6 +59,7 @@ struct ChatRequest<'a> {
     key: &'a str,
     messages: &'a [ChatMessage],
     tools: &'a [ToolDefinition],
+    required_tool: Option<&'a str>,
     cancel: &'a CancellationToken,
     trace: Option<&'a ChatTrace<'a>>,
     on_text: &'a mut (dyn FnMut(&str) + Send),
@@ -463,9 +464,33 @@ impl ChatClient {
                     key,
                     messages,
                     tools,
+                    required_tool: None,
                     cancel,
                     trace,
                     on_text: &mut on_text,
+                },
+            )
+            .await
+    }
+
+    pub(crate) async fn complete_required_tool(
+        &self,
+        key: &str,
+        messages: &[ChatMessage],
+        tool: &ToolDefinition,
+        cancel: &CancellationToken,
+    ) -> Result<Completion, ChatError> {
+        self.adapter
+            .complete(
+                &self.route.model,
+                ChatRequest {
+                    key,
+                    messages,
+                    tools: std::slice::from_ref(tool),
+                    required_tool: Some(tool.name),
+                    cancel,
+                    trace: None,
+                    on_text: &mut |_| {},
                 },
             )
             .await

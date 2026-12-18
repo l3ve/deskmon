@@ -465,6 +465,7 @@ impl CandidateChanges {
                 weight: merged.iter().map(|source| source.candidate.weight).sum(),
                 updated_at: newest.updated_at,
                 source: newest.source,
+                memory_type: newest.memory_type,
                 last_evidence: merged
                     .iter()
                     .filter_map(|source| source.candidate.last_evidence)

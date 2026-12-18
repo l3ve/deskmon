@@ -14,6 +14,8 @@ const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
 const MAX_ENCODED_IMAGES: usize = 32 * 1024 * 1024;
 pub(super) const IMAGE_UNSUPPORTED: &str = "当前对话模型不支持图片";
+pub(super) const HISTORY_ATTACHMENT_METADATA: &str =
+    "\n\n附件来源（编号仅用于这条消息，路径可用于后续文件操作）\n";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -427,7 +429,7 @@ impl Draft {
             })
             .collect();
         format!(
-            "{}\n\n附件来源（编号仅用于这条消息，路径可用于后续文件操作）\n{}",
+            "{}{HISTORY_ATTACHMENT_METADATA}{}",
             self.display,
             serde_json::to_string(&files).expect("attachment metadata serializes")
         )
