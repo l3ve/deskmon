@@ -1457,7 +1457,7 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
         ]}).to_string();
         reply(
             socket,
-            json!({"tool_calls":[
+            json!({"content":"现在发材料吗？","tool_calls":[
                 {"index":0,"id":"malformed","type":"function",
                  "function":{"name":TOOL_NAME,"arguments":"malformed private arguments"}},
                 {"index":1,"id":"remember_1","type":"function",
@@ -1509,10 +1509,11 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
         result.messages,
         vec![
             ChatMessage::User(text),
+            ChatMessage::Assistant("现在发材料吗？".into()),
             ChatMessage::Assistant("好的".into())
         ]
     );
-    assert_eq!(result.memory.as_ref().unwrap().drafts.len(), 3);
+    assert_eq!(result.memory.as_ref().unwrap().changes.len(), 3);
     let store = Store::open(directory.path().join("memory.json")).unwrap();
     assert!(store.snapshot().unwrap().topics.is_empty());
     session.append_reply(id, "好的").unwrap();
@@ -1520,7 +1521,7 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
         .finish_reply_with_memory(id, Ok(result), |staged| Feedback {
             saved: store
                 .apply_writes(
-                    staged.drafts,
+                    staged.changes,
                     Evidence {
                         source: Source::Auto,
                         key: "test-turn".into(),
@@ -1650,7 +1651,7 @@ fn memory_commit_trace_distinguishes_no_changes_and_write_failure() {
             has_attachment_reference: false,
             memory: Some(Staged {
                 revision: 0,
-                drafts: vec![Change::New(EntryContent {
+                changes: vec![Change::New(EntryContent {
                     text: "私密词条".into(),
                     memory_type: MemoryType::Background,
                 })],
@@ -1785,7 +1786,7 @@ async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
     let staged = result.memory.unwrap();
     let saved = store
         .apply_writes(
-            staged.drafts,
+            staged.changes,
             Evidence {
                 source: Source::Auto,
                 key: "food-preferences".into(),
@@ -1899,7 +1900,7 @@ async fn memory_proposals_retry_calendar_years_absent_from_the_users_words() {
         .await
         .unwrap();
     server.join().unwrap();
-    assert_eq!(result.memory.unwrap().drafts.len(), 1);
+    assert_eq!(result.memory.unwrap().changes.len(), 1);
 }
 
 async fn complete_memory_scenario(
@@ -1949,7 +1950,7 @@ async fn complete_memory_scenario(
         .finish_reply_with_memory(id, Ok(result), |staged| {
             let saved = store
                 .apply_writes(
-                    staged.drafts,
+                    staged.changes,
                     Evidence {
                         source: Source::Auto,
                         key: format!("scenario:{id}"),
@@ -2309,7 +2310,7 @@ async fn check_memory_acceptance(
     .map_err(|error| error.to_string())?;
     session.finish_reply_with_memory(id, Ok(result), |staged| {
         match store.apply_writes(
-            staged.drafts,
+            staged.changes,
             Evidence {
                 source: Source::Auto,
                 key: "acceptance".into(),
@@ -2450,7 +2451,7 @@ async fn automatic_memory_writes_only_the_entries_supported_by_independent_revie
         .finish_reply_with_memory(id, Ok(result), |staged| {
             let result = store
                 .apply_writes(
-                    staged.drafts,
+                    staged.changes,
                     Evidence {
                         source: Source::Auto,
                         key: "typed-review".into(),
@@ -2493,7 +2494,7 @@ fn memory_cannot_commit_after_the_original_reply_was_cancelled() {
         has_attachment_reference: false,
         memory: Some(crate::assistant::memory::turn::Staged {
             revision: 0,
-            drafts: Vec::new(),
+            changes: Vec::new(),
         }),
     };
     assert!(session

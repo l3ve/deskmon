@@ -657,7 +657,7 @@ where
                                 });
                             trace.record("memory_review", || match &outcome {
                                 Ok(staged) => json!({"status":"checked","proposed":proposed,
-                                    "accepted":staged.as_ref().map_or(0, |staged| staged.drafts.len())}),
+                                    "accepted":staged.as_ref().map_or(0, |staged| staged.changes.len())}),
                                 Err(reason) => json!({"status":reason,"proposed":proposed,"accepted":0}),
                             });
                             outcome.ok().flatten()

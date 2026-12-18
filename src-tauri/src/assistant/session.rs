@@ -1356,7 +1356,7 @@ impl Session {
             Ok(mut turn) => {
                 let trace = self.trace_scope().turn(id);
                 let feedback = turn.memory.map(|staged| {
-                    let staged_count = staged.drafts.len();
+                    let staged_count = staged.changes.len();
                     let feedback = commit_memory(staged);
                     trace.record("memory_commit", || {
                         let status = match (feedback.error.is_some(), feedback.saved.is_empty()) {

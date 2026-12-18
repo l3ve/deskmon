@@ -345,7 +345,6 @@ pub(super) fn dialogue(history: &[ChatMessage], authored: &str) -> Vec<TurnDialo
         .fold(Vec::<(&str, String)>::new(), |mut lines, (role, text)| {
             if let Some((prior_role, prior)) = lines.last_mut() {
                 if role == "assistant" && *prior_role == role {
-                    prior.push('\n');
                     prior.push_str(&text);
                     return lines;
                 }

@@ -15,7 +15,7 @@ pub(in crate::assistant) struct Capture {
 
 pub(in crate::assistant) struct Staged {
     pub(in crate::assistant) revision: u64,
-    pub(in crate::assistant) drafts: Vec<writing::Change>,
+    pub(in crate::assistant) changes: Vec<writing::Change>,
 }
 
 pub(in crate::assistant) struct ReviewRequest {
@@ -200,10 +200,10 @@ impl Capture {
         request: ReviewRequest,
         response: Completion,
     ) -> Result<Option<Staged>, ()> {
-        let drafts = writing::accept(self.proposals, &request.dialogue, response)?;
-        Ok((!drafts.is_empty()).then_some(Staged {
+        let changes = writing::accept(self.proposals, &request.dialogue, response)?;
+        Ok((!changes.is_empty()).then_some(Staged {
             revision: self.snapshot.revision,
-            drafts,
+            changes,
         }))
     }
 }
@@ -215,7 +215,7 @@ pub(in crate::assistant) fn definition() -> crate::model::ToolDefinition {
 pub(in crate::assistant) fn remove_tool_history(messages: &mut Vec<ChatMessage>) {
     let mut removed = HashSet::new();
     messages.retain_mut(|message| match message {
-        ChatMessage::AssistantToolCalls { calls, .. } => {
+        ChatMessage::AssistantToolCalls { calls, content } => {
             calls.retain(|call| {
                 if call.name == policy::TOOL_NAME {
                     removed.insert(call.id.clone());
@@ -224,7 +224,14 @@ pub(in crate::assistant) fn remove_tool_history(messages: &mut Vec<ChatMessage>)
                     true
                 }
             });
-            !calls.is_empty()
+            if !calls.is_empty() {
+                return true;
+            }
+            if content.is_empty() {
+                return false;
+            }
+            *message = ChatMessage::Assistant(std::mem::take(content));
+            true
         }
         ChatMessage::ToolResult { call_id, .. } => !removed.contains(call_id),
         _ => true,

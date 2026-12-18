@@ -133,7 +133,7 @@ pub(in crate::assistant) fn commit_turn(app: &AppHandle, id: u64, staged: Staged
     let runtime = Runtime::get(app);
     let result = runtime.store(app).and_then(|store| {
         store.apply_writes(
-            staged.drafts,
+            staged.changes,
             runtime.evidence(Source::Auto, &format!("turn:{id}")),
             staged.revision,
         )
