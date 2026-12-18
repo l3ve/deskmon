@@ -1,4 +1,4 @@
-use super::{policy, MemoryType, Scope, Snapshot};
+use super::{policy, MemoryType, Scope, Snapshot, Source};
 use crate::assistant::attachments::HISTORY_ATTACHMENT_METADATA;
 use crate::model::{ChatMessage, Completion, ToolDefinition};
 use serde::{Deserialize, Serialize};
@@ -6,12 +6,34 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
 pub(in crate::assistant) const EXTRACT_PROMPT: &str = include_str!("extract.md");
+const REQUEST_DECISION_PROMPT: &str = concat!(
+    include_str!("extract.md"),
+    "\n\n现在只补做一次主动记忆意图判定。dialogue 是原对话，currentMessageId 是当前用户消息。",
+    "按完整语义判断用户是否要求你把某项信息保留到未来对话，即使没有直接说「记住」。",
+    "转述、假设、询问当前已经记了什么，以及仅限眼前的任务要求，都不能据此认定为主动保存。",
+    "如果本轮没有主动保存意图，必须调用 propose_memory，返回 explicitRequest 为 false，proposals 为空。",
+    "如果有主动保存意图，返回 explicitRequest 为 true，并且只提取属于该请求、通过前述规则的内容。无法提取也返回空数组。",
+    "已有记忆以 existingMemories 为准，助手先前的口头确认不能证明已经写入。",
+);
 const REVIEW_PROMPT: &str = include_str!("review.md");
 const REVIEW_TOOL: &str = "return_memory_review";
 const MAX_EVIDENCE: usize = 3 * 1024;
 pub(super) const MAX_CANDIDATES: usize = 24;
 const MAX_MERGE_PARTS: usize = 12;
 const MAX_REVIEW_BYTES: usize = 128 * 1024;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct MemoryDecision {
+    pub(super) explicit_request: bool,
+    pub(super) proposals: Vec<Proposal>,
+}
+
+pub(super) fn parse_decision(arguments: &str) -> Result<MemoryDecision, policy::ParseError> {
+    policy::parse_proposal_batch(arguments, |decision: &MemoryDecision| {
+        decision.proposals.len()
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -26,6 +48,7 @@ pub(in crate::assistant) enum Change {
     Update {
         id: u64,
         entry: EntryContent,
+        target_quote: Option<String>,
     },
     Merge {
         id: u64,
@@ -65,6 +88,8 @@ pub(super) struct Proposal {
     reference: Option<Reference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     candidate_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_quote: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sources: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -87,20 +112,22 @@ pub(super) enum Rejection {
     MissingRecentCondition,
     CredentialDetected,
     InvalidEntryReference,
+    InvalidTargetQuote,
     TurnProposalLimit,
 }
 
 pub(in crate::assistant) fn definition() -> ToolDefinition {
-    let content_type = json!({"enum":["个人背景","偏好与习惯","持续事项","常用做法"]});
+    let content_type = json!({"enum":MemoryType::ALL});
     let text = json!({"type":"string","maxLength":policy::MAX_TEXT});
     ToolDefinition {
         name: policy::TOOL_NAME,
-        description: "提出个性记忆的新增、修改或合并。完整重复和证据不足时跳过。",
+        description: "按本轮语义判断用户是否主动要求跨对话记忆，并提供符合规则的写入提案。",
         parameters: json!({
             "type":"object",
             "additionalProperties":false,
-            "required":["proposals"],
-            "properties":{"proposals":{"type":"array","maxItems":12,"items":{
+            "required":["explicitRequest","proposals"],
+            "properties":{"explicitRequest":{"type":"boolean","description":"用户明确希望在未来对话保留当前信息时为 true。"},
+                "proposals":{"type":"array","maxItems":12,"items":{
                 "type":"object","additionalProperties":false,
                 "required":["action","text","memoryType","evidence"],
                 "properties":{
@@ -112,6 +139,7 @@ pub(in crate::assistant) fn definition() -> ToolDefinition {
                         "messageId":{"type":"string"},"quote":{"type":"string","maxLength":MAX_EVIDENCE}
                     }},
                     "candidateId":{"type":"integer","minimum":1},
+                    "targetQuote":{"type":"string","maxLength":MAX_EVIDENCE},
                     "sources":{"type":"array","maxItems":MAX_MERGE_PARTS,"items":{"type":"integer","minimum":1}},
                     "remainders":{"type":"array","maxItems":MAX_MERGE_PARTS,"items":{
                         "type":"object","required":["text","memoryType"],"additionalProperties":false,
@@ -129,6 +157,7 @@ pub(super) struct ExistingEntry<'a> {
     candidate_id: u64,
     text: &'a str,
     memory_type: Option<MemoryType>,
+    source: Source,
     condition: Option<&'a str>,
     project: Option<&'a str>,
     project_path: Option<&'a str>,
@@ -155,6 +184,7 @@ pub(super) fn existing_entries<'a>(
                     candidate_id: entry.id,
                     text: &entry.text,
                     memory_type: entry.memory_type,
+                    source: entry.source,
                     condition: topic.condition.as_deref(),
                     project,
                     project_path,
@@ -177,7 +207,12 @@ impl Proposal {
         self.candidate_id
     }
 
-    pub(super) fn validate(&self, authored: &str, visible: &HashSet<u64>) -> Result<(), Rejection> {
+    pub(super) fn validate(
+        &self,
+        authored: &str,
+        visible: &HashSet<u64>,
+        snapshot: &Snapshot,
+    ) -> Result<(), Rejection> {
         let valid_text = |text: &str| policy::field(text, policy::MAX_TEXT).is_some();
         if !valid_text(&self.text)
             || self.evidence.trim().is_empty()
@@ -239,7 +274,31 @@ impl Proposal {
                     && self.sources.iter().collect::<HashSet<_>>().len() == self.sources.len()
             }
         };
-        valid.then_some(()).ok_or(Rejection::InvalidEntryReference)
+        if !valid {
+            return Err(Rejection::InvalidEntryReference);
+        }
+        match (self.action, self.candidate_id, self.target_quote.as_deref()) {
+            (Action::Update, Some(id), quote) => {
+                let existing = snapshot
+                    .topics
+                    .iter()
+                    .flat_map(|topic| &topic.candidates)
+                    .find(|entry| entry.id == id)
+                    .ok_or(Rejection::InvalidEntryReference)?;
+                if let Some(quote) = quote {
+                    if !verified_quote(quote, &existing.text)
+                        || !replacement_preserves_context(&existing.text, quote, self.text.trim())
+                    {
+                        return Err(Rejection::InvalidTargetQuote);
+                    }
+                } else if existing.source == Source::Edited && existing.memory_type.is_some() {
+                    return Err(Rejection::InvalidTargetQuote);
+                }
+            }
+            (_, _, Some(_)) => return Err(Rejection::InvalidTargetQuote),
+            _ => {}
+        }
+        Ok(())
     }
 
     fn into_change(
@@ -259,6 +318,7 @@ impl Proposal {
             Action::Update => Change::Update {
                 id: self.candidate_id?,
                 entry,
+                target_quote: self.target_quote,
             },
             Action::Merge => Change::Merge {
                 id: self.candidate_id?,
@@ -276,6 +336,28 @@ impl Proposal {
             },
         })
     }
+}
+
+pub(super) fn replacement_preserves_context(
+    original: &str,
+    quote: &str,
+    replacement: &str,
+) -> bool {
+    if quote.trim().is_empty() || original.find(quote) != original.rfind(quote) {
+        return false;
+    }
+    original.split_once(quote).is_some_and(|(before, after)| {
+        replacement
+            .strip_prefix(before)
+            .and_then(|remainder| remainder.strip_suffix(after))
+            .is_some_and(|changed| {
+                let repeated_start =
+                    !before.is_empty() && changed.starts_with(before) && !quote.starts_with(before);
+                let repeated_end =
+                    !after.is_empty() && changed.ends_with(after) && !quote.ends_with(after);
+                !changed.trim().is_empty() && !repeated_start && !repeated_end
+            })
+    })
 }
 
 fn calendar_years(text: &str) -> impl Iterator<Item = &str> {
@@ -370,18 +452,40 @@ pub(super) fn review_messages(
     snapshot: &Snapshot,
     visible: &HashSet<u64>,
 ) -> Option<[ChatMessage; 2]> {
+    let mut input = evidence_input(dialogue, snapshot, visible)?;
+    input["proposals"] = json!(proposals);
+    private_messages(REVIEW_PROMPT, input)
+}
+
+pub(super) fn request_decision_messages(
+    history: &[ChatMessage],
+    authored: &str,
+    snapshot: &Snapshot,
+    visible: &HashSet<u64>,
+) -> Option<[ChatMessage; 2]> {
+    let dialogue = dialogue(history, authored);
+    private_messages(
+        REQUEST_DECISION_PROMPT,
+        evidence_input(&dialogue, snapshot, visible)?,
+    )
+}
+
+fn evidence_input(
+    dialogue: &[TurnDialogue],
+    snapshot: &Snapshot,
+    visible: &HashSet<u64>,
+) -> Option<serde_json::Value> {
     let current = dialogue.last()?;
-    let input = json!({
+    Some(json!({
         "dialogue":dialogue,"currentMessageId":current.id,
-        "existingMemories":existing_entries(snapshot, visible),"proposals":proposals,
-    })
-    .to_string();
-    (input.len() <= MAX_REVIEW_BYTES).then(|| {
-        [
-            ChatMessage::System(REVIEW_PROMPT.into()),
-            ChatMessage::User(input),
-        ]
-    })
+        "existingMemories":existing_entries(snapshot, visible),
+    }))
+}
+
+fn private_messages(prompt: &str, input: serde_json::Value) -> Option<[ChatMessage; 2]> {
+    let input = input.to_string();
+    (input.len() <= MAX_REVIEW_BYTES)
+        .then(|| [ChatMessage::System(prompt.into()), ChatMessage::User(input)])
 }
 
 pub(super) fn review_definition() -> ToolDefinition {

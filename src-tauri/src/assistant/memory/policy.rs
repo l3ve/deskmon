@@ -119,6 +119,14 @@ pub(crate) enum ParseError {
 }
 
 pub(crate) fn parse_proposals<P: DeserializeOwned>(raw: &str) -> Result<Vec<P>, ParseError> {
+    let batch = parse_proposal_batch(raw, |batch: &Proposals<P>| batch.proposals.len())?;
+    Ok(batch.proposals)
+}
+
+pub(super) fn parse_proposal_batch<B: DeserializeOwned>(
+    raw: &str,
+    count: impl FnOnce(&B) -> usize,
+) -> Result<B, ParseError> {
     if raw.len() > MAX_ARGUMENTS {
         return Err(ParseError::ArgumentsTooLarge);
     }
@@ -128,12 +136,11 @@ pub(crate) fn parse_proposals<P: DeserializeOwned>(raw: &str) -> Result<Vec<P>, 
         .or_else(|| raw.strip_prefix("\x60\x60\x60"))
         .and_then(|body| body.strip_suffix("\x60\x60\x60"))
         .unwrap_or(raw);
-    let Proposals { proposals } =
-        serde_json::from_str(raw).map_err(|_| ParseError::InvalidArguments)?;
-    if proposals.len() > MAX_PROPOSALS {
+    let batch = serde_json::from_str(raw).map_err(|_| ParseError::InvalidArguments)?;
+    if count(&batch) > MAX_PROPOSALS {
         return Err(ParseError::TooManyProposals);
     }
-    Ok(proposals)
+    Ok(batch)
 }
 
 pub(crate) fn manual_system_prompt(

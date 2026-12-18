@@ -466,6 +466,7 @@ impl CandidateChanges {
                 updated_at: newest.updated_at,
                 source: newest.source,
                 memory_type: newest.memory_type,
+                section_prefix: newest.section_prefix.clone(),
                 last_evidence: merged
                     .iter()
                     .filter_map(|source| source.candidate.last_evidence)

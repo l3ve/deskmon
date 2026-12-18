@@ -1,19 +1,105 @@
-import { describe, expect, it } from "vitest";
-import { reconcileMemoryFocus, resolveMemoryLink, validMemorySelection, type MemorySnapshot } from "./memory-state";
+// @vitest-environment jsdom
+import { invoke } from "@tauri-apps/api/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AssistantMemory } from "./memory";
+import { memoryTypes, validMemorySelection, type MemorySections } from "./memory-state";
 
-const deskmon = { kind: "project", id: 2, name: "Deskmon" } as const;
-const globalScope = { kind: "global" } as const;
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
-function snapshot(...topics: number[]): MemorySnapshot {
+afterEach(() => {
+  document.body.replaceChildren();
+  vi.resetAllMocks();
+});
+
+function snapshot(revision: number, background: string, preference: string): MemorySections {
   return {
-    revision: 1,
-    scopes: [globalScope, deskmon],
-    topics: topics.map(id => ({ id, scope: id === 1 ? globalScope : deskmon,
-      title: String(id), candidates: [], revoked: [] })),
-    canUndo: false,
-    canUndoOrganization: false,
+    revision,
+    sections: memoryTypes.map((memoryType, index) => ({
+      memoryType, text: [background, preference][index] ?? "",
+    })),
   };
 }
+
+function mountMemory(): AssistantMemory {
+  const memory = new AssistantMemory();
+  memory.dialog.showModal = () => { memory.dialog.open = true; };
+  document.body.append(memory.openButton, memory.dialog);
+  return memory;
+}
+
+function editSection(memory: AssistantMemory, name: string, text: string): HTMLFormElement {
+  memory.dialog.querySelector<HTMLButtonElement>(`button[aria-label="编辑${name}"]`)!.click();
+  const input = memory.dialog.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${name}正文"]`)!;
+  input.value = text;
+  input.dispatchEvent(new Event("input"));
+  return input.form!;
+}
+
+describe("assistant memory documents", () => {
+  it("shows the application result when an explicit memory request did not save", () => {
+    const memory = mountMemory();
+    const feedback = document.createElement("div");
+    memory.renderFeedback(feedback, { saved: [], notice: "本轮没有新增或修改个性记忆。" });
+    expect(feedback.hidden).toBe(false);
+    expect(feedback.textContent).toBe("本轮没有新增或修改个性记忆。");
+    expect(feedback.querySelector("button")).toBeNull();
+  });
+
+  it("edits each dimension independently and locates saved memories by type", async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(snapshot(1, "住在杭州。", "先看结论。"))
+      .mockResolvedValueOnce(snapshot(2, "住在上海。", "先看结论。"))
+      .mockResolvedValueOnce(snapshot(3, "住在上海。", "先看取舍。"))
+      .mockResolvedValueOnce(snapshot(3, "住在上海。", "先看取舍。"));
+
+    const memory = mountMemory();
+    memory.openButton.click();
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("住在杭州。"));
+    expect(Array.from(memory.dialog.querySelectorAll("h3"), heading => heading.textContent)).toEqual(memoryTypes);
+
+    const background = editSection(memory, "个人背景", "住在上海。");
+    const preference = editSection(memory, "偏好与习惯", "先看取舍。");
+    background.dispatchEvent(new Event("submit"));
+    await vi.waitFor(() => expect(background.hidden).toBe(true));
+    expect(preference.hidden).toBe(false);
+    expect(preference.querySelector("textarea")!.value).toBe("先看取舍。");
+    preference.dispatchEvent(new Event("submit"));
+    await vi.waitFor(() => expect(preference.hidden).toBe(true));
+
+    expect(invoke).toHaveBeenNthCalledWith(2, "assistant_memory_replace_section", {
+      memoryType: "个人背景", expectedText: "住在杭州。", text: "住在上海。",
+    });
+    expect(invoke).toHaveBeenNthCalledWith(3, "assistant_memory_replace_section", {
+      memoryType: "偏好与习惯", expectedText: "先看结论。", text: "先看取舍。",
+    });
+
+    memory.dialog.open = false;
+    const feedback = document.createElement("div");
+    document.body.append(feedback);
+    memory.renderFeedback(feedback, { saved: [{ memoryType: "偏好与习惯", text: "先看取舍。" }] });
+    feedback.querySelector("button")!.click();
+    await vi.waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe("编辑偏好与习惯"));
+  });
+
+  it("keeps the draft after a same-dimension conflict", async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(snapshot(1, "住在杭州。", ""))
+      .mockRejectedValueOnce("这栏记忆已更新。请核对最新正文后再保存。")
+      .mockResolvedValueOnce(snapshot(2, "住在宁波。", ""));
+    const memory = mountMemory();
+    memory.openButton.click();
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("住在杭州。"));
+
+    const form = editSection(memory, "个人背景", "住在上海。");
+    form.dispatchEvent(new Event("submit"));
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("这栏记忆已更新。"));
+    expect(form.hidden).toBe(false);
+    expect(form.querySelector("textarea")!.value).toBe("住在上海。");
+    form.querySelector("button[type='button']")!.dispatchEvent(new Event("click"));
+    expect(form.hidden).toBe(true);
+    expect(memory.dialog.textContent).toContain("住在宁波。");
+  });
+});
 
 describe("assistant memory selection", () => {
   it("preserves UTF-16 offsets after an emoji and across lines", () => {
@@ -24,29 +110,5 @@ describe("assistant memory selection", () => {
     expect(validMemorySelection("🐾 偏好", 1, 5)).toBeNull();
     expect(validMemorySelection("🐾 偏好", 2, 3)).toBeNull();
     expect(validMemorySelection("🐾 偏好", 2, 6)).toBeNull();
-  });
-});
-
-describe("assistant memory focus", () => {
-  it("opens the project and topic referenced by a save notification", () => {
-    expect(reconcileMemoryFocus(snapshot(1, 2, 3), { scope: "global", topicId: 1 }, snapshot(1), 3))
-      .toEqual({ scope: "project:2", topicId: 3 });
-  });
-
-  it("opens a saved candidate at its new topic after organization merges it", () => {
-    const reorganized = snapshot(1, 4);
-    reorganized.topics[1].candidates.push({
-      id: 10, text: "提交说明用中文", confidence: 100, available: true, updatedAt: 1, source: "auto",
-    });
-    reorganized.candidateRedirects = { 11: 10 };
-    expect(resolveMemoryLink(reorganized, { topicId: 2, candidateId: 11 }))
-      .toEqual({ topicId: 4, candidateId: 10 });
-  });
-
-  it("selects the adjacent topic when deleting the selected one", () => {
-    expect(reconcileMemoryFocus(snapshot(1, 2, 4), { scope: "project:2", topicId: 3 }, snapshot(1, 2, 3, 4)))
-      .toEqual({ scope: "project:2", topicId: 4 });
-    expect(reconcileMemoryFocus(snapshot(1), { scope: "project:2", topicId: 2 }, snapshot(1, 2)))
-      .toEqual({ scope: "project:2", topicId: null });
   });
 });

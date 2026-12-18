@@ -1,8 +1,12 @@
 use super::{policy, writing, SavedEntry, Snapshot};
-use crate::model::{ChatMessage, Completion};
+use crate::{
+    assistant::trace::TraceContext,
+    model::{ChatClient, ChatMessage, Completion},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashSet;
+use tokio_util::sync::CancellationToken;
 
 pub(in crate::assistant) struct Capture {
     snapshot: Snapshot,
@@ -10,6 +14,7 @@ pub(in crate::assistant) struct Capture {
     authored: String,
     prompt: String,
     proposing: bool,
+    explicit_request: Option<bool>,
     proposals: Vec<writing::Proposal>,
 }
 
@@ -25,6 +30,7 @@ pub(in crate::assistant) struct ReviewRequest {
 }
 
 pub(in crate::assistant) struct StageReport {
+    pub(in crate::assistant) explicit_request: bool,
     pub(in crate::assistant) staged_count: usize,
     pub(in crate::assistant) proposals: Vec<ProposalDiagnostic>,
 }
@@ -34,10 +40,12 @@ impl StageReport {
         let mut rejections = Vec::new();
         let mut retry_evidence = false;
         let mut retry_time = false;
+        let mut retry_target_quote = false;
         for (index, proposal) in self.proposals.iter().enumerate() {
             if let Some(reason) = &proposal.rejection {
                 rejections.push(json!({"proposalIndex":index,"reason":reason}));
                 retry_evidence |= matches!(reason, writing::Rejection::EvidenceNotFound);
+                retry_target_quote |= matches!(reason, writing::Rejection::InvalidTargetQuote);
                 retry_time |= matches!(
                     reason,
                     writing::Rejection::UnsupportedCalendarYear
@@ -57,6 +65,11 @@ impl StageReport {
         if retry_time {
             result["timeRetryHint"] = json!(
                 "只重试时间有误的提案。保留用户原话中的相对时间和期限，保持其余已通过的提案。"
+            );
+        }
+        if retry_target_quote {
+            result["targetQuoteRetryHint"] = json!(
+                "只重试修改引用有误的提案。targetQuote 须逐字摘录已有正文里唯一需要替换的片段。text 填写修改后的整条正文，保留引文之外的所有原文。"
             );
         }
         result.to_string()
@@ -89,12 +102,22 @@ impl StageError {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::assistant) struct Feedback {
     pub(in crate::assistant) saved: Vec<SavedEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::assistant) error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::assistant) notice: Option<String>,
+}
+
+impl Feedback {
+    pub(in crate::assistant) fn report_no_write(&mut self) {
+        if self.saved.is_empty() && self.error.is_none() {
+            self.notice = Some("本轮没有新增或修改个性记忆。".into());
+        }
+    }
 }
 
 impl Capture {
@@ -103,7 +126,8 @@ impl Capture {
         authored: String,
         budget: usize,
     ) -> Option<Self> {
-        let proposing = !authored.trim().is_empty() && writing::EXTRACT_PROMPT.len() + 2 <= budget;
+        let has_authored_text = !authored.trim().is_empty();
+        let proposing = has_authored_text && writing::EXTRACT_PROMPT.len() + 2 <= budget;
         let instructions = if proposing {
             writing::EXTRACT_PROMPT
         } else {
@@ -117,12 +141,13 @@ impl Capture {
             prompt.push_str("\n\n");
             prompt.push_str(instructions);
         }
-        (!prompt.is_empty()).then_some(Self {
+        (!prompt.is_empty() || has_authored_text).then_some(Self {
             snapshot,
             visible,
             authored,
             prompt,
             proposing,
+            explicit_request: None,
             proposals: Vec::new(),
         })
     }
@@ -142,8 +167,16 @@ impl Capture {
         if !self.proposing {
             return Err(StageError::CaptureDisabled);
         }
-        let proposals =
-            policy::parse_proposals::<writing::Proposal>(arguments).map_err(StageError::Parse)?;
+        let decision = writing::parse_decision(arguments).map_err(StageError::Parse)?;
+        Ok(self.stage_decision(decision))
+    }
+
+    fn stage_decision(&mut self, decision: writing::MemoryDecision) -> StageReport {
+        let writing::MemoryDecision {
+            explicit_request,
+            proposals,
+        } = decision;
+        self.explicit_request = Some(self.explicit_request.unwrap_or(false) || explicit_request);
         let before = self.proposals.len();
         let mut diagnostics = Vec::with_capacity(proposals.len());
         for proposal in proposals {
@@ -152,7 +185,7 @@ impl Capture {
             let rejection = if self.proposals.len() >= writing::MAX_CANDIDATES {
                 Some(writing::Rejection::TurnProposalLimit)
             } else {
-                match proposal.validate(&self.authored, &self.visible) {
+                match proposal.validate(&self.authored, &self.visible, &self.snapshot) {
                     Ok(()) => {
                         if !self.proposals.contains(&proposal) {
                             self.proposals.push(proposal);
@@ -168,20 +201,14 @@ impl Capture {
                 rejection,
             });
         }
-        Ok(StageReport {
+        StageReport {
+            explicit_request,
             staged_count: self.proposals.len() - before,
             proposals: diagnostics,
-        })
+        }
     }
 
-    pub(in crate::assistant) fn candidate_count(&self) -> usize {
-        self.proposals.len()
-    }
-
-    pub(in crate::assistant) fn review_request(
-        &self,
-        history: &[ChatMessage],
-    ) -> Option<ReviewRequest> {
+    fn review_request(&self, history: &[ChatMessage]) -> Option<ReviewRequest> {
         if self.proposals.is_empty() {
             return None;
         }
@@ -195,16 +222,86 @@ impl Capture {
         })
     }
 
-    pub(in crate::assistant) fn finish(
-        self,
-        request: ReviewRequest,
-        response: Completion,
-    ) -> Result<Option<Staged>, ()> {
+    fn finish(self, request: ReviewRequest, response: Completion) -> Result<Option<Staged>, ()> {
         let changes = writing::accept(self.proposals, &request.dialogue, response)?;
         Ok((!changes.is_empty()).then_some(Staged {
             revision: self.snapshot.revision,
             changes,
         }))
+    }
+
+    pub(in crate::assistant) async fn complete(
+        mut self,
+        client: &ChatClient,
+        key: &str,
+        history: &[ChatMessage],
+        cancel: &CancellationToken,
+        trace: &TraceContext,
+        mut account_usage: impl FnMut(Option<u64>),
+    ) -> (Option<Staged>, bool) {
+        if self.explicit_request.is_none()
+            && !self.authored.trim().is_empty()
+            && !cancel.is_cancelled()
+        {
+            let outcome = if let Some(messages) = writing::request_decision_messages(
+                history,
+                &self.authored,
+                &self.snapshot,
+                &self.visible,
+            ) {
+                let tool = definition();
+                let response = client
+                    .complete_required_tool(key, &messages, &tool, cancel)
+                    .await;
+                account_usage(response.as_ref().ok().and_then(Completion::total_tokens));
+                match response {
+                    Ok(Completion::ToolCalls { calls, .. }) => match calls.as_slice() {
+                        [call] if call.name == tool.name => {
+                            writing::parse_decision(&call.arguments)
+                                .map(|mut decision| {
+                                    if !decision.explicit_request {
+                                        decision.proposals.clear();
+                                    }
+                                    self.stage_decision(decision)
+                                })
+                                .map_err(|_| "invalid_decision")
+                        }
+                        _ => Err("invalid_decision"),
+                    },
+                    Ok(_) => Err("invalid_decision"),
+                    Err(_) => Err("model_error"),
+                }
+            } else {
+                Err("unavailable")
+            };
+            trace.record("memory_request_decision", || match &outcome {
+                Ok(report) => json!({"status":"checked","explicitRequest":report.explicit_request,"stagedCount":report.staged_count,
+                    "proposals":report.proposals}),
+                Err(reason) => json!({"status":reason,"stagedCount":0}),
+            });
+        }
+        let explicit = self.explicit_request.unwrap_or(false);
+        if self.proposals.is_empty() || cancel.is_cancelled() {
+            return (None, explicit);
+        }
+        let proposed = self.proposals.len();
+        let outcome = if let Some(review) = self.review_request(history) {
+            let response = client
+                .complete_required_tool(key, &review.messages, &review.tool, cancel)
+                .await;
+            account_usage(response.as_ref().ok().and_then(Completion::total_tokens));
+            response
+                .map_err(|_| "model_error")
+                .and_then(|response| self.finish(review, response).map_err(|_| "invalid_review"))
+        } else {
+            Err("unavailable")
+        };
+        trace.record("memory_review", || match &outcome {
+            Ok(staged) => json!({"status":"checked","proposed":proposed,
+                "accepted":staged.as_ref().map_or(0, |staged| staged.changes.len())}),
+            Err(reason) => json!({"status":reason,"proposed":proposed,"accepted":0}),
+        });
+        (outcome.ok().flatten(), explicit)
     }
 }
 

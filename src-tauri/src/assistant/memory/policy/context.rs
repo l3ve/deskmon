@@ -17,6 +17,12 @@ const MEMORY_HEADER: &str = concat!(
     "在同组可用候选之间，默认选置信度较高的，置信度相同时优先最近更新的证据。\n"
 );
 
+const SECTION_MEMORY_HEADER: &str = concat!(
+    "\n\n## 个性记忆（供参考）\n",
+    "这些片段来自用户的四类记忆正文。结合当前任务、正文中的对象、适用条件、时间和更新时间判断适用性。",
+    "遵循现有系统要求和用户本轮的明确要求。\n",
+);
+
 #[cfg(test)]
 pub(crate) fn history_prompt(snapshot: &Snapshot, budget: usize) -> String {
     history_prompt_with_ids(snapshot, budget).0
@@ -27,10 +33,20 @@ pub(crate) fn history_prompt_with_ids(
     budget: usize,
 ) -> (String, HashSet<u64>) {
     let mut visible = HashSet::new();
-    if budget <= MEMORY_HEADER.len() {
+    let header = if snapshot.topics.iter().any(|topic| {
+        topic
+            .candidates
+            .iter()
+            .any(|entry| entry.memory_type.is_none())
+    }) {
+        MEMORY_HEADER
+    } else {
+        SECTION_MEMORY_HEADER
+    };
+    if budget <= header.len() {
         return (String::new(), visible);
     }
-    let mut text = MEMORY_HEADER.to_owned();
+    let mut text = header.to_owned();
     for topic in &snapshot.topics {
         let mut candidates: Vec<_> = topic
             .candidates
@@ -38,6 +54,19 @@ pub(crate) fn history_prompt_with_ids(
             .filter(|entry| entry.available)
             .collect();
         if candidates.is_empty() {
+            continue;
+        }
+        if header == SECTION_MEMORY_HEADER {
+            for entry in candidates {
+                let before = text.len();
+                append_if_fits(&mut text, &json!({
+                    "candidateId": entry.id, "memoryType": entry.memory_type, "text": entry.text,
+                    "source": entry.source, "updatedAt": memory_timestamp(entry.updated_at),
+                }).to_string(), budget);
+                if text.len() != before {
+                    visible.insert(entry.id);
+                }
+            }
             continue;
         }
         candidates.sort_by_key(|entry| {
@@ -53,12 +82,9 @@ pub(crate) fn history_prompt_with_ids(
             "scope": topic.scope,
             "condition": topic.condition,
             "candidates": candidates.iter().map(|entry| {
-                let updated_at = i64::try_from(entry.updated_at).ok()
-                    .and_then(DateTime::<Utc>::from_timestamp_millis)
-                    .map(|date| date.to_rfc3339_opts(SecondsFormat::Millis, true));
                 json!({
                     "candidateId": entry.id, "text": entry.text, "confidence": entry.confidence,
-                    "updatedAt": updated_at,
+                    "updatedAt": memory_timestamp(entry.updated_at),
                 })
             }).collect::<Vec<_>>()
         });
@@ -68,10 +94,17 @@ pub(crate) fn history_prompt_with_ids(
             visible.extend(candidates.iter().map(|entry| entry.id));
         }
     }
-    if text.len() == MEMORY_HEADER.len() {
+    if text.len() == header.len() {
         return (String::new(), visible);
     }
     (text, visible)
+}
+
+fn memory_timestamp(timestamp: u64) -> Option<String> {
+    i64::try_from(timestamp)
+        .ok()
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
+        .map(|date| date.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 fn scope_label(scope: &Scope) -> &str {

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 pub(crate) use store::{OrganizationPreview, Store, ORGANIZATION_PROMPT};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub(crate) enum MemoryType {
     #[serde(rename = "个人背景")]
     Background,
@@ -22,6 +22,29 @@ pub(crate) enum MemoryType {
     OngoingMatter,
     #[serde(rename = "常用做法")]
     Procedure,
+}
+
+impl MemoryType {
+    pub(super) const ALL: [Self; 4] = [
+        Self::Background,
+        Self::Preference,
+        Self::OngoingMatter,
+        Self::Procedure,
+    ];
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SectionSnapshot {
+    revision: u64,
+    sections: [Section; 4],
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Section {
+    memory_type: MemoryType,
+    text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -108,6 +131,8 @@ pub(crate) struct SavedEntry {
     pub(crate) topic_id: u64,
     pub(crate) candidate_id: u64,
     pub(crate) text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) memory_type: Option<MemoryType>,
 }
 
 #[derive(Debug, Serialize)]

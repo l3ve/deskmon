@@ -1,114 +1,20 @@
-export type MemoryScope = { kind: "global" } | {
-  kind: "project"; id: number; name: string; path?: string | null;
-};
+export const memoryTypes = ["个人背景", "偏好与习惯", "持续事项", "常用做法"] as const;
+export type MemoryType = typeof memoryTypes[number];
 
-export type MemoryScopeTarget = { kind: "global" } | { kind: "project"; id: number } | {
-  kind: "newProject"; name: string; path?: string | null;
-};
-
-export interface MemoryCandidate {
-  id: number;
+export interface MemorySection {
+  memoryType: MemoryType;
   text: string;
-  confidence: number;
-  available: boolean;
-  updatedAt: number;
-  source: "auto" | "manual" | "edited";
 }
 
-export interface MemoryTopic {
-  id: number;
-  scope: MemoryScope;
-  title: string;
-  condition?: string | null;
-  candidates: MemoryCandidate[];
-  revoked: MemoryCandidate[];
-}
-
-export interface MemorySnapshot {
+export interface MemorySections {
   revision: number;
-  scopes: MemoryScope[];
-  topics: MemoryTopic[];
-  canUndo: boolean;
-  canUndoOrganization: boolean;
-  candidateRedirects?: Record<number, number>;
-}
-
-export type MemoryAction = { type: "replace"; id: number; text: string }
-  | { type: "confidence"; id: number; value: number }
-  | { type: "move" | "moveReplace"; id: number; scope: MemoryScopeTarget }
-  | { type: "delete"; id: number }
-  | { type: "undo" | "undoOrganization" };
-
-export interface MemoryOrganizationPreview {
-  id: string;
-  before: MemoryTopic[];
-  after: MemoryTopic[];
-  sources: Record<number, number[]>;
-}
-
-export interface SavedMemory {
-  topicId: number;
-  candidateId: number;
-  text: string;
+  sections: MemorySection[];
 }
 
 export interface MemoryFeedback {
-  saved: SavedMemory[];
+  saved: { text: string; memoryType?: MemoryType }[];
   error?: string | null;
-}
-
-export interface MemoryDecision {
-  id: number;
-  topic: string;
-  text: string;
-}
-
-export interface MemorySaveResult {
-  saved: SavedMemory[];
-  pending: MemoryDecision[];
-}
-
-export interface MemoryFocus {
-  scope: string;
-  topicId: number | null;
-}
-
-export function memoryScopeKey(scope: MemoryScope): string {
-  return scope.kind === "global" ? "global" : `project:${scope.id}`;
-}
-
-export function scopedMemoryTopics(snapshot: MemorySnapshot, scope: string): MemoryTopic[] {
-  return snapshot.topics.filter(topic => memoryScopeKey(topic.scope) === scope);
-}
-
-export function resolveMemoryLink(
-  snapshot: MemorySnapshot,
-  saved: Pick<SavedMemory, "topicId" | "candidateId">,
-): Pick<SavedMemory, "topicId" | "candidateId"> {
-  const candidateId = snapshot.candidateRedirects?.[saved.candidateId] ?? saved.candidateId;
-  const topic = snapshot.topics.find(item => item.candidates.some(candidate => candidate.id === candidateId));
-  return { topicId: topic?.id ?? saved.topicId, candidateId };
-}
-
-export function reconcileMemoryFocus(
-  snapshot: MemorySnapshot,
-  current: MemoryFocus,
-  previous?: MemorySnapshot | null,
-  requestedTopic?: number,
-): MemoryFocus {
-  const requested = snapshot.topics.find(topic => topic.id === requestedTopic);
-  if (requested) return { scope: memoryScopeKey(requested.scope), topicId: requested.id };
-
-  const scope = snapshot.scopes.some(item => memoryScopeKey(item) === current.scope) ? current.scope : "global";
-  const topics = scopedMemoryTopics(snapshot, scope);
-  if (!topics.length) return { scope, topicId: null };
-  if (topics.some(topic => topic.id === current.topicId)) return { scope, topicId: current.topicId };
-
-  const previousIndex = previous
-    ? scopedMemoryTopics(previous, scope).findIndex(topic => topic.id === current.topicId)
-    : 0;
-  const nextIndex = Math.min(Math.max(previousIndex, 0), topics.length - 1);
-  return { scope, topicId: topics[nextIndex].id };
+  notice?: string | null;
 }
 
 export function validMemorySelection(text: string, start: number, end: number): { start: number; end: number } | null {
