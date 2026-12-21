@@ -31,6 +31,14 @@ _Avoid_: 小窗口、原窗口
 **Agent**:
 Deskmon 中通过 AI 对话响应用户任务，并可按权限使用工具和 Skill 的助手。
 
+**Inner Skill**（`inner-skill`）
+
+Deskmon 随内部功能提供给 **Agent** 的处理规则。Memory Skill 属于这一类。
+
+**功能 Skill**
+
+供 **Agent** 按任务选用的可复用工作流程。Deskmon 官方提供的基础 Skill 和用户导入的 Skill 都属于这一类。
+
 **截图附件**
 
 从截图编辑器添加到 **Agent** 当前会话的图片附件，保留添加时的标注，可随消息发送或在同一会话中再次引用。

@@ -6,6 +6,7 @@ use crate::{
 use serde_json::Value;
 use std::sync::Mutex;
 use std::{
+    fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     thread,
@@ -1425,7 +1426,7 @@ async fn new_chat_sends_saved_memory_without_a_text_match() {
     });
     let mut session = Session::default();
     let mut context = session.begin_reply(question.into(), "提示".into()).unwrap();
-    context.memory = Capture::prepare(snapshot, question.into(), 12_000);
+    context.memory = Capture::prepare(snapshot, question.into(), 12_000, None);
     let result = complete_turn(&client, "sk-test", context, |_| {})
         .await
         .unwrap();
@@ -1522,7 +1523,7 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
         .configure(Some(logs_directory.clone()), true);
     let mut context = session.begin_reply(text.clone(), "提示".into()).unwrap();
     let id = context.id;
-    context.memory = Capture::prepare(Snapshot::default(), text.clone(), 12_000);
+    context.memory = Capture::prepare(Snapshot::default(), text.clone(), 12_000, None);
     let result = complete_turn(&client, "sk-test", context, |_| {})
         .await
         .unwrap();
@@ -1796,7 +1797,7 @@ async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
     let mut context = session
         .begin_reply(authored.clone(), "提示".into())
         .unwrap();
-    context.memory = Capture::prepare(Snapshot::default(), authored.clone(), 12_000);
+    context.memory = Capture::prepare(Snapshot::default(), authored.clone(), 12_000, None);
     let result = complete_turn(&client, "sk-test", context, |_| {})
         .await
         .unwrap();
@@ -1872,25 +1873,46 @@ async fn an_explicit_memory_request_recovers_a_missing_proposal_and_reports_the_
     let first_text = "以后聊天时，请把我是新苏州人当作我的背景。";
     let second_text = "请记住，这份文件只改这一次。";
     let identity = "用户是新苏州人。";
+    let directory = tempfile::tempdir().unwrap();
+    let skill_directory = directory.path().join("skills/memory");
+    fs::create_dir_all(&skill_directory).unwrap();
+    let skill_path = skill_directory.join("SKILL.md");
+    let first_rule = "第一轮的本机记忆规则";
+    let second_rule = "下一轮的本机记忆规则";
+    let skill_document =
+        |rule| format!("---\nname: memory\ndescription: 本机提取规则\n---\n{rule}\n");
+    fs::write(&skill_path, skill_document(first_rule)).unwrap();
     let server = thread::spawn(move || {
-        for (text, proposals) in [
+        for (text, rule, proposals) in [
             (
                 first_text,
+                first_rule,
                 vec![
                     json!({"action":"new","memoryType":"个人背景","text":identity,"evidence":first_text}),
                 ],
             ),
-            (second_text, vec![]),
+            (second_text, second_rule, vec![]),
         ] {
             let (socket, main) = recv_request(&listener);
+            let system = main["messages"][0]["content"].as_str().unwrap();
+            assert!(system.ends_with(&format!("\n\n{rule}\n")));
+            assert!(!system.contains("description: 本机提取规则"));
+            assert!(main.get("tool_choice").is_none());
             assert!(main["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|tool| tool["function"]["name"] == "propose_memory"));
+            if text == first_text {
+                fs::write(&skill_path, skill_document(second_rule)).unwrap();
+            }
             reply(socket, json!({"content":"好的，记住了。"}), "stop");
 
             let (socket, extraction) = recv_request(&listener);
+            assert!(extraction["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{rule}\n\n\n现在只补做一次主动记忆意图判定。")));
             assert_eq!(extraction["tools"].as_array().unwrap().len(), 1);
             assert_eq!(
                 extraction["tool_choice"]["function"]["name"],
@@ -1924,14 +1946,18 @@ async fn an_explicit_memory_request_recovers_a_missing_proposal_and_reports_the_
         }
     });
 
-    let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("memory.json");
     let store = Store::open(path.clone()).unwrap();
     let mut session = Session::default();
     for text in [first_text, second_text] {
         let mut context = session.begin_reply(text.into(), "提示".into()).unwrap();
         let id = context.id;
-        context.memory = Capture::prepare(store.snapshot().unwrap(), text.into(), 12_000);
+        context.memory = Capture::prepare(
+            store.snapshot().unwrap(),
+            text.into(),
+            12_000,
+            Some(directory.path()),
+        );
         let result = complete_turn(&client, "sk-test", context, |_| {})
             .await
             .unwrap();
@@ -1973,6 +1999,134 @@ async fn an_explicit_memory_request_recovers_a_missing_proposal_and_reports_the_
     );
     let reopened = serde_json::to_value(Store::open(path).unwrap().sections().unwrap()).unwrap();
     assert_eq!(reopened["sections"][0]["text"], identity);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn memory_skill_uses_bundled_rules_after_override_failures_and_respects_the_turn_budget() {
+    use crate::assistant::memory::{turn::Capture, Snapshot};
+
+    let directory = tempfile::tempdir().unwrap();
+    let skill_directory = directory.path().join("skills/memory");
+    fs::create_dir_all(&skill_directory).unwrap();
+    let skill_path = skill_directory.join("SKILL.md");
+    let header = "---\nname: memory\ndescription: 本机提取规则\n---\n";
+    let oversized_override = "本机规则".repeat(1_100);
+    let cases = [
+        (None, 12_000, true, "override_missing"),
+        (Some("无效文件".into()), 12_000, true, "override_invalid"),
+        (
+            Some(format!("{header} \n")),
+            12_000,
+            true,
+            "override_invalid",
+        ),
+        (
+            Some(format!("{header}{oversized_override}")),
+            12_000,
+            true,
+            "override_over_budget",
+        ),
+        (
+            Some(format!("{header}本机规则\n")),
+            0,
+            false,
+            "override_over_budget",
+        ),
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        for included in [true, true, true, true, false] {
+            let (socket, main) = recv_request(&listener);
+            let system = main["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(system.contains("## 个性记忆的自动提取"), included);
+            assert!(!system.contains("本机规则"));
+            assert_eq!(
+                main["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| { tool["function"]["name"] == "propose_memory" }),
+                included
+            );
+
+            if included {
+                reply(socket, memory_decision_response(), "tool_calls");
+                let (socket, _) = recv_request(&listener);
+                reply(socket, json!({"content":"好的。"}), "stop");
+            } else {
+                reply(socket, json!({"content":"好的。"}), "stop");
+                let (socket, fallback) = recv_request(&listener);
+                assert_eq!(
+                    fallback["tool_choice"]["function"]["name"],
+                    "propose_memory"
+                );
+                let prompt = fallback["messages"][0]["content"].as_str().unwrap();
+                assert!(prompt.starts_with("## 个性记忆的自动提取\n"));
+                assert!(!prompt.contains("本机规则"));
+                reply(socket, memory_decision_response(), "tool_calls");
+            }
+        }
+    });
+
+    for (index, (document, budget, included, reason)) in cases.into_iter().enumerate() {
+        if let Some(document) = document {
+            fs::write(&skill_path, document).unwrap();
+        }
+        let logs = directory.path().join(format!("logs-{index}"));
+        let mut session = Session::default();
+        session.trace().configure(Some(logs.clone()), true);
+        let text = "你好";
+        let mut context = session.begin_reply(text.into(), "提示".into()).unwrap();
+        context.memory = Capture::prepare(
+            Snapshot::default(),
+            text.into(),
+            budget,
+            Some(directory.path()),
+        );
+        let result = complete_turn(&client, "sk-test", context, |_| {})
+            .await
+            .unwrap();
+        assert!(result.memory.is_none());
+        assert!(!result.explicit_memory);
+
+        let log = fs::read_to_string(fs::read_dir(logs).unwrap().next().unwrap().unwrap().path())
+            .unwrap();
+        assert!(!log.contains("本机规则"));
+        assert!(!log.contains("## 个性记忆的自动提取"));
+        let events: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let selection = events
+            .iter()
+            .find(|event| event["type"] == "memory_skill")
+            .unwrap();
+        assert_eq!(selection["data"]["source"], "bundled");
+        assert_eq!(selection["data"]["includedInPrompt"], included);
+        assert_eq!(selection["data"]["fallbackReason"], reason);
+        assert_eq!(
+            events
+                .iter()
+                .any(|event| event["type"] == "memory_request_decision"),
+            !included
+        );
+    }
+    server.join().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn memory_decision_response() -> Value {
+    json!({"tool_calls":[{"index":0,"id":"memory","type":"function",
+        "function":{"name":"propose_memory","arguments":json!({"explicitRequest":false,"proposals":[]}).to_string()}
+    }]})
 }
 
 #[tokio::test]
@@ -2037,7 +2191,7 @@ async fn memory_proposals_retry_calendar_years_absent_from_the_users_words() {
     let mut context = session
         .begin_reply(utterance.into(), "提示".into())
         .unwrap();
-    context.memory = Capture::prepare(Snapshot::default(), utterance.into(), 12_000);
+    context.memory = Capture::prepare(Snapshot::default(), utterance.into(), 12_000, None);
     let result = complete_turn(&client, "sk-test", context, |_| {})
         .await
         .unwrap();
@@ -2082,7 +2236,7 @@ async fn complete_memory_scenario(
     });
     let mut context = session.begin_reply(text.into(), "提示".into()).unwrap();
     let id = context.id;
-    context.memory = Capture::prepare(store.snapshot().unwrap(), text.into(), 12_000);
+    context.memory = Capture::prepare(store.snapshot().unwrap(), text.into(), 12_000, None);
     let result = complete_turn(&client, "sk-test", context, |_| {})
         .await
         .unwrap();
@@ -2145,7 +2299,7 @@ async fn repeated_memory_calls_do_not_fail_the_chat_reply() {
     let mut session = Session::default();
     let text = "按前面那种时间办。";
     let mut context = session.begin_reply(text.into(), "提示".into()).unwrap();
-    context.memory = Capture::prepare(Snapshot::default(), text.into(), 12_000);
+    context.memory = Capture::prepare(Snapshot::default(), text.into(), 12_000, None);
     let result = complete_turn(&client, "sk-test", context, |_| {})
         .await
         .unwrap();
@@ -2450,7 +2604,7 @@ async fn check_memory_acceptance(
     }
     let mut context = session.begin_reply(current.1.clone(), default_system_prompt())?;
     let id = context.id;
-    context.memory = Capture::prepare(before.clone(), current.1.clone(), 12_000);
+    context.memory = Capture::prepare(before.clone(), current.1.clone(), 12_000, None);
     let result = turn::complete_turn(
         client,
         key,
@@ -2605,7 +2759,7 @@ async fn automatic_memory_writes_only_the_entries_supported_by_independent_revie
     let text = "我常住杭州。这次给同事的文档用英文。";
     let mut context = session.begin_reply(text.into(), "提示".into()).unwrap();
     let id = context.id;
-    context.memory = Capture::prepare(Snapshot::default(), text.into(), 12_000);
+    context.memory = Capture::prepare(Snapshot::default(), text.into(), 12_000, None);
     let result = complete_turn(&client, "sk-test", context, |_| {})
         .await
         .unwrap();

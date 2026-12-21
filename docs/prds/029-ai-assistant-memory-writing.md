@@ -3,7 +3,7 @@
 - **状态** Deskmon 源码已接入自动提案、主动意图判定、独立复核及四类记忆正文的读写。
 - **创建日期** 2026-12-18。
 - **覆盖关系** 本文定义个性记忆的四类正文、管理页、主动记忆请求，以及自动新增、修改、合并和冲突判定。[PRD 017](017-ai-assistant-memory.md) 记录旧版按作用域、主题和候选管理的设计。
-- **相关需求** [桌宠对话](023-pet-conversation.md)、[AI 对话持久化与归档](028-ai-conversation-persistence-and-archive.md)。
+- **相关需求** [桌宠对话](023-pet-conversation.md)、[AI 对话持久化与归档](028-ai-conversation-persistence-and-archive.md)。提取规则的本机维护见 [PRD 030 内置 Memory Skill](030-memory-skill.md)。
 
 ## 用户问题与目标
 
@@ -95,7 +95,7 @@
 - 单独加强提取 Prompt 的跳过措辞未挡住反例。事后明确要求复核依据时，模型能找出四条误提；按常规提案重跑，四条误提复现。中性追问只让其中两条被明确否决，说明复核应直接要求核对证据与原话。
 - 试验过明确性、持久性和可复用性的分项判断写法。保持复核一致，两轮分别为 31/32 和 32/32；首次误提用例数分别为 8 和 7。漏放的用例把两种未选择的培训时间合成长期约定。采用附录 A 的已定版。重要性评分先不进入写入判断。
 - Prompt 原型使用 `new` 和 `reaffirm` 验证新增及已有词条引用，附录保留当时的「主题」措辞。应用里的 `propose_memory` 支持新增、修改和合并，完整重申跳过写入。
-- 应用的 [提取 Prompt](../../src-tauri/src/assistant/memory/writing/extract.md)、[意图补问 Prompt](../../src-tauri/src/assistant/memory/writing/mod.rs) 和 [独立复核 Prompt](../../src-tauri/src/assistant/memory/writing/review.md) 以原型的准入规则为基础，并补充主动意图、修改、合并和相对时间约束。复核取未压缩的原对话，系统摘要和附件来源不作为跨轮证据。
+- 应用的 [默认 Memory Skill](../../src-tauri/src/assistant/memory/writing/memory/SKILL.md)、[意图补问 Prompt](../../src-tauri/src/assistant/memory/writing/mod.rs) 和 [独立复核 Prompt](../../src-tauri/src/assistant/memory/writing/review.md) 以原型的准入规则为基础，并补充主动意图、修改、合并和相对时间约束。复核取未压缩的原对话，系统摘要和附件来源不作为跨轮证据。
 
 ## 实现验收
 

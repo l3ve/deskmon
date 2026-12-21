@@ -463,6 +463,9 @@ where
         .document_collection
         .map(document_collection::Turn::new);
     let trace = context.trace.with_secret(key);
+    if let Some(capture) = &memory {
+        capture.record_skill(&trace);
+    }
     let has_attachment_reference = context.user_reference.is_some();
     let uses_attachments = context.user_content.is_some();
     let history_availability = context.tool_history.availability(&context.history);

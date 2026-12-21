@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
-pub(in crate::assistant) const EXTRACT_PROMPT: &str = include_str!("extract.md");
+mod skill;
+pub(super) use skill::ExtractionSkill;
+
 const REQUEST_DECISION_PROMPT: &str = concat!(
-    include_str!("extract.md"),
     "\n\n现在只补做一次主动记忆意图判定。dialogue 是原对话，currentMessageId 是当前用户消息。",
     "按完整语义判断用户是否要求你把某项信息保留到未来对话，即使没有直接说「记住」。",
     "转述、假设、询问当前已经记了什么，以及仅限眼前的任务要求，都不能据此认定为主动保存。",
@@ -458,6 +459,7 @@ pub(super) fn review_messages(
 }
 
 pub(super) fn request_decision_messages(
+    extraction_prompt: &str,
     history: &[ChatMessage],
     authored: &str,
     snapshot: &Snapshot,
@@ -465,7 +467,7 @@ pub(super) fn request_decision_messages(
 ) -> Option<[ChatMessage; 2]> {
     let dialogue = dialogue(history, authored);
     private_messages(
-        REQUEST_DECISION_PROMPT,
+        &format!("{extraction_prompt}{REQUEST_DECISION_PROMPT}"),
         evidence_input(&dialogue, snapshot, visible)?,
     )
 }

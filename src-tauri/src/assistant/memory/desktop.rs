@@ -130,7 +130,8 @@ pub(in crate::assistant) fn prepare(
         topic.candidates.retain(|entry| entry.memory_type.is_some());
         !topic.candidates.is_empty()
     });
-    Capture::prepare(snapshot, authored, budget)
+    let app_data = app.path().app_data_dir().ok();
+    Capture::prepare(snapshot, authored, budget, app_data.as_deref())
 }
 
 pub(in crate::assistant) fn commit_turn(app: &AppHandle, id: u64, staged: Staged) -> Feedback {

@@ -3,7 +3,7 @@
 - **状态** 已实现并覆盖安装，原生目录选择和真实模型端到端待验收。
 - **创建日期** 2026-12-02
 - **需求来源** 本次会话确认的 Skill 管理、调用及 Bash 权限需求。
-- **相关需求** [PRD 013 · AI 文件工具权限](013-ai-file-tool-permissions.md)与 [PRD 015 · AI 对话附件](015-ai-conversation-attachments.md)。
+- **相关需求** [PRD 013 · AI 文件工具权限](013-ai-file-tool-permissions.md)与 [PRD 015 · AI 对话附件](015-ai-conversation-attachments.md)。功能 Skill 与 Inner Skill 的分类见 [PRD 030](030-memory-skill.md#skill-分类)。
 - **覆盖关系** 助手全局工具权限增加 3 级「完全访问」，目录规则保留 0–2 级。0–2 级的文件工具权限沿用 013，附件授权与生命周期沿用 015。
 
 ## 问题陈述

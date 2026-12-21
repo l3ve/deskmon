@@ -95,7 +95,7 @@ fn approved_memory_changes_patch_the_intended_text_in_the_section() {
     let snapshot = store.snapshot().unwrap();
     let id = snapshot.topics[0].candidates[0].id;
     let mut capture =
-        turn::Capture::prepare(snapshot.clone(), "我搬到上海了".into(), 12_000).unwrap();
+        turn::Capture::prepare(snapshot.clone(), "我搬到上海了".into(), 12_000, None).unwrap();
     let mut proposal = json!({
         "action":"update","candidateId":id,"memoryType":"个人背景","text":"常住上海",
         "evidence":"我搬到上海了",
