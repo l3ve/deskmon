@@ -2042,8 +2042,9 @@ async fn memory_skill_uses_bundled_rules_after_override_failures_and_respects_th
         listener.local_addr().unwrap()
     ))
     .unwrap();
+    let expected_inclusion = cases.each_ref().map(|(_, _, included, _)| *included);
     let server = thread::spawn(move || {
-        for included in [true, true, true, true, false] {
+        for included in expected_inclusion {
             let (socket, main) = recv_request(&listener);
             let system = main["messages"][0]["content"].as_str().unwrap();
             assert_eq!(system.contains("## 个性记忆的自动提取"), included);
@@ -2058,7 +2059,7 @@ async fn memory_skill_uses_bundled_rules_after_override_failures_and_respects_th
             );
 
             if included {
-                reply(socket, memory_decision_response(), "tool_calls");
+                reply(socket, empty_memory_decision_response(), "tool_calls");
                 let (socket, _) = recv_request(&listener);
                 reply(socket, json!({"content":"好的。"}), "stop");
             } else {
@@ -2071,7 +2072,7 @@ async fn memory_skill_uses_bundled_rules_after_override_failures_and_respects_th
                 let prompt = fallback["messages"][0]["content"].as_str().unwrap();
                 assert!(prompt.starts_with("## 个性记忆的自动提取\n"));
                 assert!(!prompt.contains("本机规则"));
-                reply(socket, memory_decision_response(), "tool_calls");
+                reply(socket, empty_memory_decision_response(), "tool_calls");
             }
         }
     });
@@ -2123,7 +2124,7 @@ async fn memory_skill_uses_bundled_rules_after_override_failures_and_respects_th
 }
 
 #[cfg(target_os = "macos")]
-fn memory_decision_response() -> Value {
+fn empty_memory_decision_response() -> Value {
     json!({"tool_calls":[{"index":0,"id":"memory","type":"function",
         "function":{"name":"propose_memory","arguments":json!({"explicitRequest":false,"proposals":[]}).to_string()}
     }]})
