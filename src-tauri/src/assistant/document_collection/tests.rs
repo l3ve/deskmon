@@ -8,6 +8,15 @@ use std::{
 };
 
 #[test]
+fn new_conversations_default_to_collection_disabled_unless_enabled_in_preferences() {
+    assert!(!Preferences::default().enabled_by_default());
+    let unset: Preferences = serde_json::from_str("{}").unwrap();
+    assert!(!unset.enabled_by_default());
+    let enabled: Preferences = serde_json::from_str(r#"{"enabledByDefault":true}"#).unwrap();
+    assert!(enabled.enabled_by_default());
+}
+
+#[test]
 fn legacy_semantic_preference_migrates_to_a_retrieval_mode() {
     for (input, expected) in [
         (serde_json::json!({}), RetrievalMode::Hybrid),

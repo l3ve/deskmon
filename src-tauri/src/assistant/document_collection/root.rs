@@ -61,7 +61,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             root: None,
-            enabled_by_default: true,
+            enabled_by_default: false,
             retrieval_mode: RetrievalMode::default(),
         }
     }
