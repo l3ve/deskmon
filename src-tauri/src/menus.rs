@@ -156,17 +156,13 @@ fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
         builder = builder.item(&submenu);
     }
 
-    let assistant_menu = SubmenuBuilder::new(app, "AI 对话")
-        .text("open_assistant", "打开 AI 对话")
-        .text("open_remember", "回忆")
-        .build()
-        .map_err(|error| error.to_string())?;
     builder = builder
         .separator()
         .text("open_messages", "消息")
         .text("region_screenshot", "区域截图")
         .text("open_content_comparison", "内容对比")
-        .item(&assistant_menu)
+        .text("open_assistant", "聊天")
+        .text("open_remember", "回忆")
         .separator()
         .text("open_settings", "设置")
         .text("quit", "退出");
