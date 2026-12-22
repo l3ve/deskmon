@@ -1,0 +1,260 @@
+.content-comparison {
+  --comparison-ink: #302c38;
+  --comparison-muted: #6a6372;
+  --comparison-border: #ddd6e2;
+  --comparison-input: #fffdfd;
+  --comparison-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  height: 100%;
+  padding: 22px 24px 14px;
+  background: #fbf9fc;
+  color: var(--comparison-ink);
+  font: 14px / 1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+}
+
+.content-comparison [hidden] {
+  display: none;
+}
+
+.comparison-editor,
+.comparison-result {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 14px;
+  height: 100%;
+}
+
+.comparison-result {
+  grid-template-rows: minmax(0, 1fr) auto auto;
+}
+
+.comparison-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  min-height: 0;
+}
+
+.comparison-input,
+.comparison-output {
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.comparison-input label,
+.comparison-output h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.comparison-input p,
+.comparison-footer p {
+  margin: 0;
+}
+
+.comparison-input p:not(.comparison-error),
+.comparison-summary {
+  color: var(--comparison-muted);
+}
+
+.comparison-input textarea,
+.comparison-scroll {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  background: var(--comparison-input);
+  border: 1px solid var(--comparison-border);
+  border-radius: 9px;
+  font: 13px / 25px var(--comparison-mono);
+  tab-size: 4;
+}
+
+.comparison-input textarea {
+  resize: none;
+  padding: 10px 13px;
+  color: inherit;
+}
+
+.content-comparison :focus-visible {
+  outline: 2px solid #9471b0;
+  outline-offset: 1px;
+}
+
+.comparison-input.is-dropping textarea {
+  background: #f4eafa;
+  border-color: #9471b0;
+  outline: 2px solid #b59bc9;
+}
+
+.comparison-error {
+  color: #9b3b4b;
+  font-size: 13px;
+}
+
+.comparison-error:empty {
+  display: none;
+}
+
+.comparison-confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--comparison-muted);
+  font-size: 13px;
+}
+
+.comparison-confirm span {
+  margin-right: auto;
+}
+
+.content-comparison button {
+  min-height: 32px;
+  padding: 4px 14px;
+  border: 1px solid var(--comparison-border);
+  border-radius: 8px;
+  background: var(--comparison-input);
+  color: #5a4070;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.content-comparison button:hover:not(:disabled) {
+  background: #f2ebf6;
+}
+
+.content-comparison .comparison-primary {
+  min-width: 76px;
+  margin-left: auto;
+  border-color: #e8ddef;
+  background: #e8ddef;
+  font-weight: 650;
+}
+
+.content-comparison button:disabled {
+  opacity: .5;
+  cursor: default;
+}
+
+.comparison-scroll {
+  position: relative;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.comparison-row {
+  display: grid;
+  grid-template-columns: 5ch 2ch max-content auto;
+  min-height: 25px;
+  width: max-content;
+  min-width: 100%;
+}
+
+.comparison-number {
+  padding-right: .8ch;
+  background: #f3eff5;
+  color: var(--comparison-muted);
+  text-align: right;
+  user-select: none;
+}
+
+.comparison-marker,
+.comparison-eof {
+  user-select: none;
+}
+
+.comparison-marker {
+  text-align: center;
+  font-weight: 700;
+}
+
+.comparison-line {
+  padding-right: 1ch;
+  white-space: pre;
+}
+
+.comparison-row.is-left {
+  --difference-ink: #973e50;
+  --difference-fragment: #f1c4cc;
+  --difference-current: #eda3b2;
+  background: #fae6e9;
+}
+
+.comparison-row.is-right {
+  --difference-ink: #286642;
+  --difference-fragment: #bde3cb;
+  --difference-current: #9dd4b2;
+  background: #e4f3e8;
+}
+
+.comparison-row .comparison-marker { color: var(--difference-ink); }
+.comparison-row.is-placeholder { background: #f2eff4; }
+
+.comparison-fragment {
+  background: var(--difference-fragment);
+  border-radius: 2px;
+}
+
+.comparison-fragment.is-anchor {
+  display: inline-block;
+  position: relative;
+  width: 0;
+  height: 1em;
+  vertical-align: -.12em;
+}
+
+.comparison-fragment.is-anchor.is-current-difference::after {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2px;
+  background: var(--difference-ink);
+  content: "";
+}
+
+.comparison-fragment.is-current-difference,
+.comparison-row.is-current-difference,
+.comparison-eof.is-current-difference {
+  background: var(--difference-current);
+  box-shadow: inset 0 0 0 1.5px var(--difference-ink);
+}
+
+.comparison-row.has-eof-note {
+  min-height: 48px;
+  grid-template-rows: 25px 23px;
+}
+
+.comparison-eof {
+  grid-column: 3 / -1;
+  grid-row: 2;
+  color: var(--comparison-muted);
+  font: 12px / 23px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+}
+
+.comparison-legend {
+  align-self: end;
+  color: var(--comparison-muted);
+  text-align: right;
+  font-size: 12px;
+}
+
+.comparison-legend span {
+  white-space: nowrap;
+  margin-inline-start: 12px;
+}
+
+.comparison-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--comparison-border);
+}
+
+.comparison-summary {
+  text-align: right;
+  flex: 1;
+}

@@ -1,5 +1,6 @@
 use crate::{
     assistant,
+    content_comparison,
     countdown::{desktop as countdown, TaskView},
     notifications::message_window,
     pet,
@@ -17,6 +18,7 @@ use tauri::{
 
 const TRAY_ID: &str = "deskmon-tray";
 const TRAY_ICON: &[u8] = include_bytes!("../assets/tray-icon.png");
+const CHAT_MENU_LABEL: &str = "聊天";
 const CANCEL_COUNTDOWN: &str = "cancel_countdown:";
 type TimerItems = Vec<(u64, MenuItem<tauri::Wry>)>;
 
@@ -159,8 +161,8 @@ fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
         .separator()
         .text("open_messages", "消息")
         .text("region_screenshot", "区域截图")
-        .text("open_assistant", "AI 对话")
-        .separator()
+        .text("open_content_comparison", "内容对比")
+        .text("open_assistant", CHAT_MENU_LABEL)
         .text("open_remember", "回忆")
         .separator()
         .text("open_settings", "设置")
@@ -190,7 +192,7 @@ fn build_pet_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
 
     builder = builder
         .text("region_screenshot", "区域截图")
-        .text("open_assistant", "AI 对话")
+        .text("open_assistant", CHAT_MENU_LABEL)
         .separator();
     let remember_submenu = remember::build_submenu(app)?;
     builder = builder.item(&remember_submenu).separator();
@@ -336,6 +338,17 @@ pub(crate) fn handle_menu_event(app: &AppHandle, event_id: &str) {
         }
         "open_assistant" => {
             let _ = assistant::desktop::open_window(app.clone());
+        }
+        "open_content_comparison" => {
+            if let Err(error) = content_comparison::desktop::open(app) {
+                let _ = crate::notifications::dispatch(
+                    app,
+                    crate::notifications::Source::Menu,
+                    Some("无法打开内容对比".into()),
+                    error,
+                    crate::notifications::Tone::Error,
+                );
+            }
         }
         "open_remember" => {
             let _ = remember::open_remember_window(app.clone());
