@@ -8,34 +8,24 @@ type Point = { x: number; y: number };
 type FileDrop = Point & { id: number };
 type CompareError = { side: Side | null; message: string };
 const sides = ["left", "right"] as const;
+const sideLabels: Record<Side, string> = { left: "原型对象", right: "对比对象" };
 
 export async function mountContentComparison(root: HTMLElement): Promise<void> {
   root.innerHTML = `
     <main class="content-comparison">
       <div class="comparison-editor">
         <div class="comparison-columns">
-          <section class="comparison-input" data-side="left">
-            <label for="comparison-left">原型对象</label>
-            <p id="comparison-left-hint">粘贴文本或拖入文件</p>
-            <textarea id="comparison-left" aria-describedby="comparison-left-hint" wrap="off" spellcheck="false"></textarea>
+          ${sides.map(side => `<section class="comparison-input" data-side="${side}">
+            <label for="comparison-${side}">${sideLabels[side]}</label>
+            <p id="comparison-${side}-hint">粘贴文本或拖入文件</p>
+            <textarea id="comparison-${side}" aria-describedby="comparison-${side}-hint" wrap="off" spellcheck="false"></textarea>
             <p class="comparison-error" role="status"></p>
             <div class="comparison-confirm" hidden>
               <span>用拖入的文件替换此侧文本？</span>
               <button type="button" data-cancel>取消</button>
               <button type="button" data-replace>替换</button>
             </div>
-          </section>
-          <section class="comparison-input" data-side="right">
-            <label for="comparison-right">对比对象</label>
-            <p id="comparison-right-hint">粘贴文本或拖入文件</p>
-            <textarea id="comparison-right" aria-describedby="comparison-right-hint" wrap="off" spellcheck="false"></textarea>
-            <p class="comparison-error" role="status"></p>
-            <div class="comparison-confirm" hidden>
-              <span>用拖入的文件替换此侧文本？</span>
-              <button type="button" data-cancel>取消</button>
-              <button type="button" data-replace>替换</button>
-            </div>
-          </section>
+          </section>`).join("")}
         </div>
         <footer class="comparison-footer">
           <p class="comparison-error" role="status" data-feedback></p>
@@ -55,7 +45,7 @@ export async function mountContentComparison(root: HTMLElement): Promise<void> {
   };
   let active = true;
 
-  const result = new ComparisonResult(resultView, () => {
+  const result = new ComparisonResult(resultView, sideLabels, () => {
     resultView.hidden = true;
     result.clear();
     editor.hidden = false;
@@ -73,7 +63,9 @@ export async function mountContentComparison(root: HTMLElement): Promise<void> {
     const current = () => active && left === panels.left.source && right === panels.right.source;
     try {
       const comparison = await invoke<Comparison>("content_comparison_compare", { left, right });
-      if (!current() || !await result.render(comparison, current) || !current()) return;
+      if (!current()) return;
+      const rendered = await result.render(comparison, current);
+      if (!rendered || !current()) return;
       for (const side of sides) panels[side].discardImport();
       editor.hidden = true;
       resultView.hidden = false;

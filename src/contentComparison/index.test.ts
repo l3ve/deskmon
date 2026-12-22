@@ -107,7 +107,7 @@ it("imports into the targeted side and replaces existing text only after confirm
 it("keeps newer edits, reports the affected side, and ignores drops in results", async () => {
   const root = document.createElement("main");
   await mountContentComparison(root);
-  const [left] = root.querySelectorAll("textarea");
+  const [left, right] = root.querySelectorAll("textarea");
   let finishRead!: (text: string) => void;
   vi.mocked(invoke).mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
   dropInto(root, 1, 40);
@@ -120,10 +120,13 @@ it("keeps newer edits, reports the affected side, and ignores drops in results",
   expect(left.value).toBe("新草稿");
   expect(root.querySelector<HTMLElement>('[data-side="left"] .comparison-confirm')?.hidden).toBe(true);
 
+  input(left, "新草稿\n共同文本\n末尾");
+  input(right, "共同文本\n");
+  const common = { text: "共同文本", ending: "\n", missingFinalNewline: false };
   vi.mocked(invoke).mockResolvedValueOnce({ rows: [
     { left: { number: 1, text: "新草稿", ending: "\n", missingFinalNewline: false }, right: null, changed: true },
-    { left: null, right: null, changed: false },
-    { left: { number: 2, text: "末尾", ending: "", missingFinalNewline: true }, right: null, changed: true },
+    { left: { number: 2, ...common }, right: { number: 1, ...common }, changed: false },
+    { left: { number: 3, text: "末尾", ending: "", missingFinalNewline: true }, right: null, changed: true },
   ] });
   click(root, "对比");
   await vi.waitFor(() => expect(root.querySelector(".comparison-summary")?.textContent).toBe("第 1 处，共 2 处差异"));

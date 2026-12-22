@@ -14,15 +14,15 @@ export class ComparisonResult {
   private differences: HTMLElement[] = [];
   private current = -1;
 
-  constructor(private readonly view: HTMLElement, back: () => void) {
+  constructor(private readonly view: HTMLElement, labels: Readonly<Record<Side, string>>, back: () => void) {
     view.innerHTML = `
       <div class="comparison-columns">
         <section class="comparison-output">
-          <h2 id="comparison-result-left">原型对象</h2>
+          <h2 id="comparison-result-left">${labels.left}</h2>
           <div class="comparison-scroll" data-left tabindex="0" aria-labelledby="comparison-result-left"></div>
         </section>
         <section class="comparison-output">
-          <h2 id="comparison-result-right">对比对象</h2>
+          <h2 id="comparison-result-right">${labels.right}</h2>
           <div class="comparison-scroll" data-right tabindex="0" aria-labelledby="comparison-result-right"></div>
         </section>
       </div>
@@ -158,6 +158,7 @@ function copySelection(event: ClipboardEvent, view: HTMLElement, sources: WeakMa
     const crossesEnd = range.comparePoint(span, span.childNodes.length) === 0;
     parts.push(line.text.slice(start, end), crossesEnd ? line.ending : "");
   }
+  if (!parts.length) return;
   event.preventDefault();
   event.clipboardData.setData("text/plain", parts.join(""));
 }
