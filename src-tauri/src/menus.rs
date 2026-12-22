@@ -18,6 +18,7 @@ use tauri::{
 
 const TRAY_ID: &str = "deskmon-tray";
 const TRAY_ICON: &[u8] = include_bytes!("../assets/tray-icon.png");
+const CHAT_MENU_LABEL: &str = "聊天";
 const CANCEL_COUNTDOWN: &str = "cancel_countdown:";
 type TimerItems = Vec<(u64, MenuItem<tauri::Wry>)>;
 
@@ -161,7 +162,7 @@ fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
         .text("open_messages", "消息")
         .text("region_screenshot", "区域截图")
         .text("open_content_comparison", "内容对比")
-        .text("open_assistant", "聊天")
+        .text("open_assistant", CHAT_MENU_LABEL)
         .text("open_remember", "回忆")
         .separator()
         .text("open_settings", "设置")
@@ -191,7 +192,7 @@ fn build_pet_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
 
     builder = builder
         .text("region_screenshot", "区域截图")
-        .text("open_assistant", "AI 对话")
+        .text("open_assistant", CHAT_MENU_LABEL)
         .separator();
     let remember_submenu = remember::build_submenu(app)?;
     builder = builder.item(&remember_submenu).separator();
