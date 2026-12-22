@@ -1,3 +1,7 @@
+---
+name: memory
+description: 提取 Deskmon 的个性记忆候选。
+---
 ## 个性记忆的自动提取
 
 ### 先判断是否值得记

@@ -55,6 +55,8 @@ struct Database {
     candidate_redirects: BTreeMap<u64, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     section_trailing: BTreeMap<MemoryType, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    organized_sections: Option<String>,
 }
 
 impl Default for Database {
@@ -70,6 +72,7 @@ impl Default for Database {
             manual_claims: BTreeMap::new(),
             candidate_redirects: BTreeMap::new(),
             section_trailing: BTreeMap::new(),
+            organized_sections: None,
         }
     }
 }
@@ -115,6 +118,8 @@ struct Candidate {
     memory_type: Option<MemoryType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     section_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fact_quotes: Vec<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -536,6 +541,9 @@ impl Database {
         let time = self.timestamp();
         let topic = &mut self.topics[index];
         let mut chosen = topic.take_or_create(id, text.clone(), Source::Edited, time);
+        if chosen.text != text {
+            chosen.fact_quotes.clear();
+        }
         chosen.text = text;
         chosen.source = Source::Edited;
         chosen.updated_at = time;
@@ -637,6 +645,7 @@ impl Topic {
             source,
             memory_type: None,
             section_prefix: None,
+            fact_quotes: Vec::new(),
         }
     }
 
@@ -780,6 +789,7 @@ impl Candidate {
             updated_at: self.updated_at,
             source: self.source,
             memory_type: self.memory_type,
+            fact_quotes: self.fact_quotes.clone(),
         }
     }
 }

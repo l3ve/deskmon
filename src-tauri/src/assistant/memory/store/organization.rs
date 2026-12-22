@@ -459,6 +459,11 @@ impl CandidateChanges {
                 .map(|source| source.candidate)
                 .max_by_key(|entry| (entry.updated_at, entry.id))
                 .ok_or(INVALID)?;
+            let fact_quotes = if row.text == newest.text {
+                newest.fact_quotes.clone()
+            } else {
+                Vec::new()
+            };
             topic.candidates.push(Candidate {
                 id,
                 text: row.text,
@@ -467,6 +472,7 @@ impl CandidateChanges {
                 source: newest.source,
                 memory_type: newest.memory_type,
                 section_prefix: newest.section_prefix.clone(),
+                fact_quotes,
                 last_evidence: merged
                     .iter()
                     .filter_map(|source| source.candidate.last_evidence)

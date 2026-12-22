@@ -1,12 +1,16 @@
 // @vitest-environment jsdom
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseMarkdown } from "./markdown/parser";
+import { renderReply } from "./markdown/render";
 import { AssistantMemory } from "./memory";
+import { MemorySelection } from "./memory-selection";
 import { memoryTypes, validMemorySelection, type MemorySections } from "./memory-state";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 afterEach(() => {
+  window.getSelection()?.removeAllRanges();
   document.body.replaceChildren();
   vi.resetAllMocks();
 });
@@ -36,6 +40,44 @@ function editSection(memory: AssistantMemory, name: string, text: string): HTMLF
 }
 
 describe("assistant memory documents", () => {
+  it("saves only the selection from a completed markdown reply and links to its category", async () => {
+    const memory = mountMemory();
+    const messages = document.createElement("section");
+    const article = document.createElement("article");
+    const body = document.createElement("div");
+    body.className = "assistant-message-text";
+    const text = "先备份，**再更新。**";
+    renderReply(body, text, parseMarkdown(text), { openLink: vi.fn(), copyCode: vi.fn() });
+    article.append(body);
+    messages.append(article);
+    const message = { role: "assistant" as const, replyId: 10, completed: false, text };
+    const selection = new MemorySelection(messages, () => ({ scopeId: 2, messages: [message] }),
+      (node, feedback) => memory.renderFeedback(node, feedback));
+    document.body.append(selection.button, selection.feedback, messages);
+    const range = document.createRange();
+    const marked = body.querySelector("strong")!.firstChild!;
+    range.setStart(marked, 0);
+    range.setEnd(marked, 4);
+    window.getSelection()!.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+    expect(selection.button.hidden).toBe(true);
+
+    message.completed = true;
+    document.dispatchEvent(new Event("selectionchange"));
+    expect(selection.button.hidden).toBe(false);
+    const saved = { text: "再更新。", memoryType: "常用做法" };
+    vi.mocked(invoke).mockResolvedValueOnce({ saved: [saved] });
+    selection.button.click();
+    expect(invoke).toHaveBeenCalledWith("assistant_memory_save_selection", {
+      scopeId: 2, messageIndex: 0, start: 4, end: 8, rendered: { replyId: 10, text: "再更新。" },
+    });
+    await vi.waitFor(() => expect(selection.feedback.textContent).toContain("已记住"));
+    vi.mocked(invoke).mockResolvedValueOnce(snapshot(1, "", ""));
+    selection.feedback.querySelector("button")!.click();
+    await vi.waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe("编辑常用做法"));
+    expect(selection.button.hidden).toBe(true);
+  });
+
   it("shows the application result when an explicit memory request did not save", () => {
     const memory = mountMemory();
     const feedback = document.createElement("div");
@@ -98,6 +140,85 @@ describe("assistant memory documents", () => {
     form.querySelector("button[type='button']")!.dispatchEvent(new Event("click"));
     expect(form.hidden).toBe(true);
     expect(memory.dialog.textContent).toContain("住在宁波。");
+  });
+
+  it("only starts organization after every section leaves edit mode", async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(snapshot(1, "住在杭州。", "住在杭州。"))
+      .mockResolvedValueOnce("applied")
+      .mockResolvedValueOnce(snapshot(2, "用户常住杭州。", ""));
+    const memory = mountMemory();
+    memory.openButton.click();
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("住在杭州。"));
+    const organize = [...memory.dialog.querySelectorAll("button")]
+      .find(button => button.textContent === "整理记忆")!;
+    expect(organize.disabled).toBe(false);
+
+    const background = editSection(memory, "个人背景", "住在杭州。");
+    const preference = editSection(memory, "偏好与习惯", "住在杭州。");
+    expect(organize.disabled).toBe(true);
+    organize.click();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    background.querySelector<HTMLButtonElement>("button[type='button']")!.click();
+    expect(organize.disabled).toBe(true);
+    preference.querySelector<HTMLButtonElement>("button[type='button']")!.click();
+    expect(organize.disabled).toBe(false);
+
+    organize.click();
+    expect(organize.disabled).toBe(true);
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("用户常住杭州。"));
+    expect(memory.dialog.textContent).toContain("整理完成");
+    expect(invoke).toHaveBeenNthCalledWith(2, "assistant_memory_organize_sections");
+  });
+
+  it("keeps an open draft when background organization refreshes the saved sections", async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(snapshot(1, "住在杭州。", ""))
+      .mockResolvedValueOnce(snapshot(2, "用户常住杭州。", "提交说明用中文。"));
+    const memory = mountMemory();
+    memory.openButton.click();
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("住在杭州。"));
+    const form = editSection(memory, "个人背景", "住在宁波。");
+    memory.organizationChanged();
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("提交说明用中文。"));
+    expect(form.hidden).toBe(false);
+    expect(form.querySelector("textarea")!.value).toBe("住在宁波。");
+    expect([...memory.dialog.querySelectorAll("button")].find(button => button.textContent === "整理记忆")!.disabled).toBe(true);
+  });
+
+  it("clears organization progress without overwriting a more recent save", async () => {
+    let finishRefresh!: (value: MemorySections) => void;
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ ...snapshot(1, "住在杭州。", ""), organizing: true })
+      .mockReturnValueOnce(new Promise<MemorySections>(resolve => { finishRefresh = resolve; }))
+      .mockResolvedValueOnce(snapshot(3, "住在宁波。", ""));
+    const memory = mountMemory();
+    memory.openButton.click();
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("整理中…"));
+    const form = editSection(memory, "个人背景", "住在宁波。");
+    memory.organizationChanged();
+    form.dispatchEvent(new Event("submit"));
+    await vi.waitFor(() => expect(form.hidden).toBe(true));
+    finishRefresh({ ...snapshot(2, "用户常住杭州。", ""), organizing: false });
+    await vi.waitFor(() => {
+      expect(memory.dialog.textContent).not.toContain("整理中…");
+      expect(memory.dialog.textContent).toContain("住在宁波。");
+      expect(memory.dialog.textContent).not.toContain("用户常住杭州。");
+    });
+  });
+
+  it("keeps the requested category focus when an organization refresh supersedes the first read", async () => {
+    let finishFirstLoad!: (value: MemorySections) => void;
+    vi.mocked(invoke)
+      .mockReturnValueOnce(new Promise<MemorySections>(resolve => { finishFirstLoad = resolve; }))
+      .mockResolvedValueOnce(snapshot(2, "", "先看结论。"));
+    const memory = mountMemory();
+    const feedback = document.createElement("div");
+    memory.renderFeedback(feedback, { saved: [{ memoryType: "偏好与习惯", text: "先看结论。" }] });
+    feedback.querySelector("button")!.click();
+    memory.organizationChanged();
+    finishFirstLoad(snapshot(1, "", "先看结论。"));
+    await vi.waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe("编辑偏好与习惯"));
   });
 });
 

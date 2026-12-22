@@ -8,7 +8,7 @@ pub(super) use turn::{TurnSkills, LOAD_SKILL};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
-    io::{BufRead, Read},
+    io::{BufRead, ErrorKind, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::SystemTime,
@@ -372,4 +372,16 @@ fn parse_document(bytes: Vec<u8>) -> Result<(Metadata, String), String> {
         return Err("SKILL.md 的正文必须是文本".into());
     }
     Ok((metadata, contents))
+}
+
+pub(super) fn parse_instructions(bytes: Vec<u8>) -> Result<String, String> {
+    parse_document(bytes).map(|(_, instructions)| instructions)
+}
+
+pub(super) fn read_optional_instructions(directory: &Path) -> Result<Option<String>, String> {
+    match directory.join(SKILL_FILE).symlink_metadata() {
+        Ok(_) => parse_instructions(open_manifest(directory)?.read_bytes()?).map(Some),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("无法读取根目录中的 SKILL.md，请检查文件和权限".into()),
+    }
 }

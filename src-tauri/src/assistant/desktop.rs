@@ -866,15 +866,19 @@ pub(crate) async fn assistant_reset(
         return Ok(());
     }
     let collection_default = document_collection::desktop::enabled_by_default(app)?;
-    update(app, |state| {
+    let archived = update(app, |state| {
         state.require_presentation(Presentation::Full)?;
         if state.presentation_revision() != epoch {
             return Err("对话已切换，请重试".into());
         }
-        state.start_new_chat(collection_default, super::persistence::now())?;
+        let archived = state.start_new_chat(collection_default, super::persistence::now())?;
         memory::clear_pending(app);
-        Ok(())
-    })
+        Ok(archived)
+    })?;
+    if archived {
+        memory::organize_after_conversation(app);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1150,21 +1154,21 @@ async fn prepare_additions(
     let remaining = usage.limit.map_or(remaining_bytes, |limit| {
         remaining_bytes.min(context::send_threshold(limit).saturating_sub(usage.estimated_tokens))
     });
-    let memory = memory::prepare(app, context.authored.clone(), remaining);
-    let remaining =
-        remaining.saturating_sub(memory.as_ref().map_or(0, |memory| memory.prompt().len()));
     let registry = skill_desktop::registry(app)?;
-    let (mut skills, catalog_bytes) = tauri::async_runtime::spawn_blocking(move || {
+    let memory_app = app.clone();
+    let authored = context.authored.clone();
+    let (mut skills, memory, runtime_budget) = tauri::async_runtime::spawn_blocking(move || {
+        let memory = memory::prepare(&memory_app, authored, remaining);
+        let remaining =
+            remaining.saturating_sub(memory.as_ref().map_or(0, |memory| memory.prompt().len()));
         let catalog_bytes = skills.add_catalog(&registry, remaining);
-        (skills, catalog_bytes)
+        (skills, memory, remaining - catalog_bytes)
     })
     .await
-    .map_err(|_| "暂时无法准备 Skill 列表")?;
+    .map_err(|_| "暂时无法准备对话上下文")?;
     skills.explicit_enabled(&skill_desktop::registry(app)?)?;
     let source_app = app.clone();
-    skills.set_runtime(remaining - catalog_bytes, move || {
-        skill_desktop::registry(&source_app)
-    });
+    skills.set_runtime(runtime_budget, move || skill_desktop::registry(&source_app));
     Ok((skills, memory))
 }
 
@@ -1284,6 +1288,7 @@ async fn send_reserved_draft(
             .map_or(0, |window| window.image_tokens),
     );
     let has_attachments = !items.is_empty();
+    let memory_reply = memory::protect_reply(app).await;
     let (skills, memory) = prepare_additions(
         app,
         &client,
@@ -1330,7 +1335,11 @@ async fn send_reserved_draft(
         }
         Ok(context)
     })?;
-    tauri::async_runtime::spawn(run_reply(app.clone(), context, client, loaded.text_edits));
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        run_reply(app, context, client, loaded.text_edits).await;
+        drop(memory_reply);
+    });
     Ok(None)
 }
 

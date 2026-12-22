@@ -1,7 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { action, element } from "./dom";
-import { memoryTypes, type MemoryFeedback, type MemorySections, type MemoryType } from "./memory-state";
+import { memoryTypes, type MemoryFeedback, type MemoryOrganizationOutcome, type MemorySections, type MemoryType } from "./memory-state";
 import "./memory.css";
+
+export const MEMORY_ORGANIZATION_EVENT = "deskmon-assistant-memory-organization";
 
 class MemoryEditor {
   readonly root = element("section", "assistant-memory-section");
@@ -20,6 +22,7 @@ class MemoryEditor {
     readonly memoryType: MemoryType,
     private readonly accept: (snapshot: MemorySections) => void,
     private readonly refresh: () => void,
+    private readonly onEditChanged: () => void,
   ) {
     const heading = element("h3", "", memoryType);
     const header = element("div", "assistant-memory-section-header");
@@ -58,6 +61,10 @@ class MemoryEditor {
     else this.input.focus();
   }
 
+  get editing(): boolean {
+    return !this.form.hidden;
+  }
+
   private start(): void {
     this.expectedText = this.text;
     this.input.value = this.text;
@@ -66,6 +73,7 @@ class MemoryEditor {
     this.edit.hidden = true;
     this.status.textContent = "";
     this.updateControls();
+    this.onEditChanged();
     this.input.focus();
   }
 
@@ -74,6 +82,7 @@ class MemoryEditor {
     this.preview.hidden = false;
     this.edit.hidden = false;
     this.status.textContent = "";
+    this.onEditChanged();
     this.edit.focus();
   }
 
@@ -112,9 +121,13 @@ export class AssistantMemory {
   readonly openButton = action("个性记忆");
   private readonly status = element("p", "assistant-memory-notice");
   private readonly refresh = action("重新读取");
+  private readonly organize = action("整理记忆");
   private readonly editors = new Map<MemoryType, MemoryEditor>();
   private revision = -1;
   private request = 0;
+  private focusOnLoad?: MemoryType;
+  private organizing = false;
+  private manualOrganization = false;
 
   constructor() {
     const heading = element("h2", "", "个性记忆");
@@ -122,21 +135,29 @@ export class AssistantMemory {
     this.dialog.setAttribute("aria-labelledby", heading.id);
     const close = action("关闭");
     const header = element("div", "assistant-memory-header");
-    header.append(heading, close);
+    const actions = element("div", "assistant-memory-actions");
+    actions.append(this.organize, close);
+    header.append(heading, actions);
     const body = element("div", "assistant-memory-sections");
     for (const memoryType of memoryTypes) {
       const editor = new MemoryEditor(memoryType, snapshot => this.accept(snapshot), () => {
         if (this.dialog.open) void this.load();
-      });
+      }, () => this.updateOrganizationControl());
       this.editors.set(memoryType, editor);
       body.append(editor.root);
     }
     this.status.setAttribute("role", "status");
     this.refresh.hidden = true;
+    this.updateOrganizationControl();
     this.dialog.append(header, this.status, this.refresh, body);
     close.addEventListener("click", () => this.dialog.close());
     this.openButton.addEventListener("click", () => void this.open());
     this.refresh.addEventListener("click", () => void this.open());
+    this.organize.addEventListener("click", () => void this.organizeMemory());
+  }
+
+  organizationChanged(): void {
+    if (this.dialog.open) void this.load(false);
   }
 
   renderFeedback(node: HTMLElement, feedback?: MemoryFeedback | null): void {
@@ -162,29 +183,65 @@ export class AssistantMemory {
   }
 
   private async open(memoryType?: MemoryType): Promise<void> {
-    if (!this.dialog.open) this.dialog.showModal();
-    await this.load(memoryType);
+    if (!this.dialog.open) {
+      this.focusOnLoad = undefined;
+      this.dialog.showModal();
+    }
+    if (memoryType) this.focusOnLoad = memoryType;
+    await this.load();
   }
 
-  private async load(memoryType?: MemoryType): Promise<void> {
+  private async load(showStatus = true): Promise<void> {
     const request = ++this.request;
-    this.status.textContent = "";
+    if (showStatus) this.status.textContent = "";
     this.refresh.hidden = true;
     try {
       const snapshot = await invoke<MemorySections>("assistant_memory_sections");
       if (request !== this.request) return;
       this.accept(snapshot);
-      if (memoryType && this.dialog.open) this.editors.get(memoryType)?.focus();
+      if (this.focusOnLoad && this.dialog.open) this.editors.get(this.focusOnLoad)?.focus();
+      this.focusOnLoad = undefined;
     } catch (error) {
       if (request !== this.request) return;
-      this.status.textContent = `读取记忆失败。${String(error)}`;
+      if (showStatus) this.status.textContent = `读取记忆失败。${String(error)}`;
       this.refresh.hidden = false;
     }
   }
 
   private accept(snapshot: MemorySections): void {
-    if (snapshot.revision < this.revision) return;
-    this.revision = snapshot.revision;
-    for (const section of snapshot.sections) this.editors.get(section.memoryType)?.show(section.text);
+    this.organizing = snapshot.organizing ?? this.organizing;
+    if (snapshot.revision >= this.revision) {
+      this.revision = snapshot.revision;
+      for (const section of snapshot.sections) this.editors.get(section.memoryType)?.show(section.text);
+    }
+    this.updateOrganizationControl();
+  }
+
+  private updateOrganizationControl(): void {
+    const running = this.organizing || this.manualOrganization;
+    this.organize.disabled = this.revision < 0 || running
+      || [...this.editors.values()].some(editor => editor.editing);
+    this.organize.textContent = running ? "整理中…" : "整理记忆";
+  }
+
+  private async organizeMemory(): Promise<void> {
+    if (this.organize.disabled) return;
+    this.manualOrganization = true;
+    this.status.textContent = "正在整理记忆…";
+    this.updateOrganizationControl();
+    try {
+      const outcome = await invoke<MemoryOrganizationOutcome>("assistant_memory_organize_sections");
+      if (outcome !== "unchanged") await this.load(false);
+      this.status.textContent = {
+        applied: "整理完成。",
+        unchanged: "记忆无需调整。",
+        busy: "已有整理任务正在进行。",
+      }[outcome];
+    } catch (error) {
+      this.status.textContent = `整理记忆失败。${String(error)}`;
+    } finally {
+      this.manualOrganization = false;
+      this.updateOrganizationControl();
+    }
   }
 }

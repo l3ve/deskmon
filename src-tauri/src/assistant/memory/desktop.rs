@@ -1,6 +1,8 @@
 use super::{
+    organize::{Organizer, Outcome, Trigger},
     policy,
     turn::{Capture, Feedback, Staged},
+    writing::selection,
     Action, ApplyResult, Draft, Evidence, MemoryType, OrganizationPreview, SavedEntry, ScopeTarget,
     SectionSnapshot, Snapshot, Source, Store, ORGANIZATION_PROMPT,
 };
@@ -18,18 +20,21 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{Mutex, OnceLock},
 };
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tokio::sync::OwnedRwLockReadGuard;
 use tokio_util::sync::CancellationToken;
 
 const MANUAL_TOPIC_BUDGET: usize = 3_000;
 const MANUAL_RESULT_LIMIT: usize = 32;
 const PENDING_LIMIT: usize = 96;
+const ORGANIZATION_EVENT: &str = "deskmon-assistant-memory-organization";
 
 #[derive(Default)]
 pub(crate) struct Runtime {
     store: OnceLock<Result<Store, String>>,
     instance: OnceLock<u128>,
     manual: Mutex<ManualState>,
+    organizer: Organizer,
 }
 
 #[derive(Default)]
@@ -67,6 +72,21 @@ struct SelectionJob<'a> {
     runtime: &'a Runtime,
     key: String,
     cancel: CancellationToken,
+}
+
+impl<'a> SelectionJob<'a> {
+    fn start(runtime: &'a Runtime, manual: &mut ManualState, key: String) -> Result<Self, String> {
+        if manual.running.contains_key(&key) {
+            return Err("正在总结这段选区".into());
+        }
+        let cancel = CancellationToken::new();
+        manual.running.insert(key.clone(), cancel.clone());
+        Ok(Self {
+            runtime,
+            key,
+            cancel,
+        })
+    }
 }
 
 impl Drop for SelectionJob<'_> {
@@ -130,7 +150,8 @@ pub(in crate::assistant) fn prepare(
         topic.candidates.retain(|entry| entry.memory_type.is_some());
         !topic.candidates.is_empty()
     });
-    Capture::prepare(snapshot, authored, budget)
+    let app_data = app.path().app_data_dir().ok();
+    Capture::prepare(snapshot, authored, budget, app_data.as_deref())
 }
 
 pub(in crate::assistant) fn commit_turn(app: &AppHandle, id: u64, staged: Staged) -> Feedback {
@@ -155,11 +176,65 @@ pub(in crate::assistant) fn commit_turn(app: &AppHandle, id: u64, staged: Staged
 }
 
 #[tauri::command]
-pub(crate) fn assistant_memory_sections(window: WebviewWindow) -> Result<SectionSnapshot, String> {
+pub(crate) fn assistant_memory_sections(window: WebviewWindow) -> Result<MemoryPage, String> {
     require_window(&window, WINDOW)?;
-    Runtime::get(window.app_handle())
-        .store(window.app_handle())?
-        .sections()
+    let app = window.app_handle();
+    let runtime = Runtime::get(app);
+    Ok(MemoryPage {
+        snapshot: runtime.store(app)?.sections()?,
+        organizing: runtime.organizer.is_running(),
+    })
+}
+
+#[derive(Serialize)]
+pub(crate) struct MemoryPage {
+    #[serde(flatten)]
+    snapshot: SectionSnapshot,
+    organizing: bool,
+}
+
+pub(in crate::assistant) async fn protect_reply(app: &AppHandle) -> OwnedRwLockReadGuard<()> {
+    Runtime::get(app).organizer.protect_reply().await
+}
+
+pub(in crate::assistant) fn organize_after_conversation(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = organize_sections(&app, Trigger::ConversationEnded).await {
+            eprintln!("无法自动整理个性记忆：{error}");
+        }
+    });
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_memory_organize_sections(
+    window: WebviewWindow,
+) -> Result<Outcome, String> {
+    require_window(&window, WINDOW)?;
+    organize_sections(window.app_handle(), Trigger::Manual).await
+}
+
+async fn organize_sections(app: &AppHandle, trigger: Trigger) -> Result<Outcome, String> {
+    let runtime = Runtime::get(app);
+    let result = runtime
+        .organizer
+        .run(
+            runtime.store(app)?,
+            trigger,
+            async {
+                let client = model_preferences(app)?.chat_model()?;
+                let key = read_required_key(app, client.provider()).await?;
+                Ok((client, key))
+            },
+            || {
+                let _ = app.emit_to(WINDOW, ORGANIZATION_EVENT, ());
+            },
+        )
+        .await;
+    if !matches!(&result, Ok(Outcome::Busy)) {
+        let _ = app.emit_to(WINDOW, ORGANIZATION_EVENT, ());
+    }
+    result
 }
 
 #[tauri::command]
@@ -247,6 +322,72 @@ pub(crate) fn assistant_memory_finish_organization(
 }
 
 #[tauri::command]
+pub(crate) async fn assistant_memory_save_selection(
+    window: WebviewWindow,
+    scope_id: u64,
+    message_index: usize,
+    start: usize,
+    end: usize,
+    rendered: Option<RenderedMemorySelection>,
+) -> Result<Feedback, String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle();
+    let (role, selected) = with_state(app, |session| {
+        session
+            .memory_selection(scope_id, message_index, start, end, rendered.as_ref())
+            .map(|(role, selected)| (role.to_owned(), selected))
+    })??;
+    if policy::contains_credential(&selected) {
+        return Err("选区包含疑似凭据，请缩小选区".into());
+    }
+    let runtime = Runtime::get(app);
+    let job = {
+        let mut manual = runtime.manual.lock().map_err(|_| "手动记忆暂不可用")?;
+        SelectionJob::start(
+            runtime,
+            &mut manual,
+            selection_key(scope_id, message_index, start, end),
+        )?
+    };
+    if with_state(app, |session| session.scope_id() != scope_id)? {
+        return Err("选中的对话内容已失效，请重新选取".into());
+    }
+    let store = runtime.store(app)?;
+    let snapshot = store.snapshot()?;
+    let client = model_preferences(app)?.chat_model()?;
+    let api_key = read_required_key(app, client.provider()).await?;
+    let changes =
+        selection::extract(&client, &api_key, &selected, &role, &snapshot, &job.cancel).await;
+    with_state(app, |session| {
+        session.memory_selection(scope_id, message_index, start, end, rendered.as_ref())?;
+        let _manual = runtime.manual.lock().map_err(|_| "手动记忆暂不可用")?;
+        if job.cancel.is_cancelled() {
+            return Ok(Feedback {
+                notice: Some("已取消总结。".into()),
+                ..Feedback::default()
+            });
+        }
+        let changes = changes?;
+        let result = store.apply_writes(
+            changes,
+            runtime.evidence(
+                Source::Manual,
+                &format!("selected:{:032x}", rand::random::<u128>()),
+            ),
+            snapshot.revision,
+        )?;
+        Ok(Feedback {
+            notice: result
+                .saved
+                .is_empty()
+                .then(|| "选区没有新增可保存的记忆。".into()),
+            saved: result.saved,
+            ..Feedback::default()
+        })
+    })?
+}
+
+#[tauri::command]
 pub(crate) async fn assistant_memory_summarize(
     window: WebviewWindow,
     scope_id: u64,
@@ -259,16 +400,17 @@ pub(crate) async fn assistant_memory_summarize(
     let app = window.app_handle();
     let (selected, recent) = with_state(app, |session| {
         Ok::<_, String>((
-            session.memory_selection(scope_id, message_index, start, end, rendered.as_ref())?,
+            session
+                .memory_selection(scope_id, message_index, start, end, rendered.as_ref())?
+                .1,
             session.recent_memory_context(message_index.saturating_add(1)),
         ))
     })??;
     let runtime = Runtime::get(app);
     let store = runtime.store(app)?;
-    let key = selection_key(scope_id, message_index, start, end);
-    let cancel = CancellationToken::new();
-    {
+    let job = {
         let mut manual = runtime.manual.lock().map_err(|_| "手动记忆暂不可用")?;
+        let key = selection_key(scope_id, message_index, start, end);
         if let Some((_, result)) = manual.completed.iter().find(|(id, _)| id == &key) {
             let mut result = result.clone();
             result.saved = store.refresh_saved(&result.saved)?;
@@ -277,15 +419,7 @@ pub(crate) async fn assistant_memory_summarize(
                 .retain(|pending| manual.pending.contains_key(&pending.id));
             return Ok(result);
         }
-        if manual.running.contains_key(&key) {
-            return Err("正在总结这段选区".into());
-        }
-        manual.running.insert(key.clone(), cancel.clone());
-    }
-    let job = SelectionJob {
-        runtime,
-        key,
-        cancel,
+        SelectionJob::start(runtime, &mut manual, key)?
     };
     if with_state(app, |session| session.scope_id() != scope_id)? {
         return Err("选中的对话内容已失效，请重新选取".into());
@@ -408,7 +542,6 @@ pub(crate) async fn assistant_memory_summarize(
             );
         }
         Runtime::remember_result(&mut manual, job.key.clone(), result.clone());
-        manual.running.remove(&job.key);
         Ok(result)
     })?
 }

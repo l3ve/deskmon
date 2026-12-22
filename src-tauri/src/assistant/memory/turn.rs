@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashSet;
+use std::{collections::HashSet, path::Path};
 use tokio_util::sync::CancellationToken;
 
 pub(in crate::assistant) struct Capture {
@@ -13,7 +13,7 @@ pub(in crate::assistant) struct Capture {
     visible: HashSet<u64>,
     authored: String,
     prompt: String,
-    proposing: bool,
+    skill: Option<writing::ExtractionSkill>,
     explicit_request: Option<bool>,
     proposals: Vec<writing::Proposal>,
 }
@@ -104,7 +104,7 @@ impl StageError {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(in crate::assistant) struct Feedback {
+pub(crate) struct Feedback {
     pub(in crate::assistant) saved: Vec<SavedEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::assistant) error: Option<String>,
@@ -125,28 +125,25 @@ impl Capture {
         snapshot: Snapshot,
         authored: String,
         budget: usize,
+        app_data: Option<&Path>,
     ) -> Option<Self> {
         let has_authored_text = !authored.trim().is_empty();
-        let proposing = has_authored_text && writing::EXTRACT_PROMPT.len() + 2 <= budget;
-        let instructions = if proposing {
-            writing::EXTRACT_PROMPT
-        } else {
-            ""
-        };
+        let skill = has_authored_text.then(|| writing::ExtractionSkill::select(app_data, budget));
+        let instructions = skill.as_ref().filter(|skill| skill.included_in_prompt);
         let (mut prompt, visible) = policy::history_prompt_with_ids(
             &snapshot,
-            budget.saturating_sub(instructions.len() + if proposing { 2 } else { 0 }),
+            budget.saturating_sub(instructions.map_or(0, |skill| skill.instructions.len() + 2)),
         );
-        if proposing {
+        if let Some(instructions) = instructions {
             prompt.push_str("\n\n");
-            prompt.push_str(instructions);
+            prompt.push_str(&instructions.instructions);
         }
         (!prompt.is_empty() || has_authored_text).then_some(Self {
             snapshot,
             visible,
             authored,
             prompt,
-            proposing,
+            skill,
             explicit_request: None,
             proposals: Vec::new(),
         })
@@ -157,14 +154,22 @@ impl Capture {
     }
 
     pub(in crate::assistant) fn proposing(&self) -> bool {
-        self.proposing
+        self.skill
+            .as_ref()
+            .is_some_and(|skill| skill.included_in_prompt)
+    }
+
+    pub(in crate::assistant) fn record_skill(&self, trace: &TraceContext) {
+        if let Some(skill) = &self.skill {
+            skill.record(trace);
+        }
     }
 
     pub(in crate::assistant) fn stage(
         &mut self,
         arguments: &str,
     ) -> Result<StageReport, StageError> {
-        if !self.proposing {
+        if !self.proposing() {
             return Err(StageError::CaptureDisabled);
         }
         let decision = writing::parse_decision(arguments).map_err(StageError::Parse)?;
@@ -239,11 +244,13 @@ impl Capture {
         trace: &TraceContext,
         mut account_usage: impl FnMut(Option<u64>),
     ) -> (Option<Staged>, bool) {
-        if self.explicit_request.is_none()
-            && !self.authored.trim().is_empty()
-            && !cancel.is_cancelled()
+        if let Some(skill) = self
+            .skill
+            .as_ref()
+            .filter(|_| self.explicit_request.is_none() && !cancel.is_cancelled())
         {
             let outcome = if let Some(messages) = writing::request_decision_messages(
+                &skill.instructions,
                 history,
                 &self.authored,
                 &self.snapshot,

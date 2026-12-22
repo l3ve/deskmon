@@ -5,9 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
-pub(in crate::assistant) const EXTRACT_PROMPT: &str = include_str!("extract.md");
-const REQUEST_DECISION_PROMPT: &str = concat!(
-    include_str!("extract.md"),
+pub(in crate::assistant) mod selection;
+mod skill;
+pub(super) use skill::ExtractionSkill;
+
+const REQUEST_DECISION_INSTRUCTIONS: &str = concat!(
     "\n\n现在只补做一次主动记忆意图判定。dialogue 是原对话，currentMessageId 是当前用户消息。",
     "按完整语义判断用户是否要求你把某项信息保留到未来对话，即使没有直接说「记住」。",
     "转述、假设、询问当前已经记了什么，以及仅限眼前的任务要求，都不能据此认定为主动保存。",
@@ -139,7 +141,8 @@ pub(in crate::assistant) fn definition() -> ToolDefinition {
                         "messageId":{"type":"string"},"quote":{"type":"string","maxLength":MAX_EVIDENCE}
                     }},
                     "candidateId":{"type":"integer","minimum":1},
-                    "targetQuote":{"type":"string","maxLength":MAX_EVIDENCE},
+                    "targetQuote":{"type":"string","maxLength":MAX_EVIDENCE,
+                        "description":"更新带 factQuotes 的合写词条时，只能选中其中一段逐字引用，text 填替换后的整句，其余字句原样保留。"},
                     "sources":{"type":"array","maxItems":MAX_MERGE_PARTS,"items":{"type":"integer","minimum":1}},
                     "remainders":{"type":"array","maxItems":MAX_MERGE_PARTS,"items":{
                         "type":"object","required":["text","memoryType"],"additionalProperties":false,
@@ -162,6 +165,7 @@ pub(super) struct ExistingEntry<'a> {
     project: Option<&'a str>,
     project_path: Option<&'a str>,
     legacy_topic: Option<&'a str>,
+    fact_quotes: &'a [String],
 }
 
 pub(super) fn existing_entries<'a>(
@@ -189,6 +193,7 @@ pub(super) fn existing_entries<'a>(
                     project,
                     project_path,
                     legacy_topic: entry.memory_type.is_none().then_some(topic.title.as_str()),
+                    fact_quotes: &entry.fact_quotes,
                 })
         })
         .collect()
@@ -277,6 +282,18 @@ impl Proposal {
         if !valid {
             return Err(Rejection::InvalidEntryReference);
         }
+        if self.action == Action::Merge
+            && snapshot
+                .topics
+                .iter()
+                .flat_map(|topic| &topic.candidates)
+                .any(|entry| {
+                    !entry.fact_quotes.is_empty()
+                        && (self.candidate_id == Some(entry.id) || self.sources.contains(&entry.id))
+                })
+        {
+            return Err(Rejection::InvalidEntryReference);
+        }
         match (self.action, self.candidate_id, self.target_quote.as_deref()) {
             (Action::Update, Some(id), quote) => {
                 let existing = snapshot
@@ -285,7 +302,21 @@ impl Proposal {
                     .flat_map(|topic| &topic.candidates)
                     .find(|entry| entry.id == id)
                     .ok_or(Rejection::InvalidEntryReference)?;
-                if let Some(quote) = quote {
+                if !existing.fact_quotes.is_empty() {
+                    if quote
+                        .and_then(|quote| {
+                            patched_fact_quotes(
+                                &existing.text,
+                                &existing.fact_quotes,
+                                quote,
+                                self.text.trim(),
+                            )
+                        })
+                        .is_none()
+                    {
+                        return Err(Rejection::InvalidTargetQuote);
+                    }
+                } else if let Some(quote) = quote {
                     if !verified_quote(quote, &existing.text)
                         || !replacement_preserves_context(&existing.text, quote, self.text.trim())
                     {
@@ -358,6 +389,44 @@ pub(super) fn replacement_preserves_context(
                 !changed.trim().is_empty() && !repeated_start && !repeated_end
             })
     })
+}
+
+pub(super) fn valid_fact_quotes(text: &str, quotes: &[String]) -> bool {
+    if quotes.len() < 2 {
+        return false;
+    }
+    let mut spans = Vec::with_capacity(quotes.len());
+    for quote in quotes {
+        let Some(start) = text.find(quote) else {
+            return false;
+        };
+        if quote.trim().is_empty() || quote.trim() != quote || text.rfind(quote) != Some(start) {
+            return false;
+        }
+        spans.push(start..start + quote.len());
+    }
+    spans.sort_unstable_by_key(|span| span.start);
+    spans.windows(2).all(|pair| pair[0].end <= pair[1].start)
+}
+
+pub(super) fn patched_fact_quotes(
+    original: &str,
+    quotes: &[String],
+    quote: &str,
+    replacement: &str,
+) -> Option<Vec<String>> {
+    let index = quotes.iter().position(|fact| fact == quote)?;
+    if !replacement_preserves_context(original, quote, replacement) {
+        return None;
+    }
+    let (before, after) = original.split_once(quote)?;
+    let updated = replacement.strip_prefix(before)?.strip_suffix(after)?;
+    if updated.contains(['\r', '\n']) {
+        return None;
+    }
+    let mut next = quotes.to_vec();
+    next[index] = updated.to_owned();
+    valid_fact_quotes(replacement, &next).then_some(next)
 }
 
 fn calendar_years(text: &str) -> impl Iterator<Item = &str> {
@@ -458,6 +527,7 @@ pub(super) fn review_messages(
 }
 
 pub(super) fn request_decision_messages(
+    extraction_prompt: &str,
     history: &[ChatMessage],
     authored: &str,
     snapshot: &Snapshot,
@@ -465,7 +535,7 @@ pub(super) fn request_decision_messages(
 ) -> Option<[ChatMessage; 2]> {
     let dialogue = dialogue(history, authored);
     private_messages(
-        REQUEST_DECISION_PROMPT,
+        format!("{extraction_prompt}{REQUEST_DECISION_INSTRUCTIONS}"),
         evidence_input(&dialogue, snapshot, visible)?,
     )
 }
@@ -482,7 +552,10 @@ fn evidence_input(
     }))
 }
 
-fn private_messages(prompt: &str, input: serde_json::Value) -> Option<[ChatMessage; 2]> {
+fn private_messages(
+    prompt: impl Into<String>,
+    input: serde_json::Value,
+) -> Option<[ChatMessage; 2]> {
     let input = input.to_string();
     (input.len() <= MAX_REVIEW_BYTES)
         .then(|| [ChatMessage::System(prompt.into()), ChatMessage::User(input)])

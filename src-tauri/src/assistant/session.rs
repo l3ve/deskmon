@@ -745,8 +745,9 @@ impl Session {
         &mut self,
         document_collection_enabled: bool,
         now: i64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.persist()?;
+        let archived_conversation = self.store.is_some() && self.started.is_some();
         let next = if let Some(store) = &self.store {
             let mut ended = self.saved();
             ended.draft = SharedDraft::default();
@@ -766,7 +767,7 @@ impl Session {
         };
         self.reset_chat(document_collection_enabled);
         self.last_saved = next;
-        Ok(())
+        Ok(archived_conversation)
     }
 
     pub(super) fn reset_chat(&mut self, document_collection_enabled: bool) {
@@ -1073,7 +1074,7 @@ impl Session {
         start: usize,
         end: usize,
         rendered: Option<&RenderedMemorySelection>,
-    ) -> Result<String, String> {
+    ) -> Result<(&str, String), String> {
         const MAX_SELECTION_UNITS: usize = 12_000;
         let invalid = || "选中的对话内容已失效，请重新选取".to_string();
         if scope != self.scope_id || start >= end || end - start > MAX_SELECTION_UNITS {
@@ -1096,7 +1097,7 @@ impl Session {
             if rendered.text.trim().is_empty() {
                 return Err("请先选取要记住的文字".into());
             }
-            return Ok(rendered.text.clone());
+            return Ok((&message.role, rendered.text.clone()));
         }
         let selected: Vec<_> = message
             .text
@@ -1111,7 +1112,7 @@ impl Session {
         if selected.trim().is_empty() {
             return Err("请先选取要记住的文字".into());
         }
-        Ok(selected)
+        Ok((&message.role, selected))
     }
 
     fn active_reply(&mut self, id: u64) -> Result<&mut Reply, String> {
