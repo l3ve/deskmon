@@ -1,0 +1,163 @@
+export type Side = "left" | "right";
+type Line = { number: number; text: string; ending: string; missingFinalNewline: boolean };
+type Row = { left: Line | null; right: Line | null; changed: boolean };
+export type Comparison = { rows: Row[] };
+
+export class ComparisonResult {
+  private readonly left: HTMLElement;
+  private readonly right: HTMLElement;
+  private readonly previous: HTMLButtonElement;
+  private readonly next: HTMLButtonElement;
+  private readonly status: HTMLElement;
+  private readonly back: HTMLButtonElement;
+  private sources = new WeakMap<HTMLElement, Line>();
+  private differences: HTMLElement[] = [];
+  private current = -1;
+
+  constructor(private readonly view: HTMLElement, back: () => void) {
+    view.innerHTML = `
+      <div class="comparison-columns">
+        <section class="comparison-output">
+          <h2 id="comparison-result-left">原型对象</h2>
+          <div class="comparison-scroll" data-left tabindex="0" aria-labelledby="comparison-result-left"></div>
+        </section>
+        <section class="comparison-output">
+          <h2 id="comparison-result-right">对比对象</h2>
+          <div class="comparison-scroll" data-right tabindex="0" aria-labelledby="comparison-result-right"></div>
+        </section>
+      </div>
+      <div class="comparison-legend" aria-label="符号说明">
+        <div><span>− 仅左侧</span><span>+ 仅右侧</span><span>· 空格</span><span>⇥ Tab</span></div>
+        <div>文件末尾无换行 · 最后一行缺少结束换行</div>
+      </div>
+      <footer class="comparison-footer">
+        <button type="button" data-back>返回编辑</button>
+        <p class="comparison-summary" role="status"></p>
+        <button type="button" data-prev>上一处</button>
+        <button type="button" data-next>下一处</button>
+      </footer>`;
+    this.left = view.querySelector<HTMLElement>("[data-left]")!;
+    this.right = view.querySelector<HTMLElement>("[data-right]")!;
+    this.back = view.querySelector<HTMLButtonElement>("[data-back]")!;
+    this.previous = view.querySelector<HTMLButtonElement>("[data-prev]")!;
+    this.next = view.querySelector<HTMLButtonElement>("[data-next]")!;
+    this.status = view.querySelector<HTMLElement>(".comparison-summary")!;
+    this.back.addEventListener("click", back);
+    this.previous.addEventListener("click", () => this.jump(this.current - 1));
+    this.next.addEventListener("click", () => this.jump(this.current + 1));
+    this.left.addEventListener("scroll", () => synchronize(this.left, this.right));
+    this.right.addEventListener("scroll", () => synchronize(this.right, this.left));
+    this.view.addEventListener("copy", event => copySelection(event, this.view, this.sources));
+  }
+
+  async render({ rows }: Comparison, current: () => boolean): Promise<boolean> {
+    this.clear();
+    const left = document.createDocumentFragment();
+    const right = document.createDocumentFragment();
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      const eofNote = Boolean(row.left?.missingFinalNewline || row.right?.missingFinalNewline);
+      const leftRow = renderLine(row.left, "left", row.changed, eofNote, this.sources);
+      if (row.changed && !rows[index - 1]?.changed) this.differences.push(leftRow);
+      left.append(leftRow);
+      right.append(renderLine(row.right, "right", row.changed, eofNote, this.sources));
+      if (index % 600 === 599) {
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        if (!current()) {
+          this.clear();
+          return false;
+        }
+      }
+    }
+    this.left.append(left);
+    this.right.append(right);
+    return true;
+  }
+
+  show() {
+    this.back.focus();
+    this.left.scrollTop = 0;
+    this.right.scrollTop = 0;
+    this.left.scrollLeft = 0;
+    this.right.scrollLeft = 0;
+    if (this.differences.length) this.jump(0);
+    else this.updateNavigation();
+  }
+
+  clear() {
+    this.left.replaceChildren();
+    this.right.replaceChildren();
+    this.sources = new WeakMap();
+    this.current = -1;
+    this.differences = [];
+  }
+
+  private updateNavigation() {
+    this.previous.disabled = this.current <= 0;
+    this.next.disabled = this.current >= this.differences.length - 1;
+    this.status.textContent = this.differences.length
+      ? `第 ${this.current + 1} 处，共 ${this.differences.length} 处差异`
+      : "未发现差异";
+  }
+
+  private jump(index: number) {
+    const row = this.differences[index];
+    if (!row) return;
+    this.current = index;
+    this.left.scrollTop = row.offsetTop;
+    this.right.scrollTop = this.left.scrollTop;
+    this.updateNavigation();
+  }
+}
+
+function synchronize(source: HTMLElement, target: HTMLElement) {
+  if (target.scrollTop !== source.scrollTop) target.scrollTop = source.scrollTop;
+}
+
+function renderLine(line: Line | null, side: Side, changed: boolean, eofNote: boolean, sources: WeakMap<HTMLElement, Line>): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "comparison-row";
+  if (eofNote) row.classList.add("has-eof-note");
+  if (changed) row.classList.add(line ? `is-${side}` : "is-placeholder");
+  if (!line) return row;
+
+  const marker = document.createElement("span");
+  marker.className = "comparison-marker";
+  marker.setAttribute("aria-hidden", "true");
+  marker.textContent = changed ? (side === "left" ? "−" : "+") : "";
+  const number = document.createElement("span");
+  number.className = "comparison-number";
+  number.textContent = String(line.number);
+  const text = document.createElement("span");
+  text.dataset.sourceLine = "";
+  text.className = "comparison-line";
+  text.append(document.createTextNode(changed ? line.text.replace(/ /g, "·").replace(/\t/g, "⇥") : line.text));
+  sources.set(text, line);
+  row.append(number, marker, text);
+  if (line.missingFinalNewline) {
+    const note = document.createElement("span");
+    note.className = "comparison-eof";
+    note.textContent = "文件末尾无换行";
+    row.append(note);
+  }
+  return row;
+}
+
+function copySelection(event: ClipboardEvent, view: HTMLElement, sources: WeakMap<HTMLElement, Line>) {
+  const selection = view.ownerDocument.getSelection();
+  if (!selection?.rangeCount || selection.isCollapsed || !event.clipboardData) return;
+  const range = selection.getRangeAt(0);
+  const parts: string[] = [];
+  for (const span of view.querySelectorAll<HTMLElement>("[data-source-line]")) {
+    if (!range.intersectsNode(span)) continue;
+    const line = sources.get(span)!;
+    const node = span.firstChild;
+    // Display substitutions for spaces and tabs each occupy one UTF-16 code unit.
+    const start = range.startContainer === node ? range.startOffset : 0;
+    const end = range.endContainer === node ? range.endOffset : line.text.length;
+    const crossesEnd = range.comparePoint(span, span.childNodes.length) === 0;
+    parts.push(line.text.slice(start, end), crossesEnd ? line.ending : "");
+  }
+  event.preventDefault();
+  event.clipboardData.setData("text/plain", parts.join(""));
+}

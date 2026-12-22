@@ -1,5 +1,6 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { mountAssistant } from "./assistant";
+import { mountContentComparison } from "./contentComparison";
 import { mountGlobalNotification } from "./notifications";
 import { mountNotificationMessages } from "./notifications/messages";
 import { mountPet } from "./pet";
@@ -21,6 +22,8 @@ if (route === "settings") {
   mountSettings(root);
 } else if (route === "assistant") {
   mountAssistant(root);
+} else if (route === "content-comparison") {
+  void mountContentComparison(root).catch(console.error);
 } else if (route === "remember") {
   mountRemember(root);
 } else if (route === "screenshot") {

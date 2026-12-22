@@ -1,5 +1,6 @@
 use crate::{
     assistant,
+    content_comparison,
     countdown::{desktop as countdown, TaskView},
     notifications::message_window,
     pet,
@@ -155,13 +156,17 @@ fn build_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, String> {
         builder = builder.item(&submenu);
     }
 
+    let assistant_menu = SubmenuBuilder::new(app, "AI 对话")
+        .text("open_assistant", "打开 AI 对话")
+        .text("open_remember", "回忆")
+        .build()
+        .map_err(|error| error.to_string())?;
     builder = builder
         .separator()
         .text("open_messages", "消息")
         .text("region_screenshot", "区域截图")
-        .text("open_assistant", "AI 对话")
-        .separator()
-        .text("open_remember", "回忆")
+        .text("open_content_comparison", "内容对比")
+        .item(&assistant_menu)
         .separator()
         .text("open_settings", "设置")
         .text("quit", "退出");
@@ -336,6 +341,17 @@ pub(crate) fn handle_menu_event(app: &AppHandle, event_id: &str) {
         }
         "open_assistant" => {
             let _ = assistant::desktop::open_window(app.clone());
+        }
+        "open_content_comparison" => {
+            if let Err(error) = content_comparison::desktop::open(app) {
+                let _ = crate::notifications::dispatch(
+                    app,
+                    crate::notifications::Source::Menu,
+                    Some("无法打开内容对比".into()),
+                    error,
+                    crate::notifications::Tone::Error,
+                );
+            }
         }
         "open_remember" => {
             let _ = remember::open_remember_window(app.clone());

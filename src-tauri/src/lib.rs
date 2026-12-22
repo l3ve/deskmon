@@ -1,5 +1,6 @@
 mod app_preferences;
 mod assistant;
+mod content_comparison;
 mod countdown;
 mod menus;
 mod model;
@@ -32,6 +33,7 @@ pub fn run() {
         .manage(pet::PetDesktop::default())
         .manage(notifications::Desktop::default())
         .manage(menus::Menus::default())
+        .manage(content_comparison::desktop::Drops::default())
         .setup(|app| {
             let preferences = PreferencesState::load(app.handle());
             let (trace_enabled, screenshot_shortcut, document_collection_enabled) = preferences
@@ -73,8 +75,11 @@ pub fn run() {
             screenshot::desktop::handle_window_event(window, event);
             assistant::desktop::handle_window_event(window, event);
             notifications::message_window::handle_window_event(window, event);
+            content_comparison::desktop::handle_window_event(window, event);
         })
         .invoke_handler(tauri::generate_handler![
+            content_comparison::desktop::content_comparison_compare,
+            content_comparison::desktop::content_comparison_import,
             assistant::desktop::assistant_snapshot,
             assistant::desktop::assistant_set_presentation,
             assistant::desktop::assistant_complete_presentation_handoff,
