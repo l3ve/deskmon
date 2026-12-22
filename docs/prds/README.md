@@ -29,8 +29,8 @@
 | [026](026-ai-tool-history-references.md) | AI 对话工具历史引用与回读 | 后端已实现，模拟模型集成测试与真实 DeepSeek 验收通过 | 补充 018，长工具消息按会话归档并按 ID 回读 |
 | [027](027-screenshot-attachment-to-conversation.md) | 截图标注编辑与添加到对话 | 已实现 | 补充 008 和 015，支持移动、单独删除标注及将截图添加到当前草稿 |
 | [028](028-ai-conversation-persistence-and-archive.md) | AI 对话持久化与归档 | 已实现 | 补充 018 的压缩提交条件，更新 015、026 的存储生命周期和归档回读规则 |
-| [029](029-ai-assistant-memory-writing.md) | 个性记忆的定义与写入 | 自动写入和四类正文已接入 | 定义四类可编辑正文、跨轮证据、独立复核以及新增、修改、合并和冲突处理 |
-| [030](030-memory-skill.md) | 内置 Memory Skill | 加载与本机覆盖已实现 | 定义 Inner Skill 与功能 Skill，补充 029 的提取规则加载和本机维护 |
+| [029](029-ai-assistant-memory-writing.md) | 个性记忆的定义与写入 | 已实现 | 定义四类可编辑正文、自动写入、独立复核、冲突处理及划选保存 |
+| [030](030-memory-skill.md) | 内置 Memory Skill | 已实现，定性规则在本机验证 | 定义 Inner Skill 与功能 Skill、提取规则加载与本机维护、已入库记忆整理及划选保存 |
 
 ## 历史方案与被覆盖部分
 

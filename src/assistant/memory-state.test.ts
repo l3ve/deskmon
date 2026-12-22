@@ -1,12 +1,16 @@
 // @vitest-environment jsdom
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseMarkdown } from "./markdown/parser";
+import { renderReply } from "./markdown/render";
 import { AssistantMemory } from "./memory";
+import { MemorySelection } from "./memory-selection";
 import { memoryTypes, validMemorySelection, type MemorySections } from "./memory-state";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 afterEach(() => {
+  window.getSelection()?.removeAllRanges();
   document.body.replaceChildren();
   vi.resetAllMocks();
 });
@@ -36,6 +40,44 @@ function editSection(memory: AssistantMemory, name: string, text: string): HTMLF
 }
 
 describe("assistant memory documents", () => {
+  it("saves only the selection from a completed markdown reply and links to its category", async () => {
+    const memory = mountMemory();
+    const messages = document.createElement("section");
+    const article = document.createElement("article");
+    const body = document.createElement("div");
+    body.className = "assistant-message-text";
+    const text = "先备份，**再更新。**";
+    renderReply(body, text, parseMarkdown(text), { openLink: vi.fn(), copyCode: vi.fn() });
+    article.append(body);
+    messages.append(article);
+    const message = { role: "assistant" as const, replyId: 10, completed: false, text };
+    const selection = new MemorySelection(messages, () => ({ scopeId: 2, messages: [message] }),
+      (node, feedback) => memory.renderFeedback(node, feedback));
+    document.body.append(selection.button, selection.feedback, messages);
+    const range = document.createRange();
+    const marked = body.querySelector("strong")!.firstChild!;
+    range.setStart(marked, 0);
+    range.setEnd(marked, 4);
+    window.getSelection()!.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+    expect(selection.button.hidden).toBe(true);
+
+    message.completed = true;
+    document.dispatchEvent(new Event("selectionchange"));
+    expect(selection.button.hidden).toBe(false);
+    const saved = { text: "再更新。", memoryType: "常用做法" };
+    vi.mocked(invoke).mockResolvedValueOnce({ saved: [saved] });
+    selection.button.click();
+    expect(invoke).toHaveBeenCalledWith("assistant_memory_save_selection", {
+      scopeId: 2, messageIndex: 0, start: 4, end: 8, rendered: { replyId: 10, text: "再更新。" },
+    });
+    await vi.waitFor(() => expect(selection.feedback.textContent).toContain("已记住"));
+    vi.mocked(invoke).mockResolvedValueOnce(snapshot(1, "", ""));
+    selection.feedback.querySelector("button")!.click();
+    await vi.waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe("编辑常用做法"));
+    expect(selection.button.hidden).toBe(true);
+  });
+
   it("shows the application result when an explicit memory request did not save", () => {
     const memory = mountMemory();
     const feedback = document.createElement("div");

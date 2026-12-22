@@ -2,6 +2,7 @@ use super::{
     organize::{Organizer, Outcome, Trigger},
     policy,
     turn::{Capture, Feedback, Staged},
+    writing::selection,
     Action, ApplyResult, Draft, Evidence, MemoryType, OrganizationPreview, SavedEntry, ScopeTarget,
     SectionSnapshot, Snapshot, Source, Store, ORGANIZATION_PROMPT,
 };
@@ -71,6 +72,21 @@ struct SelectionJob<'a> {
     runtime: &'a Runtime,
     key: String,
     cancel: CancellationToken,
+}
+
+impl<'a> SelectionJob<'a> {
+    fn start(runtime: &'a Runtime, manual: &mut ManualState, key: String) -> Result<Self, String> {
+        if manual.running.contains_key(&key) {
+            return Err("正在总结这段选区".into());
+        }
+        let cancel = CancellationToken::new();
+        manual.running.insert(key.clone(), cancel.clone());
+        Ok(Self {
+            runtime,
+            key,
+            cancel,
+        })
+    }
 }
 
 impl Drop for SelectionJob<'_> {
@@ -306,6 +322,72 @@ pub(crate) fn assistant_memory_finish_organization(
 }
 
 #[tauri::command]
+pub(crate) async fn assistant_memory_save_selection(
+    window: WebviewWindow,
+    scope_id: u64,
+    message_index: usize,
+    start: usize,
+    end: usize,
+    rendered: Option<RenderedMemorySelection>,
+) -> Result<Feedback, String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle();
+    let (role, selected) = with_state(app, |session| {
+        session
+            .memory_selection(scope_id, message_index, start, end, rendered.as_ref())
+            .map(|(role, selected)| (role.to_owned(), selected))
+    })??;
+    if policy::contains_credential(&selected) {
+        return Err("选区包含疑似凭据，请缩小选区".into());
+    }
+    let runtime = Runtime::get(app);
+    let job = {
+        let mut manual = runtime.manual.lock().map_err(|_| "手动记忆暂不可用")?;
+        SelectionJob::start(
+            runtime,
+            &mut manual,
+            selection_key(scope_id, message_index, start, end),
+        )?
+    };
+    if with_state(app, |session| session.scope_id() != scope_id)? {
+        return Err("选中的对话内容已失效，请重新选取".into());
+    }
+    let store = runtime.store(app)?;
+    let snapshot = store.snapshot()?;
+    let client = model_preferences(app)?.chat_model()?;
+    let api_key = read_required_key(app, client.provider()).await?;
+    let changes =
+        selection::extract(&client, &api_key, &selected, &role, &snapshot, &job.cancel).await;
+    with_state(app, |session| {
+        session.memory_selection(scope_id, message_index, start, end, rendered.as_ref())?;
+        let _manual = runtime.manual.lock().map_err(|_| "手动记忆暂不可用")?;
+        if job.cancel.is_cancelled() {
+            return Ok(Feedback {
+                notice: Some("已取消总结。".into()),
+                ..Feedback::default()
+            });
+        }
+        let changes = changes?;
+        let result = store.apply_writes(
+            changes,
+            runtime.evidence(
+                Source::Manual,
+                &format!("selected:{:032x}", rand::random::<u128>()),
+            ),
+            snapshot.revision,
+        )?;
+        Ok(Feedback {
+            notice: result
+                .saved
+                .is_empty()
+                .then(|| "选区没有新增可保存的记忆。".into()),
+            saved: result.saved,
+            ..Feedback::default()
+        })
+    })?
+}
+
+#[tauri::command]
 pub(crate) async fn assistant_memory_summarize(
     window: WebviewWindow,
     scope_id: u64,
@@ -318,16 +400,17 @@ pub(crate) async fn assistant_memory_summarize(
     let app = window.app_handle();
     let (selected, recent) = with_state(app, |session| {
         Ok::<_, String>((
-            session.memory_selection(scope_id, message_index, start, end, rendered.as_ref())?,
+            session
+                .memory_selection(scope_id, message_index, start, end, rendered.as_ref())?
+                .1,
             session.recent_memory_context(message_index.saturating_add(1)),
         ))
     })??;
     let runtime = Runtime::get(app);
     let store = runtime.store(app)?;
-    let key = selection_key(scope_id, message_index, start, end);
-    let cancel = CancellationToken::new();
-    {
+    let job = {
         let mut manual = runtime.manual.lock().map_err(|_| "手动记忆暂不可用")?;
+        let key = selection_key(scope_id, message_index, start, end);
         if let Some((_, result)) = manual.completed.iter().find(|(id, _)| id == &key) {
             let mut result = result.clone();
             result.saved = store.refresh_saved(&result.saved)?;
@@ -336,15 +419,7 @@ pub(crate) async fn assistant_memory_summarize(
                 .retain(|pending| manual.pending.contains_key(&pending.id));
             return Ok(result);
         }
-        if manual.running.contains_key(&key) {
-            return Err("正在总结这段选区".into());
-        }
-        manual.running.insert(key.clone(), cancel.clone());
-    }
-    let job = SelectionJob {
-        runtime,
-        key,
-        cancel,
+        SelectionJob::start(runtime, &mut manual, key)?
     };
     if with_state(app, |session| session.scope_id() != scope_id)? {
         return Err("选中的对话内容已失效，请重新选取".into());
@@ -467,7 +542,6 @@ pub(crate) async fn assistant_memory_summarize(
             );
         }
         Runtime::remember_result(&mut manual, job.key.clone(), result.clone());
-        manual.running.remove(&job.key);
         Ok(result)
     })?
 }

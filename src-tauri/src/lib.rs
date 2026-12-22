@@ -99,6 +99,7 @@ pub fn run() {
             assistant::memory::desktop::assistant_memory_organize,
             assistant::memory::desktop::assistant_memory_finish_organization,
             assistant::memory::desktop::assistant_memory_summarize,
+            assistant::memory::desktop::assistant_memory_save_selection,
             assistant::memory::desktop::assistant_memory_cancel_summarize,
             assistant::memory::desktop::assistant_memory_resolve,
             assistant::skills::desktop::assistant_list_skills,

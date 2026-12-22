@@ -59,10 +59,14 @@ pub(crate) fn history_prompt_with_ids(
         if header == SECTION_MEMORY_HEADER {
             for entry in candidates {
                 let before = text.len();
-                append_if_fits(&mut text, &json!({
+                let mut line = json!({
                     "candidateId": entry.id, "memoryType": entry.memory_type, "text": entry.text,
                     "source": entry.source, "updatedAt": memory_timestamp(entry.updated_at),
-                }).to_string(), budget);
+                });
+                if !entry.fact_quotes.is_empty() {
+                    line["factQuotes"] = json!(entry.fact_quotes);
+                }
+                append_if_fits(&mut text, &line.to_string(), budget);
                 if text.len() != before {
                     visible.insert(entry.id);
                 }

@@ -104,7 +104,7 @@ impl StageError {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(in crate::assistant) struct Feedback {
+pub(crate) struct Feedback {
     pub(in crate::assistant) saved: Vec<SavedEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::assistant) error: Option<String>,

@@ -124,6 +124,8 @@ pub(crate) struct CandidateView {
     pub(crate) source: Source,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) memory_type: Option<MemoryType>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) fact_quotes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

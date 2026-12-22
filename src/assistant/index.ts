@@ -20,6 +20,7 @@ import { renderDocumentCitations } from "./document-collection";
 import { action, element } from "./dom";
 import { attachmentIds, prepareDraft, sameDraft, type DraftPart } from "./draft";
 import { AssistantMemory, MEMORY_ORGANIZATION_EVENT } from "./memory";
+import { MemorySelection } from "./memory-selection";
 import { MarkdownReplies } from "./markdown";
 import { listSkills, SKILLS_CHANGED_EVENT } from "./skills";
 import { renderWebSearches } from "./web-search";
@@ -79,6 +80,11 @@ class AssistantController {
     if (!this.revealTarget() && followingReply) this.scrollToReply();
   });
   private readonly memory = new AssistantMemory();
+  private readonly memorySelection = new MemorySelection(
+    this.messages,
+    () => this.snapshot,
+    (node, feedback) => this.memory.renderFeedback(node, feedback),
+  );
   private readonly archives = new ConversationArchives();
   private readonly approval = new ApprovalView(response => this.resolveApproval(response));
   private readonly conflict = element("section", "assistant-approval");
@@ -119,8 +125,10 @@ class AssistantController {
     mark.setAttribute("aria-hidden", "true");
     title.append(mark, element("h1", "", "AI 对话"));
     const headerActions = element("div", "assistant-actions");
-    headerActions.append(this.memory.openButton, this.archives.button, this.reset);
+    headerActions.append(this.memorySelection.button, this.memory.openButton, this.archives.button, this.reset);
     header.append(title, headerActions);
+    const headerGroup = element("div", "");
+    headerGroup.append(header, this.memorySelection.feedback);
 
     this.keyPrompt.append(this.keyCopy, this.openSettings);
     this.error.setAttribute("role", "alert");
@@ -154,7 +162,7 @@ class AssistantController {
     composerHints.append(this.contextStatus, this.inputHint, this.attachmentStatus);
     composerBar.append(composerHints, composerActions);
     this.composer.append(this.error, this.editor.root, composerBar);
-    shell.append(header, workspace, this.composer);
+    shell.append(headerGroup, workspace, this.composer);
     root.append(shell, this.memory.dialog, this.archives.dialog);
 
     this.composer.addEventListener("submit", (event) => {
@@ -304,6 +312,7 @@ class AssistantController {
     const scopeChanged = previous && previous.scopeId !== snapshot.scopeId;
     this.snapshot = snapshot;
     if (scopeChanged) {
+      this.memorySelection.reset();
       this.markdown.clear();
       this.messages.replaceChildren();
       this.attachments = [];

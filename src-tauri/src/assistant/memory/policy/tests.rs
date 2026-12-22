@@ -236,6 +236,7 @@ fn candidate(id: u64, content: &str, confidence: u8, available: bool) -> Candida
         updated_at: 1_796_269_200_000,
         source: Source::Auto,
         memory_type: None,
+        fact_quotes: Vec::new(),
     }
 }
 

@@ -73,7 +73,7 @@ it.each([["拒绝", "deny"], ["允许本次", "once"]])(
     await vi.waitFor(() => expect(approval.querySelector("h2")?.textContent).toBe("网页搜索授权"));
     expect(approval.textContent).toContain(query);
     expect(approval.textContent).toContain("DeepSeek");
-    expect(root.querySelector('[role="status"]')?.textContent).toBe("等待网页搜索授权…");
+    expect(root.querySelector('.assistant-reply-status[role="status"]')?.textContent).toBe("等待网页搜索授权…");
     const buttons = [...approval.querySelectorAll("button")];
     expect(buttons.map(button => button.textContent)).toEqual(["拒绝", "允许本次"]);
 
