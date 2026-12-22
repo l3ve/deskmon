@@ -82,7 +82,7 @@
 - `docs/prds/025-global-notifications.md`：全局通知的路由、独立置顶浮窗、主显示器五个位置、队列与投递确认的规格。
 - `docs/prds/028-ai-conversation-persistence-and-archive.md`：对话恢复、压缩原文归档、回读授权与结束后清理的需求入口。
 - `docs/prds/031-content-comparison.md`：内容对比首版规格，定义菜单栏独立窗口、单侧文本导入、本地按行比较与空白图例。
-- `src-tauri/src/content_comparison/` 定义文本边界、行对齐和 Finder 导入；`src/contentComparison/` 管编辑、确认、差异呈现与原文复制。
+- `src-tauri/src/content_comparison/` 定义文本边界、行对齐、Finder 导入和字符级差异；`src/contentComparison/` 管编辑、确认、差异选中和原文复制。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
 - `docs/prds/README.md`: PRD 状态与覆盖关系索引；判断当前需求时先读这里。
 - `.ai/logs/`: 按日期保存工程日志；历史日志保持原貌。
@@ -246,6 +246,7 @@
 - 共用输入框开始组字时隐藏占位文字；若取消组字，空草稿即使内容无变化也要恢复提示。组字期间的文字由输入法维护。
 - macOS 紧凑面板用 AppKit 桌面逻辑点计算窗口、工作区和命中区域。偏好设置或「找回桌宠」改变窗口位置后，用原生内容区的新锚点重新布局。Wry 的 Finder 拖放坐标与 DOM 边界同为逻辑点，命中检测直接比较。
 - Tauri 的独立 WebviewWindow 在 Rust 侧以 `WindowEvent::DragDrop` 投递 Finder 拖放。内容对比只暴露本次拖放的单次读取编号，前端按 DOM 边界选择接收侧。
+- 内容对比先按行对齐，再按 Unicode 字素簇比较。Rust 提供有序差异和 UTF-16 偏移，界面共用这份结果做高亮、计数与跳转。密集行按可见区域展开高亮，复制按选区映射回原文。
 - 附件发送前读取失败若移除了未发送条目，同一会话更新同步清理草稿引用与选区。已发送的失效条目仍可在草稿中显示。
 - 桌宠与完整对话共用授权卡片。提交决定时核对当前对话界面、界面版本和仍待处理的请求；桌宠状态点可回到桌宠授权卡片。
 - PRD 023 确定两种对话都收起时，待处理请求用桌宠状态点和可定位到卡片的 macOS 系统通知提示。桌宠对话可见时，倒计时到点在输入条旁提示，截图仍可框选对话画面。

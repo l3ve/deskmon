@@ -18,6 +18,7 @@ beforeEach(() => {
 afterEach(() => {
   window.dispatchEvent(new Event("pagehide"));
   document.body.replaceChildren();
+  vi.unstubAllGlobals();
 });
 
 function input(editor: HTMLTextAreaElement, value: string) {
@@ -32,11 +33,18 @@ function click(root: HTMLElement, label: string) {
 }
 
 it("compares the edited texts, shows the whitespace legend, and restores both drafts", async () => {
-  vi.mocked(invoke).mockResolvedValueOnce({ rows: [{
-    left: { number: 1, text: "a", ending: "\n", missingFinalNewline: false },
-    right: { number: 1, text: "\ta ", ending: "", missingFinalNewline: true },
-    changed: true,
-  }] });
+  vi.mocked(invoke).mockResolvedValueOnce({
+    rows: [{
+      left: { number: 1, text: "a", ending: "\n", missingFinalNewline: false },
+      right: { number: 1, text: "\ta ", ending: "", missingFinalNewline: true },
+      changed: true,
+    }],
+    differences: [
+      { kind: "text", row: 0, left: [0, 0], right: [0, 1] },
+      { kind: "text", row: 0, left: [1, 1], right: [2, 3] },
+      { kind: "finalNewline", row: 0, side: "right" },
+    ],
+  });
   const root = document.createElement("main");
   document.body.append(root);
   await mountContentComparison(root);
@@ -61,6 +69,9 @@ it("compares the edited texts, shows the whitespace legend, and restores both dr
   Object.defineProperty(copy, "clipboardData", { value: { setData } });
   line.dispatchEvent(copy);
   expect(setData).toHaveBeenCalledWith("text/plain", "\ta ");
+  click(root, "下一处");
+  click(root, "下一处");
+  expect(root.querySelector(".is-current-difference")?.textContent).toBe("文件末尾无换行");
   click(root, "返回编辑");
   expect(left.value).toBe("a\n");
   expect(right.value).toBe("\ta ");
@@ -123,15 +134,107 @@ it("keeps newer edits, reports the affected side, and ignores drops in results",
   input(left, "新草稿\n共同文本\n末尾");
   input(right, "共同文本\n");
   const common = { text: "共同文本", ending: "\n", missingFinalNewline: false };
-  vi.mocked(invoke).mockResolvedValueOnce({ rows: [
-    { left: { number: 1, text: "新草稿", ending: "\n", missingFinalNewline: false }, right: null, changed: true },
-    { left: { number: 2, ...common }, right: { number: 1, ...common }, changed: false },
-    { left: { number: 3, text: "末尾", ending: "", missingFinalNewline: true }, right: null, changed: true },
-  ] });
+  vi.mocked(invoke).mockResolvedValueOnce({
+    rows: [
+      { left: { number: 1, text: "新草稿", ending: "\n", missingFinalNewline: false }, right: null, changed: true },
+      { left: { number: 2, ...common }, right: { number: 1, ...common }, changed: false },
+      { left: { number: 3, text: "末尾", ending: "", missingFinalNewline: true }, right: null, changed: true },
+    ],
+    differences: [
+      { kind: "lines", start: 0, end: 1 },
+      { kind: "lines", start: 2, end: 3 },
+      { kind: "finalNewline", row: 2, side: "left" },
+    ],
+  });
   click(root, "对比");
-  await vi.waitFor(() => expect(root.querySelector(".comparison-summary")?.textContent).toBe("第 1 处，共 2 处差异"));
+  await vi.waitFor(() => expect(root.querySelector(".comparison-summary")?.textContent).toBe("第 1 处，共 3 处差异"));
   click(root, "下一处");
-  expect(root.querySelector(".comparison-summary")?.textContent).toBe("第 2 处，共 2 处差异");
+  expect(root.querySelector(".comparison-summary")?.textContent).toBe("第 2 处，共 3 处差异");
   dropInto(root, 2, 40);
   expect(invoke).not.toHaveBeenCalledWith("content_comparison_import", { id: 2 });
+});
+
+it("selects successive character changes on the same line and copies across the highlights", async () => {
+  const root = document.createElement("main");
+  document.body.append(root);
+  await mountContentComparison(root);
+  const [left, right] = root.querySelectorAll("textarea");
+  const leftText = "timeout=500, retries=2";
+  const rightText = "timeout=800, retries=4";
+  input(left, leftText);
+  input(right, rightText);
+  vi.mocked(invoke).mockResolvedValueOnce({
+    rows: [{
+      left: { number: 1, text: leftText, ending: "", missingFinalNewline: false },
+      right: { number: 1, text: rightText, ending: "", missingFinalNewline: false },
+      changed: true,
+    }],
+    differences: [
+      { kind: "text", row: 0, left: [8, 9], right: [8, 9] },
+      { kind: "text", row: 0, left: [21, 22], right: [21, 22] },
+    ],
+  });
+  click(root, "对比");
+  const selected = () => Array.from(root.querySelectorAll(".is-current-difference"), part => part.textContent);
+  const summary = () => root.querySelector(".comparison-summary")?.textContent;
+  await vi.waitFor(() => expect(selected()).toEqual(["5", "8"]));
+  expect(summary()).toBe("第 1 处，共 2 处差异");
+  expect(Array.from(root.querySelectorAll(".comparison-fragment"), part => part.textContent)).toEqual(["5", "2", "8", "4"]);
+
+  const rightPane = root.querySelector<HTMLElement>("[data-right]")!;
+  const target = rightPane.querySelectorAll<HTMLElement>(".comparison-fragment")[1];
+  Object.defineProperty(rightPane, "clientWidth", { value: 200 });
+  rightPane.getBoundingClientRect = () => new DOMRect(0, 0, 200, 100);
+  target.getBoundingClientRect = () => new DOMRect(260, 0, 12, 20);
+  click(root, "下一处");
+  expect(selected()).toEqual(["2", "4"]);
+  expect(summary()).toBe("第 2 处，共 2 处差异");
+  expect(rightPane.scrollLeft).toBeGreaterThan(0);
+  click(root, "上一处");
+  expect(selected()).toEqual(["5", "8"]);
+
+  const line = rightPane.querySelector("[data-source-line]")!;
+  const range = document.createRange();
+  range.setStart(line.firstChild!, 4);
+  range.setEnd(target.firstChild!, 1);
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(range);
+  const setData = vi.fn();
+  const copy = new Event("copy", { bubbles: true, cancelable: true });
+  Object.defineProperty(copy, "clipboardData", { value: { setData } });
+  line.dispatchEvent(copy);
+  expect(setData).toHaveBeenCalledWith("text/plain", rightText.slice(4));
+});
+
+it("navigates into an offscreen group of densely packed changes without rendering every highlight", async () => {
+  vi.stubGlobal("IntersectionObserver", class {
+    observe() {}
+    disconnect() {}
+  });
+  const root = document.createElement("main");
+  await mountContentComparison(root);
+  const [left, right] = root.querySelectorAll("textarea");
+  const leftText = "aX".repeat(260);
+  const rightText = "aY".repeat(260);
+  input(left, leftText);
+  input(right, rightText);
+  vi.mocked(invoke).mockResolvedValueOnce({
+    rows: [{
+      left: { number: 1, text: leftText, ending: "", missingFinalNewline: false },
+      right: { number: 1, text: rightText, ending: "", missingFinalNewline: false },
+      changed: true,
+    }],
+    differences: Array.from({ length: 260 }, (_, index) => ({
+      kind: "text", row: 0, left: [index * 2 + 1, index * 2 + 2], right: [index * 2 + 1, index * 2 + 2],
+    })),
+  });
+  click(root, "对比");
+  await vi.waitFor(() => expect(root.querySelector(".comparison-summary")?.textContent).toBe("第 1 处，共 260 处差异"));
+  expect(root.querySelectorAll(".comparison-fragment").length).toBeLessThan(520);
+  const next = root.querySelector<HTMLButtonElement>("[data-next]")!;
+  for (let index = 1; index < 220; index += 1) next.click();
+  expect(root.querySelector(".comparison-summary")?.textContent).toBe("第 220 处，共 260 处差异");
+  expect(Array.from(root.querySelectorAll(".is-current-difference"), part => part.textContent)).toEqual(["X", "Y"]);
+  expect(root.querySelectorAll(".comparison-fragment").length).toBeLessThan(520);
+  expect(root.querySelector("[data-right] [data-source-line]")?.textContent).toBe(rightText);
 });

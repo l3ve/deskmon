@@ -1,4 +1,81 @@
-use super::{compare, import::read_text, MAX_BYTES, MAX_LINES};
+use super::{
+    compare,
+    differences::{Difference, Side},
+    import::read_text,
+    MAX_BYTES, MAX_LINES,
+};
+
+#[test]
+fn reports_each_replacement_on_the_same_line_as_a_separate_difference() {
+    let result = compare("timeout=500, retries=2", "timeout=800, retries=4").unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.differences,
+        [
+            Difference::Text {
+                row: 0,
+                left: [8, 9],
+                right: [8, 9]
+            },
+            Difference::Text {
+                row: 0,
+                left: [21, 22],
+                right: [21, 22]
+            },
+        ]
+    );
+}
+
+#[test]
+fn keeps_compound_characters_whole_and_counts_tabs_and_final_newlines_separately() {
+    let result = compare("猫🙂 a\u{301} 👩🏽‍💻\t\n", "狗🙂 a\u{308} 👨🏻‍💻").unwrap();
+    assert_eq!(
+        result.differences,
+        [
+            Difference::Text {
+                row: 0,
+                left: [0, 1],
+                right: [0, 1]
+            },
+            Difference::Text {
+                row: 0,
+                left: [4, 6],
+                right: [4, 6]
+            },
+            Difference::Text {
+                row: 0,
+                left: [7, 15],
+                right: [7, 14]
+            },
+            Difference::FinalNewline {
+                row: 0,
+                side: Side::Right
+            },
+        ]
+    );
+}
+
+#[test]
+fn counts_contiguous_unpaired_lines_as_one_difference() {
+    let result = compare("prefix\nline 1\nline 2\nsuffix\n", "prefix\nsuffix\n").unwrap();
+    assert_eq!(result.differences, [Difference::Lines { start: 1, end: 3 }]);
+}
+
+#[test]
+fn retains_every_difference_in_a_dense_line_at_the_byte_limit() {
+    let count = MAX_BYTES / 2;
+    let result = compare(&"aX".repeat(count), &"aY".repeat(count)).unwrap();
+    assert_eq!(result.differences.len(), count);
+    let last = [MAX_BYTES - 1, MAX_BYTES];
+    assert_eq!(
+        result.differences.last(),
+        Some(&Difference::Text {
+            row: 0,
+            left: last,
+            right: last
+        })
+    );
+}
 
 #[test]
 fn compares_whitespace_and_aligns_original_line_numbers() {

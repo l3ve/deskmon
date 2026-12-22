@@ -2,6 +2,7 @@ use imara_diff::{Algorithm, Diff, InternedInput};
 use serde::Serialize;
 
 pub(crate) mod desktop;
+mod differences;
 mod import;
 
 #[cfg(test)]
@@ -14,6 +15,7 @@ const TOO_MANY_BYTES: &str = "最多支持 1 MiB 的 UTF-8 文本";
 #[derive(Debug, Serialize)]
 pub(super) struct Comparison {
     rows: Vec<Row>,
+    differences: Vec<differences::Difference>,
 }
 
 #[derive(Debug, Serialize)]
@@ -92,7 +94,8 @@ pub(super) fn compare(left: &str, right: &str) -> Result<Comparison, CompareErro
         append_rows(&mut rows, &left[left_range], &right[right_range], true);
     }
     append_rows(&mut rows, &left[left_start..], &right[right_start..], false);
-    Ok(Comparison { rows })
+    let differences = differences::collect(&rows);
+    Ok(Comparison { rows, differences })
 }
 
 fn lines(source: &str) -> Vec<Line> {

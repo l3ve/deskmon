@@ -1,7 +1,15 @@
+import { InlineHighlights, type HighlightPart, type TextRange } from "./inlineHighlights";
+
 export type Side = "left" | "right";
 type Line = { number: number; text: string; ending: string; missingFinalNewline: boolean };
 type Row = { left: Line | null; right: Line | null; changed: boolean };
-export type Comparison = { rows: Row[] };
+type TextDifference = { kind: "text"; row: number; left: TextRange; right: TextRange };
+type Difference = TextDifference
+  | { kind: "lines"; start: number; end: number }
+  | { kind: "finalNewline"; row: number; side: Side };
+export type Comparison = { rows: Row[]; differences: Difference[] };
+const sides = ["left", "right"] as const;
+const DEFER_HIGHLIGHTS_AFTER = 10_000;
 
 export class ComparisonResult {
   private readonly left: HTMLElement;
@@ -11,7 +19,9 @@ export class ComparisonResult {
   private readonly status: HTMLElement;
   private readonly back: HTMLButtonElement;
   private sources = new WeakMap<HTMLElement, Line>();
-  private differences: HTMLElement[] = [];
+  private differences: Difference[] = [];
+  private rows: Record<Side, HTMLElement[]> = { left: [], right: [] };
+  private readonly highlights: Record<Side, InlineHighlights>;
   private current = -1;
 
   constructor(private readonly view: HTMLElement, labels: Readonly<Record<Side, string>>, back: () => void) {
@@ -38,6 +48,7 @@ export class ComparisonResult {
       </footer>`;
     this.left = view.querySelector<HTMLElement>("[data-left]")!;
     this.right = view.querySelector<HTMLElement>("[data-right]")!;
+    this.highlights = { left: new InlineHighlights(this.left), right: new InlineHighlights(this.right) };
     this.back = view.querySelector<HTMLButtonElement>("[data-back]")!;
     this.previous = view.querySelector<HTMLButtonElement>("[data-prev]")!;
     this.next = view.querySelector<HTMLButtonElement>("[data-next]")!;
@@ -50,17 +61,30 @@ export class ComparisonResult {
     this.view.addEventListener("copy", event => copySelection(event, this.view, this.sources));
   }
 
-  async render({ rows }: Comparison, current: () => boolean): Promise<boolean> {
+  async render({ rows, differences }: Comparison, current: () => boolean): Promise<boolean> {
     this.clear();
-    const left = document.createDocumentFragment();
-    const right = document.createDocumentFragment();
+    this.differences = differences;
+    const columns = { left: document.createDocumentFragment(), right: document.createDocumentFragment() };
+    const deferHighlights = differences.length > DEFER_HIGHLIGHTS_AFTER;
+    let next = 0;
     for (let index = 0; index < rows.length; index += 1) {
       const row = rows[index];
       const eofNote = Boolean(row.left?.missingFinalNewline || row.right?.missingFinalNewline);
-      const leftRow = renderLine(row.left, "left", row.changed, eofNote, this.sources);
-      if (row.changed && !rows[index - 1]?.changed) this.differences.push(leftRow);
-      left.append(leftRow);
-      right.append(renderLine(row.right, "right", row.changed, eofNote, this.sources));
+      const parts: Record<Side, HighlightPart[]> = { left: [], right: [] };
+      while (next < differences.length) {
+        const difference = differences[next];
+        const firstRow = difference.kind === "lines" ? difference.start : difference.row;
+        if (firstRow > index) break;
+        if (difference.kind === "text") {
+          for (const side of sides) parts[side].push({ id: next, range: difference[side] });
+        }
+        next += 1;
+      }
+      for (const side of sides) {
+        const element = renderLine(row[side], side, row.changed, eofNote, parts[side], this.sources, this.highlights[side], deferHighlights);
+        this.rows[side].push(element);
+        columns[side].append(element);
+      }
       if (index % 600 === 599) {
         await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
         if (!current()) {
@@ -69,8 +93,8 @@ export class ComparisonResult {
         }
       }
     }
-    this.left.append(left);
-    this.right.append(right);
+    this.left.append(columns.left);
+    this.right.append(columns.right);
     return true;
   }
 
@@ -88,6 +112,8 @@ export class ComparisonResult {
     this.left.replaceChildren();
     this.right.replaceChildren();
     this.sources = new WeakMap();
+    this.rows = { left: [], right: [] };
+    for (const side of sides) this.highlights[side].clear();
     this.current = -1;
     this.differences = [];
   }
@@ -101,12 +127,47 @@ export class ComparisonResult {
   }
 
   private jump(index: number) {
-    const row = this.differences[index];
-    if (!row) return;
+    const difference = this.differences[index];
+    if (!difference) return;
+    const previous = this.differences[this.current];
+    if (previous && previous.kind !== "text") this.selectBlock(previous, false);
+    if (difference.kind !== "text") this.selectBlock(difference, true);
     this.current = index;
-    this.left.scrollTop = row.offsetTop;
-    this.right.scrollTop = this.left.scrollTop;
+    for (const side of sides) this.highlights[side].select(difference.kind === "text" ? index : undefined);
+    const rowIndex = difference.kind === "lines" ? difference.start : difference.row;
+    const row = this.rows.left[rowIndex];
+    if (row.offsetTop < this.left.scrollTop || row.offsetTop + row.offsetHeight > this.left.scrollTop + this.left.clientHeight) {
+      this.left.scrollTop = row.offsetTop;
+      this.right.scrollTop = this.left.scrollTop;
+    }
+    for (const side of sides) {
+      const pane = side === "left" ? this.left : this.right;
+      if (difference.kind === "lines") pane.scrollLeft = 0;
+      else revealHorizontally(pane, this.target(difference, index, side));
+    }
     this.updateNavigation();
+  }
+
+  private selectBlock(difference: Exclude<Difference, TextDifference>, active: boolean) {
+    for (const side of sides) {
+      if (difference.kind === "lines") {
+        for (let row = difference.start; row < difference.end; row += 1) {
+          const element = this.rows[side][row];
+          if (!element.classList.contains("is-placeholder")) element.classList.toggle("is-current-difference", active);
+        }
+      } else {
+        this.newlineNote(difference, side)?.classList.toggle("is-current-difference", active);
+      }
+    }
+  }
+
+  private target(difference: Exclude<Difference, { kind: "lines" }>, index: number, side: Side) {
+    if (difference.kind === "text") return this.highlights[side].target(index);
+    return this.newlineNote(difference, side);
+  }
+
+  private newlineNote(difference: Extract<Difference, { kind: "finalNewline" }>, side: Side) {
+    return difference.side === side ? this.rows[side][difference.row].querySelector<HTMLElement>(".comparison-eof") : null;
   }
 }
 
@@ -114,7 +175,25 @@ function synchronize(source: HTMLElement, target: HTMLElement) {
   if (target.scrollTop !== source.scrollTop) target.scrollTop = source.scrollTop;
 }
 
-function renderLine(line: Line | null, side: Side, changed: boolean, eofNote: boolean, sources: WeakMap<HTMLElement, Line>): HTMLElement {
+function revealHorizontally(pane: HTMLElement, target: HTMLElement | null | undefined) {
+  if (!target) return;
+  const position = target.getBoundingClientRect();
+  const paneLeft = pane.getBoundingClientRect().left + pane.clientLeft;
+  if (position.left < paneLeft || position.right > paneLeft + pane.clientWidth) {
+    pane.scrollLeft += position.left - paneLeft - 16;
+  }
+}
+
+function renderLine(
+  line: Line | null,
+  side: Side,
+  changed: boolean,
+  eofNote: boolean,
+  parts: HighlightPart[],
+  sources: WeakMap<HTMLElement, Line>,
+  highlights: InlineHighlights,
+  deferHighlights: boolean,
+): HTMLElement {
   const row = document.createElement("div");
   row.className = "comparison-row";
   if (eofNote) row.classList.add("has-eof-note");
@@ -131,7 +210,8 @@ function renderLine(line: Line | null, side: Side, changed: boolean, eofNote: bo
   const text = document.createElement("span");
   text.dataset.sourceLine = "";
   text.className = "comparison-line";
-  text.append(document.createTextNode(changed ? line.text.replace(/ /g, "·").replace(/\t/g, "⇥") : line.text));
+  const displayed = changed ? line.text.replace(/ /g, "·").replace(/\t/g, "⇥") : line.text;
+  highlights.append(text, displayed, parts, deferHighlights);
   sources.set(text, line);
   row.append(number, marker, text);
   if (line.missingFinalNewline) {
@@ -151,14 +231,20 @@ function copySelection(event: ClipboardEvent, view: HTMLElement, sources: WeakMa
   for (const span of view.querySelectorAll<HTMLElement>("[data-source-line]")) {
     if (!range.intersectsNode(span)) continue;
     const line = sources.get(span)!;
-    const node = span.firstChild;
-    // Display substitutions for spaces and tabs each occupy one UTF-16 code unit.
-    const start = range.startContainer === node ? range.startOffset : 0;
-    const end = range.endContainer === node ? range.endOffset : line.text.length;
+    const start = span.contains(range.startContainer) ? textOffset(span, range.startContainer, range.startOffset) : 0;
+    const end = span.contains(range.endContainer) ? textOffset(span, range.endContainer, range.endOffset) : line.text.length;
     const crossesEnd = range.comparePoint(span, span.childNodes.length) === 0;
     parts.push(line.text.slice(start, end), crossesEnd ? line.ending : "");
   }
   if (!parts.length) return;
   event.preventDefault();
   event.clipboardData.setData("text/plain", parts.join(""));
+}
+
+function textOffset(line: HTMLElement, node: Node, offset: number): number {
+  // Display substitutions preserve UTF-16 length, even across multiple highlight spans.
+  const prefix = line.ownerDocument.createRange();
+  prefix.selectNodeContents(line);
+  prefix.setEnd(node, offset);
+  return prefix.toString().length;
 }

@@ -177,11 +177,50 @@
   white-space: pre;
 }
 
-.comparison-row.is-left { background: #fae6e9; }
-.comparison-row.is-right { background: #e4f3e8; }
-.comparison-row.is-left .comparison-marker { color: #973e50; }
-.comparison-row.is-right .comparison-marker { color: #286642; }
+.comparison-row.is-left {
+  --difference-ink: #973e50;
+  --difference-fragment: #f1c4cc;
+  --difference-current: #eda3b2;
+  background: #fae6e9;
+}
+
+.comparison-row.is-right {
+  --difference-ink: #286642;
+  --difference-fragment: #bde3cb;
+  --difference-current: #9dd4b2;
+  background: #e4f3e8;
+}
+
+.comparison-row .comparison-marker { color: var(--difference-ink); }
 .comparison-row.is-placeholder { background: #f2eff4; }
+
+.comparison-fragment {
+  background: var(--difference-fragment);
+  border-radius: 2px;
+}
+
+.comparison-fragment.is-anchor {
+  display: inline-block;
+  position: relative;
+  width: 0;
+  height: 1em;
+  vertical-align: -.12em;
+}
+
+.comparison-fragment.is-anchor.is-current-difference::after {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2px;
+  background: var(--difference-ink);
+  content: "";
+}
+
+.comparison-fragment.is-current-difference,
+.comparison-row.is-current-difference,
+.comparison-eof.is-current-difference {
+  background: var(--difference-current);
+  box-shadow: inset 0 0 0 1.5px var(--difference-ink);
+}
 
 .comparison-row.has-eof-note {
   min-height: 48px;

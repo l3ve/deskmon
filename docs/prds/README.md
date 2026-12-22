@@ -31,7 +31,7 @@
 | [028](028-ai-conversation-persistence-and-archive.md) | AI 对话持久化与归档 | 已实现 | 补充 018 的压缩提交条件，更新 015、026 的存储生命周期和归档回读规则 |
 | [029](029-ai-assistant-memory-writing.md) | 个性记忆的定义与写入 | 已实现 | 定义四类可编辑正文、自动写入、独立复核、冲突处理及划选保存 |
 | [030](030-memory-skill.md) | 内置 Memory Skill | 已实现，定性规则在本机验证 | 定义 Inner Skill 与功能 Skill、提取规则加载与本机维护、已入库记忆整理及划选保存 |
-| [031](031-content-comparison.md) | 内容对比 | 已实现，macOS 开发实例验收通过 | 定义独立窗口、文本导入、并排按行对比与空白图例 |
+| [031](031-content-comparison.md) | 内容对比 | 已实现，macOS 开发实例验收通过 | 定义文本导入、并排行对齐、字符级高亮与逐处导航 |
 
 ## 历史方案与被覆盖部分
 

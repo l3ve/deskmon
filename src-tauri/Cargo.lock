@@ -1036,6 +1036,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tokio-util",
+ "unicode-segmentation",
  "zip",
 ]
 
