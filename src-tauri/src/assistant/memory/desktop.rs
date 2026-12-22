@@ -1,4 +1,5 @@
 use super::{
+    organize::{Organizer, Outcome, Trigger},
     policy,
     turn::{Capture, Feedback, Staged},
     Action, ApplyResult, Draft, Evidence, MemoryType, OrganizationPreview, SavedEntry, ScopeTarget,
@@ -18,18 +19,21 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{Mutex, OnceLock},
 };
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tokio::sync::OwnedRwLockReadGuard;
 use tokio_util::sync::CancellationToken;
 
 const MANUAL_TOPIC_BUDGET: usize = 3_000;
 const MANUAL_RESULT_LIMIT: usize = 32;
 const PENDING_LIMIT: usize = 96;
+const ORGANIZATION_EVENT: &str = "deskmon-assistant-memory-organization";
 
 #[derive(Default)]
 pub(crate) struct Runtime {
     store: OnceLock<Result<Store, String>>,
     instance: OnceLock<u128>,
     manual: Mutex<ManualState>,
+    organizer: Organizer,
 }
 
 #[derive(Default)]
@@ -156,11 +160,65 @@ pub(in crate::assistant) fn commit_turn(app: &AppHandle, id: u64, staged: Staged
 }
 
 #[tauri::command]
-pub(crate) fn assistant_memory_sections(window: WebviewWindow) -> Result<SectionSnapshot, String> {
+pub(crate) fn assistant_memory_sections(window: WebviewWindow) -> Result<MemoryPage, String> {
     require_window(&window, WINDOW)?;
-    Runtime::get(window.app_handle())
-        .store(window.app_handle())?
-        .sections()
+    let app = window.app_handle();
+    let runtime = Runtime::get(app);
+    Ok(MemoryPage {
+        snapshot: runtime.store(app)?.sections()?,
+        organizing: runtime.organizer.is_running(),
+    })
+}
+
+#[derive(Serialize)]
+pub(crate) struct MemoryPage {
+    #[serde(flatten)]
+    snapshot: SectionSnapshot,
+    organizing: bool,
+}
+
+pub(in crate::assistant) async fn protect_reply(app: &AppHandle) -> OwnedRwLockReadGuard<()> {
+    Runtime::get(app).organizer.protect_reply().await
+}
+
+pub(in crate::assistant) fn organize_after_conversation(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = organize_sections(&app, Trigger::ConversationEnded).await {
+            eprintln!("无法自动整理个性记忆：{error}");
+        }
+    });
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_memory_organize_sections(
+    window: WebviewWindow,
+) -> Result<Outcome, String> {
+    require_window(&window, WINDOW)?;
+    organize_sections(window.app_handle(), Trigger::Manual).await
+}
+
+async fn organize_sections(app: &AppHandle, trigger: Trigger) -> Result<Outcome, String> {
+    let runtime = Runtime::get(app);
+    let result = runtime
+        .organizer
+        .run(
+            runtime.store(app)?,
+            trigger,
+            async {
+                let client = model_preferences(app)?.chat_model()?;
+                let key = read_required_key(app, client.provider()).await?;
+                Ok((client, key))
+            },
+            || {
+                let _ = app.emit_to(WINDOW, ORGANIZATION_EVENT, ());
+            },
+        )
+        .await;
+    if !matches!(&result, Ok(Outcome::Busy)) {
+        let _ = app.emit_to(WINDOW, ORGANIZATION_EVENT, ());
+    }
+    result
 }
 
 #[tauri::command]

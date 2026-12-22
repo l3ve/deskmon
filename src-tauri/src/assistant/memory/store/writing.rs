@@ -1,11 +1,13 @@
 use super::{
-    bounded, folded, ApplyResult, Candidate, Database, Evidence, Receipt, Source, Store, Topic,
-    AUTO_WEIGHT, MAX_BATCH_ENTRIES, MAX_EVIDENCE_KEY_BYTES, MAX_TERM, MAX_TEXT,
+    bounded, folded, write_database, ApplyResult, Candidate, Database, Evidence, Receipt, Source,
+    Store, Topic, AUTO_WEIGHT, MAX_BATCH_ENTRIES, MAX_EVIDENCE_KEY_BYTES, MAX_TERM, MAX_TEXT,
 };
 use crate::assistant::memory::{
+    organize::{OrganizationInput, OriginalEntry, Trigger},
     writing::{replacement_preserves_context, Change, EntryContent},
     MemoryType, Section, SectionSnapshot,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_SECTION_BYTES: usize = 64 * 1024;
@@ -21,13 +23,7 @@ impl Store {
         expected_text: &str,
         text: &str,
     ) -> Result<SectionSnapshot, String> {
-        if text.len() > MAX_SECTION_BYTES
-            || text
-                .chars()
-                .any(|ch| ch.is_control() && !ch.is_whitespace())
-        {
-            return Err("记忆正文过长或包含无效字符".into());
-        }
+        validate_section(text)?;
         let mut state = self.lock()?;
         let current = state.database.section_text(memory_type);
         if current != expected_text {
@@ -35,10 +31,68 @@ impl Store {
         }
         if current != text {
             let mut next = state.database.clone();
-            next.replace_section(memory_type, text);
+            next.replace_section(memory_type, text, Source::Edited, true);
             self.commit(&mut state, next)?;
         }
         Ok(state.database.sections())
+    }
+
+    pub(in crate::assistant::memory) fn organization_input(
+        &self,
+        trigger: Trigger,
+    ) -> Result<Option<OrganizationInput>, String> {
+        let state = self.lock()?;
+        let database = &state.database;
+        if trigger == Trigger::ConversationEnded
+            && database.organized_sections.as_ref() == Some(&database.section_digest())
+        {
+            return Ok(None);
+        }
+        let entries: Vec<_> = database
+            .topics
+            .iter()
+            .flat_map(|topic| &topic.candidates)
+            .filter(|entry| entry.weight > 0.0)
+            .filter_map(|entry| {
+                Some(OriginalEntry {
+                    id: entry.id,
+                    memory_type: entry.memory_type?,
+                    text: entry.text.clone(),
+                })
+            })
+            .collect();
+        Ok((!entries.is_empty()).then_some(OrganizationInput {
+            revision: database.revision,
+            entries,
+        }))
+    }
+
+    pub(in crate::assistant::memory) fn commit_organized_sections(
+        &self,
+        revision: u64,
+        sections: [Section; 4],
+    ) -> Result<bool, String> {
+        for section in &sections {
+            validate_section(&section.text)?;
+        }
+        let mut state = self.lock()?;
+        state.database.check_revision(revision)?;
+        let mut next = state.database.clone();
+        let mut changed = false;
+        for section in sections {
+            if next.section_text(section.memory_type) != section.text {
+                next.replace_section(section.memory_type, &section.text, Source::Auto, false);
+                changed = true;
+            }
+        }
+        next.organized_sections = Some(next.section_digest());
+        if changed {
+            self.commit(&mut state, next)?;
+        } else if next.organized_sections != state.database.organized_sections {
+            write_database(&self.path, &next)?;
+            state.database.organized_sections = next.organized_sections;
+        }
+        Ok(changed)
     }
 
     pub(in crate::assistant) fn apply_writes(
@@ -150,13 +204,31 @@ impl Database {
         text
     }
 
-    fn replace_section(&mut self, memory_type: MemoryType, text: &str) {
+    fn section_digest(&self) -> String {
+        let mut digest = Sha256::new();
+        for memory_type in MemoryType::ALL {
+            let text = self.section_text(memory_type);
+            digest.update((text.len() as u64).to_le_bytes());
+            digest.update(text);
+        }
+        format!("{:x}", digest.finalize())
+    }
+
+    fn replace_section(
+        &mut self,
+        memory_type: MemoryType,
+        text: &str,
+        source: Source,
+        include_paused: bool,
+    ) {
         let mut previous = HashMap::<String, VecDeque<Candidate>>::new();
         self.topics.retain_mut(|topic| {
             let old_count = topic.candidates.len();
             let mut kept = Vec::with_capacity(old_count);
             for candidate in std::mem::take(&mut topic.candidates) {
-                if candidate.memory_type == Some(memory_type) {
+                if candidate.memory_type == Some(memory_type)
+                    && (include_paused || candidate.weight > 0.0)
+                {
                     previous
                         .entry(candidate.text.clone())
                         .or_default()
@@ -191,7 +263,7 @@ impl Database {
                 .get_mut(content)
                 .and_then(VecDeque::pop_front)
                 .unwrap_or_else(|| {
-                    self.new_typed_candidate(content.to_owned(), memory_type, Source::Edited)
+                    self.new_typed_candidate(content.to_owned(), memory_type, source)
                 });
             candidate.section_prefix = Some(text[preceding_end..start].to_owned());
             candidate.weight = AUTO_WEIGHT;
@@ -361,6 +433,17 @@ impl Database {
         }
         Ok(modified)
     }
+}
+
+fn validate_section(text: &str) -> Result<(), String> {
+    if text.len() > MAX_SECTION_BYTES
+        || text
+            .chars()
+            .any(|ch| ch.is_control() && !ch.is_whitespace())
+    {
+        return Err("记忆正文过长或包含无效字符".into());
+    }
+    Ok(())
 }
 
 fn section_fragments(text: &str) -> impl Iterator<Item = &str> {

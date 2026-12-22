@@ -9,7 +9,10 @@ export interface MemorySection {
 export interface MemorySections {
   revision: number;
   sections: MemorySection[];
+  organizing?: boolean;
 }
+
+export type MemoryOrganizationOutcome = "applied" | "unchanged" | "busy";
 
 export interface MemoryFeedback {
   saved: { text: string; memoryType?: MemoryType }[];

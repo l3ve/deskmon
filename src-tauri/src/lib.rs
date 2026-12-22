@@ -92,6 +92,7 @@ pub fn run() {
             assistant::document_collection::desktop::document_collection_open_citation,
             assistant::desktop::assistant_copy_reply_code,
             assistant::memory::desktop::assistant_memory_sections,
+            assistant::memory::desktop::assistant_memory_organize_sections,
             assistant::memory::desktop::assistant_memory_replace_section,
             assistant::memory::desktop::assistant_memory_snapshot,
             assistant::memory::desktop::assistant_memory_mutate,

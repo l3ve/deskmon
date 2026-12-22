@@ -55,6 +55,8 @@ struct Database {
     candidate_redirects: BTreeMap<u64, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     section_trailing: BTreeMap<MemoryType, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    organized_sections: Option<String>,
 }
 
 impl Default for Database {
@@ -70,6 +72,7 @@ impl Default for Database {
             manual_claims: BTreeMap::new(),
             candidate_redirects: BTreeMap::new(),
             section_trailing: BTreeMap::new(),
+            organized_sections: None,
         }
     }
 }

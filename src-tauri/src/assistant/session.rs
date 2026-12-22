@@ -745,8 +745,9 @@ impl Session {
         &mut self,
         document_collection_enabled: bool,
         now: i64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.persist()?;
+        let archived_conversation = self.store.is_some() && self.started.is_some();
         let next = if let Some(store) = &self.store {
             let mut ended = self.saved();
             ended.draft = SharedDraft::default();
@@ -766,7 +767,7 @@ impl Session {
         };
         self.reset_chat(document_collection_enabled);
         self.last_saved = next;
-        Ok(())
+        Ok(archived_conversation)
     }
 
     pub(super) fn reset_chat(&mut self, document_collection_enabled: bool) {

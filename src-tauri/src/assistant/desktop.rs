@@ -866,15 +866,19 @@ pub(crate) async fn assistant_reset(
         return Ok(());
     }
     let collection_default = document_collection::desktop::enabled_by_default(app)?;
-    update(app, |state| {
+    let archived = update(app, |state| {
         state.require_presentation(Presentation::Full)?;
         if state.presentation_revision() != epoch {
             return Err("对话已切换，请重试".into());
         }
-        state.start_new_chat(collection_default, super::persistence::now())?;
+        let archived = state.start_new_chat(collection_default, super::persistence::now())?;
         memory::clear_pending(app);
-        Ok(())
-    })
+        Ok(archived)
+    })?;
+    if archived {
+        memory::organize_after_conversation(app);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1284,6 +1288,7 @@ async fn send_reserved_draft(
             .map_or(0, |window| window.image_tokens),
     );
     let has_attachments = !items.is_empty();
+    let memory_reply = memory::protect_reply(app).await;
     let (skills, memory) = prepare_additions(
         app,
         &client,
@@ -1330,7 +1335,11 @@ async fn send_reserved_draft(
         }
         Ok(context)
     })?;
-    tauri::async_runtime::spawn(run_reply(app.clone(), context, client, loaded.text_edits));
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        run_reply(app, context, client, loaded.text_edits).await;
+        drop(memory_reply);
+    });
     Ok(None)
 }
 

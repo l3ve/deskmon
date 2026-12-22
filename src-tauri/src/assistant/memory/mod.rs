@@ -1,4 +1,5 @@
 pub(crate) mod desktop;
+pub(in crate::assistant) mod organize;
 pub(crate) mod policy;
 mod store;
 pub(in crate::assistant) mod turn;

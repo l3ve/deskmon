@@ -99,6 +99,50 @@ describe("assistant memory documents", () => {
     expect(form.hidden).toBe(true);
     expect(memory.dialog.textContent).toContain("住在宁波。");
   });
+
+  it("only starts organization after every section leaves edit mode", async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(snapshot(1, "住在杭州。", "住在杭州。"))
+      .mockResolvedValueOnce("applied")
+      .mockResolvedValueOnce(snapshot(2, "用户常住杭州。", ""));
+    const memory = mountMemory();
+    memory.openButton.click();
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("住在杭州。"));
+    const organize = [...memory.dialog.querySelectorAll("button")]
+      .find(button => button.textContent === "整理记忆")!;
+    expect(organize.disabled).toBe(false);
+
+    const background = editSection(memory, "个人背景", "住在杭州。");
+    const preference = editSection(memory, "偏好与习惯", "住在杭州。");
+    expect(organize.disabled).toBe(true);
+    organize.click();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    background.querySelector<HTMLButtonElement>("button[type='button']")!.click();
+    expect(organize.disabled).toBe(true);
+    preference.querySelector<HTMLButtonElement>("button[type='button']")!.click();
+    expect(organize.disabled).toBe(false);
+
+    organize.click();
+    expect(organize.disabled).toBe(true);
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("用户常住杭州。"));
+    expect(memory.dialog.textContent).toContain("整理完成");
+    expect(invoke).toHaveBeenNthCalledWith(2, "assistant_memory_organize_sections");
+  });
+
+  it("keeps an open draft when background organization refreshes the saved sections", async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(snapshot(1, "住在杭州。", ""))
+      .mockResolvedValueOnce(snapshot(2, "用户常住杭州。", "提交说明用中文。"));
+    const memory = mountMemory();
+    memory.openButton.click();
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("住在杭州。"));
+    const form = editSection(memory, "个人背景", "住在宁波。");
+    memory.organizationChanged();
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("提交说明用中文。"));
+    expect(form.hidden).toBe(false);
+    expect(form.querySelector("textarea")!.value).toBe("住在宁波。");
+    expect([...memory.dialog.querySelectorAll("button")].find(button => button.textContent === "整理记忆")!.disabled).toBe(true);
+  });
 });
 
 describe("assistant memory selection", () => {

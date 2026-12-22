@@ -19,7 +19,7 @@ import {
 import { renderDocumentCitations } from "./document-collection";
 import { action, element } from "./dom";
 import { attachmentIds, prepareDraft, sameDraft, type DraftPart } from "./draft";
-import { AssistantMemory } from "./memory";
+import { AssistantMemory, MEMORY_ORGANIZATION_EVENT } from "./memory";
 import { MarkdownReplies } from "./markdown";
 import { listSkills, SKILLS_CHANGED_EVENT } from "./skills";
 import { renderWebSearches } from "./web-search";
@@ -188,6 +188,7 @@ class AssistantController {
         }),
         listen(SKILLS_CHANGED_EVENT, () => void this.refreshSkills()),
         listen(DOCUMENT_COLLECTION_CHANGED, () => void this.refreshDocumentCollection()),
+        listen(MEMORY_ORGANIZATION_EVENT, () => this.memory.organizationChanged()),
         getCurrentWebview().onDragDropEvent(({ payload }) => {
           this.composer.classList.toggle("is-dropping", payload.type === "enter" || payload.type === "over");
           if (payload.type === "drop") this.dropAttachments(payload.paths);
