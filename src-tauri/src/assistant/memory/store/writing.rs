@@ -3,7 +3,7 @@ use super::{
     Store, Topic, AUTO_WEIGHT, MAX_BATCH_ENTRIES, MAX_EVIDENCE_KEY_BYTES, MAX_TERM, MAX_TEXT,
 };
 use crate::assistant::memory::{
-    organize::{OrganizationInput, OriginalEntry, Trigger},
+    organize::{OrganizationInput, OriginalEntry},
     writing::{replacement_preserves_context, Change, EntryContent},
     MemoryType, Section, SectionSnapshot,
 };
@@ -39,12 +39,11 @@ impl Store {
 
     pub(in crate::assistant::memory) fn organization_input(
         &self,
-        trigger: Trigger,
+        pending_only: bool,
     ) -> Result<Option<OrganizationInput>, String> {
         let state = self.lock()?;
         let database = &state.database;
-        if trigger == Trigger::ConversationEnded
-            && database.organized_sections.as_ref() == Some(&database.section_digest())
+        if pending_only && database.organized_sections.as_ref() == Some(&database.section_digest())
         {
             return Ok(None);
         }

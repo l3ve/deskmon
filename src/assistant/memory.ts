@@ -125,6 +125,7 @@ export class AssistantMemory {
   private readonly editors = new Map<MemoryType, MemoryEditor>();
   private revision = -1;
   private request = 0;
+  private focusOnLoad?: MemoryType;
   private organizing = false;
   private manualOrganization = false;
 
@@ -156,7 +157,7 @@ export class AssistantMemory {
   }
 
   organizationChanged(): void {
-    if (this.dialog.open) void this.load(undefined, false);
+    if (this.dialog.open) void this.load(false);
   }
 
   renderFeedback(node: HTMLElement, feedback?: MemoryFeedback | null): void {
@@ -182,11 +183,15 @@ export class AssistantMemory {
   }
 
   private async open(memoryType?: MemoryType): Promise<void> {
-    if (!this.dialog.open) this.dialog.showModal();
-    await this.load(memoryType);
+    if (!this.dialog.open) {
+      this.focusOnLoad = undefined;
+      this.dialog.showModal();
+    }
+    if (memoryType) this.focusOnLoad = memoryType;
+    await this.load();
   }
 
-  private async load(memoryType?: MemoryType, showStatus = true): Promise<void> {
+  private async load(showStatus = true): Promise<void> {
     const request = ++this.request;
     if (showStatus) this.status.textContent = "";
     this.refresh.hidden = true;
@@ -194,7 +199,8 @@ export class AssistantMemory {
       const snapshot = await invoke<MemorySections>("assistant_memory_sections");
       if (request !== this.request) return;
       this.accept(snapshot);
-      if (memoryType && this.dialog.open) this.editors.get(memoryType)?.focus();
+      if (this.focusOnLoad && this.dialog.open) this.editors.get(this.focusOnLoad)?.focus();
+      this.focusOnLoad = undefined;
     } catch (error) {
       if (request !== this.request) return;
       if (showStatus) this.status.textContent = `读取记忆失败。${String(error)}`;
@@ -203,10 +209,11 @@ export class AssistantMemory {
   }
 
   private accept(snapshot: MemorySections): void {
-    if (snapshot.revision < this.revision) return;
-    this.revision = snapshot.revision;
     this.organizing = snapshot.organizing ?? this.organizing;
-    for (const section of snapshot.sections) this.editors.get(section.memoryType)?.show(section.text);
+    if (snapshot.revision >= this.revision) {
+      this.revision = snapshot.revision;
+      for (const section of snapshot.sections) this.editors.get(section.memoryType)?.show(section.text);
+    }
     this.updateOrganizationControl();
   }
 
@@ -224,7 +231,7 @@ export class AssistantMemory {
     this.updateOrganizationControl();
     try {
       const outcome = await invoke<MemoryOrganizationOutcome>("assistant_memory_organize_sections");
-      if (outcome !== "unchanged") await this.load(undefined, false);
+      if (outcome !== "unchanged") await this.load(false);
       this.status.textContent = {
         applied: "整理完成。",
         unchanged: "记忆无需调整。",

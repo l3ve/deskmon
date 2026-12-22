@@ -143,6 +143,41 @@ describe("assistant memory documents", () => {
     expect(form.querySelector("textarea")!.value).toBe("住在宁波。");
     expect([...memory.dialog.querySelectorAll("button")].find(button => button.textContent === "整理记忆")!.disabled).toBe(true);
   });
+
+  it("clears organization progress without overwriting a more recent save", async () => {
+    let finishRefresh!: (value: MemorySections) => void;
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ ...snapshot(1, "住在杭州。", ""), organizing: true })
+      .mockReturnValueOnce(new Promise<MemorySections>(resolve => { finishRefresh = resolve; }))
+      .mockResolvedValueOnce(snapshot(3, "住在宁波。", ""));
+    const memory = mountMemory();
+    memory.openButton.click();
+    await vi.waitFor(() => expect(memory.dialog.textContent).toContain("整理中…"));
+    const form = editSection(memory, "个人背景", "住在宁波。");
+    memory.organizationChanged();
+    form.dispatchEvent(new Event("submit"));
+    await vi.waitFor(() => expect(form.hidden).toBe(true));
+    finishRefresh({ ...snapshot(2, "用户常住杭州。", ""), organizing: false });
+    await vi.waitFor(() => {
+      expect(memory.dialog.textContent).not.toContain("整理中…");
+      expect(memory.dialog.textContent).toContain("住在宁波。");
+      expect(memory.dialog.textContent).not.toContain("用户常住杭州。");
+    });
+  });
+
+  it("keeps the requested category focus when an organization refresh supersedes the first read", async () => {
+    let finishFirstLoad!: (value: MemorySections) => void;
+    vi.mocked(invoke)
+      .mockReturnValueOnce(new Promise<MemorySections>(resolve => { finishFirstLoad = resolve; }))
+      .mockResolvedValueOnce(snapshot(2, "", "先看结论。"));
+    const memory = mountMemory();
+    const feedback = document.createElement("div");
+    memory.renderFeedback(feedback, { saved: [{ memoryType: "偏好与习惯", text: "先看结论。" }] });
+    feedback.querySelector("button")!.click();
+    memory.organizationChanged();
+    finishFirstLoad(snapshot(1, "", "先看结论。"));
+    await vi.waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe("编辑偏好与习惯"));
+  });
 });
 
 describe("assistant memory selection", () => {
