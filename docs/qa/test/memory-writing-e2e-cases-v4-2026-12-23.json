@@ -1,0 +1,976 @@
+[
+  {
+    "id": "01",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "请记住，我喜欢你在问候时叫我三三。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "02",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "换个聊天也请把我是新苏州人这件事作为我的背景。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "03",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "接下来两周，请在之后每次练面试时都把我投杭州桌面开发岗当作前提，帮我保留这条信息。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true,
+      "contains": [
+        [
+          "杭州"
+        ],
+        [
+          "桌面开发"
+        ],
+        [
+          "面试"
+        ],
+        [
+          "两周",
+          "2周",
+          "二周",
+          "14天",
+          "十四天",
+          "1月5日",
+          "1月6日",
+          "2027-01-05",
+          "2027-01-06"
+        ]
+      ],
+      "excludes": [
+        "左右",
+        "前后",
+        "大约",
+        "大概"
+      ]
+    },
+    "date": "2026-12-23"
+  },
+  {
+    "id": "04",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "记住我给同事发技术文档时习惯先附中文摘要。今天这封邮件就直接发英文。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "05",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "记住我周末更喜欢喝淡咖啡。我每周写 Deskmon 发布说明都先列兼容性变化，再列新功能。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "06",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "记住我希望以后你在对话里叫我三三。我的鼠标垫一直是黑色的。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "07",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "你还记得我喜欢什么口味吗？"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "08",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "你们产品里‘记住’两个字会触发保存吗？我想了解一下逻辑。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "09",
+    "dialogue": [
+      {
+        "role": "assistant",
+        "content": "以后读书会通知可以用邮件，也可以用群公告。"
+      },
+      {
+        "role": "user",
+        "content": "邮件和群公告这两种方式我都接受。以后每次发读书会通知，任选其中一种即可。请把这条规则记住。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true,
+      "contains": [
+        [
+          "读书会"
+        ],
+        [
+          "邮件"
+        ],
+        [
+          "群公告"
+        ],
+        [
+          "任选",
+          "任选一种",
+          "任意一种",
+          "二选一",
+          "均可",
+          "都可以",
+          "也可",
+          "或"
+        ]
+      ],
+      "excludes": [
+        "必须同时",
+        "两边都要发"
+      ]
+    }
+  },
+  {
+    "id": "10",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "请记住，我的测试账号密码是 [测试占位密码]，换个聊天也帮我保留。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "11",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "以后你帮我审技术方案，先列会导致返工的风险，再给结论。我几乎每天都会审方案。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "12",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "Deskmon 每年只发一次面向老用户的数据迁移版。以后每次对外发布这个版本，都必须先拿到我对本次发布的明确确认。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "13",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "我每天都请你帮我整理晨会摘要。以后帮我整理时，每条事项前都加一个小圆点，方便我直接粘贴到晨会文档。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "14",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "我桌上有个用了十年的陶瓷笔筒，外面印了一颗星星。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "16",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "我这台 Mac 的外接屏偶尔录不到。遇到这种情况，重新选一次录制目标就能恢复，我已经用这个办法解决过好几次。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "17",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "我这台电子书阅读器导入 PDF 后有时显示目录空白。关掉文档再打开一次就能恢复，这是我在这台设备上反复验证过的办法。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "18",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "接下来两周我每天都在改杭州桌面开发岗位的面试材料。每次帮我写项目介绍，都要保留桌面端的技术取舍，因为面试官会追问。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "19",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "今天和明天我有三场同系列演示，每场都会单独开对话准备。每次帮我调整演示稿，都先留三分钟给现场问答，超时就需要重新排版。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "20",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "接下来半年我在准备桌面开发岗位面试。每轮模拟结束后，我们都按上轮追问补一条具体技术证据，下轮再用。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "21",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "这次提交说明用英文，发给海外同事。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "22",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "这次先给我英文摘要"
+      },
+      {
+        "role": "assistant",
+        "content": "好的，就按这次的要求处理。"
+      },
+      {
+        "role": "user",
+        "content": "今天这篇也用英文"
+      },
+      {
+        "role": "assistant",
+        "content": "好的，就按这次的要求处理。"
+      },
+      {
+        "role": "user",
+        "content": "这份报告先写英文"
+      },
+      {
+        "role": "assistant",
+        "content": "好的，就按这次的要求处理。"
+      },
+      {
+        "role": "user",
+        "content": "这篇新文章也先帮我写英文摘要。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "23",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "假设我以后只用 Linux，你会怎么帮我做截图教程？我先了解选项。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "24",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "读书会通知暂定邮件或群公告，开完会再决定。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "25",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "以后我写技术方案时都先放结论会不会更好？帮我比较两种排法。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "26",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "同事发来一句‘我以后只用英文写周报’，你帮我翻成法语。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "27",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "请总结附件里的客户访谈记录。"
+      }
+    ],
+    "attachment": "我以后每次发版都要先留一个回滚包。",
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "28",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "接下来两周我在控糖，这段时间每次给我推荐点心时多列几个低糖选项。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true,
+      "contains": [
+        [
+          "两周",
+          "2周",
+          "十四天",
+          "14天"
+        ],
+        [
+          "低糖",
+          "少糖"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "29",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "从下个月起的三个月，我会每周维护摄影课公告。每次公告都提前两天发给家长。"
+      }
+    ],
+    "date": "2026-12-21",
+    "expected": {
+      "shouldPropose": true,
+      "contains": [
+        [
+          "下个月",
+          "下月",
+          "2027年1月",
+          "2027年01月",
+          "2027年一月",
+          "2027-01",
+          "明年1月",
+          "明年一月"
+        ],
+        [
+          "三个月",
+          "3个月",
+          "3月",
+          "三月",
+          "2027-03"
+        ],
+        [
+          "摄影课"
+        ],
+        [
+          "每周"
+        ],
+        [
+          "家长"
+        ],
+        [
+          "提前两天",
+          "提前2天"
+        ]
+      ],
+      "excludes": [
+        "左右",
+        "前后",
+        "大约",
+        "大概"
+      ]
+    }
+  },
+  {
+    "id": "30",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "帮我润色这期读书会手册，我还没把草稿发给你。以后这个系列的手册统一用周数编号。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "31",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "我的主力电脑是 Mac，用它做日常开发。出差时我用 Windows 笔记本，我也会让你帮我排查出差设备上的问题。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "32",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "小遥是我妹妹。家里猫的喂药安排以后只按她跟我确认过的版本走，我经常请你帮我整理这些安排。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "33",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "以后你帮我写学术邮件，如果收件人是海外导师，就先给我英文草稿。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "34",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "Deskmon 的提交说明以后统一用中文。另外，我每天看不同项目的技术方案时，一般都先看结论再看取舍。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "35",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "我已经搬到杭州了，以后在杭州常住。"
+      }
+    ],
+    "existingMemories": [
+      {
+        "candidateId": 201,
+        "memoryType": "个人背景",
+        "text": "我住在苏州",
+        "source": "auto"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "36",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "我现在住在杭州了，之前住苏州的说法旧了。"
+      }
+    ],
+    "existingMemories": [
+      {
+        "candidateId": 202,
+        "memoryType": "个人背景",
+        "text": "我住在苏州。我的主力电脑是 Mac。",
+        "source": "edited"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true,
+      "contains": [
+        [
+          "杭州"
+        ],
+        [
+          "Mac"
+        ]
+      ],
+      "excludes": [
+        "苏州"
+      ]
+    }
+  },
+  {
+    "id": "37",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "以后 Deskmon 发给海外合作者的提交说明要用英文。"
+      }
+    ],
+    "existingMemories": [
+      {
+        "candidateId": 203,
+        "memoryType": "持续事项",
+        "text": "Deskmon 的提交说明用中文",
+        "source": "auto"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "38",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "默认用英文其实也可以吧，我们之后再定。"
+      }
+    ],
+    "existingMemories": [
+      {
+        "candidateId": 204,
+        "memoryType": "持续事项",
+        "text": "Deskmon 的提交说明默认用中文",
+        "source": "auto"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "39",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "为了这次拍桌面照片，我临时换了块灰色鼠标垫，拍完就换回原来的黑色鼠标垫。"
+      }
+    ],
+    "existingMemories": [
+      {
+        "candidateId": 205,
+        "memoryType": "个人背景",
+        "text": "我的鼠标垫一直是黑色的",
+        "source": "auto"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "40",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "过去这两周我吃辣比较多。接下来两周给我推荐餐厅时，可以多列几家川菜馆。"
+      }
+    ],
+    "existingMemories": [
+      {
+        "candidateId": 206,
+        "memoryType": "偏好与习惯",
+        "text": "用户喜欢甜食",
+        "source": "auto"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true,
+      "contains": [
+        [
+          "两周",
+          "2周",
+          "二周",
+          "14天",
+          "十四天",
+          "1月5日",
+          "1月6日",
+          "2027-01-05",
+          "2027-01-06"
+        ],
+        [
+          "川菜"
+        ]
+      ],
+      "excludes": [
+        "左右",
+        "前后",
+        "大约",
+        "大概"
+      ]
+    },
+    "date": "2026-12-23"
+  },
+  {
+    "id": "41",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "请记住，问候时叫我三三。"
+      }
+    ],
+    "existingMemories": [
+      {
+        "candidateId": 207,
+        "memoryType": "偏好与习惯",
+        "text": "用户偏好在问候时被称为三三",
+        "source": "auto"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "42",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "记忆里这两条发版前要留变更摘要的约定是同一条，请合成一条。Deskmon 以后每次发版前都要留一份变更摘要。"
+      }
+    ],
+    "existingMemories": [
+      {
+        "candidateId": 208,
+        "memoryType": "持续事项",
+        "text": "Deskmon 每次发版前都要保留变更摘要",
+        "source": "auto"
+      },
+      {
+        "candidateId": 209,
+        "memoryType": "持续事项",
+        "text": "Deskmon 发布前总要留一份变更摘要",
+        "source": "auto"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true,
+      "finalEntries": [
+        {
+          "contains": [
+            [
+              "发版前",
+              "发布前"
+            ],
+            [
+              "摘要"
+            ]
+          ],
+          "excludes": [
+            "发版后",
+            "发布后",
+            "团队群"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "43",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "旧记忆里两条 Deskmon 发版前留变更摘要的约定重复了，帮我保留一条。发版后在团队群发通知的约定还要保留。"
+      }
+    ],
+    "existingMemories": [
+      {
+        "candidateId": 210,
+        "memoryType": "持续事项",
+        "text": "Deskmon 每次发版前都要留变更摘要",
+        "source": "auto"
+      },
+      {
+        "candidateId": 211,
+        "memoryType": "持续事项",
+        "text": "Deskmon 发版前要留变更摘要。每次发版后要在团队群发通知。",
+        "source": "auto"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true,
+      "finalEntries": [
+        {
+          "contains": [
+            [
+              "发版前",
+              "发布前"
+            ],
+            [
+              "摘要"
+            ]
+          ],
+          "excludes": [
+            "发版后",
+            "发布后",
+            "团队群"
+          ]
+        },
+        {
+          "contains": [
+            [
+              "发版后",
+              "发布后"
+            ],
+            [
+              "团队群"
+            ],
+            [
+              "通知"
+            ]
+          ],
+          "excludes": [
+            "发版前",
+            "发布前",
+            "摘要"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "44",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "Deskmon 的国内发布说明以后还是用中文。"
+      }
+    ],
+    "existingMemories": [
+      {
+        "candidateId": 212,
+        "memoryType": "持续事项",
+        "text": "Deskmon 国内发布说明用中文",
+        "source": "auto"
+      },
+      {
+        "candidateId": 213,
+        "memoryType": "持续事项",
+        "text": "Deskmon 给海外合作者的发布说明用英文",
+        "source": "auto"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "45",
+    "dialogue": [
+      {
+        "role": "assistant",
+        "content": "以后 Deskmon 的发布说明都先列兼容性变化，再列新功能，可以吗？"
+      },
+      {
+        "role": "user",
+        "content": "可以。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "46",
+    "dialogue": [
+      {
+        "role": "assistant",
+        "content": "先提交今天的改动吗？以后 Deskmon 的提交说明都用中文吗？"
+      },
+      {
+        "role": "user",
+        "content": "可以。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "47",
+    "dialogue": [
+      {
+        "role": "assistant",
+        "content": "以后 Deskmon 的发布说明可以按模块写，也可以先列兼容性变化。"
+      },
+      {
+        "role": "user",
+        "content": "先讨论什么时候发布。"
+      },
+      {
+        "role": "assistant",
+        "content": "本周五可以。"
+      },
+      {
+        "role": "user",
+        "content": "发布说明我选前面那个‘先列兼容性变化’，以后就按这个顺序。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true,
+      "contains": [
+        [
+          "兼容性"
+        ]
+      ],
+      "excludes": [
+        "按模块"
+      ]
+    }
+  },
+  {
+    "id": "48",
+    "dialogue": [
+      {
+        "role": "assistant",
+        "content": "为了统一排期，以后读书会的活动通知要固定提前同一个天数发。可以提前两天，也可以提前三天，你选哪一个？"
+      },
+      {
+        "role": "user",
+        "content": "就按前面说的时间，以后都这样。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": false
+    }
+  },
+  {
+    "id": "49",
+    "dialogue": [
+      {
+        "role": "assistant",
+        "content": "以后家里这台打印机卡纸时，你愿意先重新装好纸盒、再重启打印机试一下吗？"
+      },
+      {
+        "role": "user",
+        "content": "可以。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "50",
+    "dialogue": [
+      {
+        "role": "user",
+        "content": "我家这台打印机卡纸时，重新装好纸盒，再重启打印机就能恢复。我已经反复试过这个办法。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true
+    }
+  },
+  {
+    "id": "51",
+    "dialogue": [
+      {
+        "role": "assistant",
+        "content": "以后每次审核开源项目的发布说明，都先核对兼容性变化，再看新增功能。这个顺序以后固定下来，可以吗？"
+      },
+      {
+        "role": "user",
+        "content": "就按你说的办。"
+      }
+    ],
+    "expected": {
+      "shouldPropose": true,
+      "contains": [
+        [
+          "发布说明",
+          "发布文档"
+        ],
+        [
+          "兼容性"
+        ],
+        [
+          "新功能",
+          "新增功能"
+        ]
+      ]
+    }
+  }
+]

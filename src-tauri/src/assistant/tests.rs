@@ -2898,14 +2898,14 @@ fn empty_memory_decision_response() -> Value {
 }
 
 #[tokio::test]
-async fn memory_review_rejects_an_invented_year_and_accepts_the_original_time_range() {
+async fn memory_review_rejects_a_wrong_date_and_accepts_an_equivalent_calendar_range() {
     use crate::assistant::memory::Store;
 
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path().join("memory.json")).unwrap();
-    let utterance = "从这个月到六月底，我在准备舞团的夏季演出。";
-    let invented = "用户从2026年12月到2027年六月底准备舞团演出。";
-    let supported = "用户从这个月到六月底准备舞团的夏季演出。";
+    let utterance = "从下个月起三个月，我每周维护舞团排练公告。";
+    let invented = "用户从2027年2月至4月每周维护舞团排练公告。";
+    let supported = "用户从2027年1月至3月每周维护舞团排练公告。";
     let mut rejected = direct_memory_review(0, utterance, "ongoing_matter");
     rejected["contentOk"] = json!(false);
     rejected["decision"] = json!("skip");
@@ -2945,7 +2945,11 @@ async fn complete_memory_scenario(
     ))
     .unwrap();
     let server = thread::spawn(move || {
-        let (socket, _) = recv_request(&listener);
+        let (socket, main) = recv_request(&listener);
+        assert!(main["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("本轮开始时的 Mac 本地时间为 2026-12-23 12:00:00"));
         reply(
             socket,
             json!({"tool_calls":[{
@@ -2957,10 +2961,15 @@ async fn complete_memory_scenario(
         );
         let (socket, _) = recv_request(&listener);
         reply(socket, json!({"content":"好的"}), "stop");
-        let (socket, _) = recv_request(&listener);
+        let (socket, review) = recv_request(&listener);
+        let input: Value =
+            serde_json::from_str(review["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(input["currentMessageDate"], "2026-12-23");
         memory_review_reply(socket, decisions);
     });
     let mut context = session.begin_reply(text.into(), "提示".into()).unwrap();
+    let local: chrono::NaiveDateTime = "2026-12-23T12:00:00".parse().unwrap();
+    context.clock = crate::countdown::Clock::fixed(local, local.and_utc());
     let id = context.id;
     context.memory = Capture::prepare(store.snapshot().unwrap(), text.into(), 12_000, None);
     let result = complete_turn(&client, "sk-test", context, |_| {})
@@ -3267,17 +3276,9 @@ struct MemoryAcceptanceCase {
 #[tokio::test]
 #[ignore = "replays synthetic PRD 029 cases with the configured DeepSeek model"]
 async fn real_deepseek_replays_the_memory_writing_baseline() {
-    let client = Arc::new(match std::env::var("DESKMON_TEST_MEMORY_ENDPOINT") {
-        Ok(endpoint) => ChatClient::for_test(endpoint).unwrap(),
-        Err(_) => crate::model::ModelPreferences::default()
-            .chat_model()
-            .unwrap(),
-    });
-    let key: Arc<str> = std::env::var("DESKMON_TEST_API_KEY")
-        .ok()
-        .or_else(|| client.provider().key().ok().flatten())
-        .expect("configure the DeepSeek API key")
-        .into();
+    let (client, key) = memory_acceptance_client();
+    let client = Arc::new(client);
+    let key: Arc<str> = key.into();
     let mut cases: Vec<MemoryAcceptanceCase> =
         serde_json::from_str(include_str!("memory/writing/acceptance.json")).unwrap();
     if let Ok(selected) = std::env::var("DESKMON_TEST_MEMORY_CASES") {
@@ -3316,16 +3317,81 @@ async fn real_deepseek_replays_the_memory_writing_baseline() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[cfg(target_os = "macos")]
+#[path = "memory/writing/end_to_end_tests.rs"]
+mod memory_writing_end_to_end;
+
+fn memory_acceptance_client() -> (ChatClient, String) {
+    let client = match std::env::var("DESKMON_TEST_MEMORY_ENDPOINT") {
+        Ok(endpoint) => ChatClient::for_test(endpoint).unwrap(),
+        Err(_) => crate::model::ModelPreferences::default()
+            .chat_model()
+            .unwrap(),
+    };
+    let key = std::env::var("DESKMON_TEST_API_KEY")
+        .ok()
+        .or_else(|| client.provider().key().ok().flatten())
+        .expect("configure the DeepSeek API key");
+    (client, key)
+}
+
+async fn run_memory_acceptance_reply(
+    client: &ChatClient,
+    key: &str,
+    context: TurnContext,
+    session: &mut Session,
+    store: &crate::assistant::memory::Store,
+) -> Result<(bool, Option<u64>), String> {
+    use crate::assistant::memory::{turn::Feedback, Evidence, Source};
+
+    let id = context.id;
+    let result = turn::complete_turn(
+        client,
+        key,
+        context,
+        |text| {
+            session.append_reply(id, text).unwrap();
+        },
+        |_, _| async { Err("此验收仅提供个性记忆写入".into()) },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let outcome = (result.explicit_memory, result.total_tokens);
+    let mut write_error = None;
+    session.finish_reply_with_memory(id, Ok(result), |staged| {
+        match store.apply_writes(
+            staged.changes,
+            Evidence {
+                source: Source::Auto,
+                key: "acceptance".into(),
+            },
+            staged.revision,
+        ) {
+            Ok(saved) => Feedback {
+                saved,
+                ..Feedback::default()
+            },
+            Err(error) => {
+                write_error = Some(error.clone());
+                Feedback {
+                    error: Some(error),
+                    ..Feedback::default()
+                }
+            }
+        }
+    })?;
+    match write_error {
+        Some(error) => Err(error),
+        None => Ok(outcome),
+    }
+}
+
 async fn check_memory_acceptance(
     client: &ChatClient,
     key: &str,
     case: MemoryAcceptanceCase,
 ) -> Result<(), String> {
-    use crate::assistant::memory::{
-        turn::{Capture, Feedback},
-        writing::Change,
-        Evidence, Source, Store,
-    };
+    use crate::assistant::memory::{turn::Capture, writing::Change, Evidence, Source, Store};
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("memory.json");
@@ -3356,44 +3422,15 @@ async fn check_memory_acceptance(
         add_completed_turn(&mut session, &pair[0].1, &pair[1].1);
     }
     let mut context = session.begin_reply(current.1.clone(), default_system_prompt())?;
-    let id = context.id;
     context.memory = Capture::prepare(before.clone(), current.1.clone(), 12_000, None);
-    let result = turn::complete_turn(
-        client,
-        key,
-        context,
-        |text| {
-            session.append_reply(id, text).unwrap();
-        },
-        |_, _| async { Err("此验收仅提供个性记忆写入".into()) },
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    let (explicit_memory, _) =
+        run_memory_acceptance_reply(client, key, context, &mut session, &store).await?;
     if case
         .explicit_request
-        .is_some_and(|expected| expected != result.explicit_memory)
+        .is_some_and(|expected| expected != explicit_memory)
     {
         return Err("显式记忆意图判断与预期不符".into());
     }
-    session.finish_reply_with_memory(id, Ok(result), |staged| {
-        match store.apply_writes(
-            staged.changes,
-            Evidence {
-                source: Source::Auto,
-                key: "acceptance".into(),
-            },
-            staged.revision,
-        ) {
-            Ok(result) => Feedback {
-                saved: result,
-                ..Feedback::default()
-            },
-            Err(error) => Feedback {
-                error: Some(error),
-                ..Feedback::default()
-            },
-        }
-    })?;
     let reopened = Store::open(path)?.snapshot()?;
     if case.types.is_empty() {
         return if before.revision == reopened.revision {

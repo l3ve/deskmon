@@ -858,6 +858,7 @@ impl Session {
         });
         Ok(TurnContext {
             id,
+            clock: crate::countdown::Clock::now(),
             requests: Arc::new(ModelRequests::new(trace.clone())),
             web_search: None,
             document_collection: None,
