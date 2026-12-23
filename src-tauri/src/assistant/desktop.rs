@@ -1062,6 +1062,7 @@ impl DraftContext {
     ) -> Usage {
         let system = turn::system_message(
             self.system_prompt.clone(),
+            crate::countdown::Clock::now(),
             skills,
             memory,
             self.has_attachment_history,

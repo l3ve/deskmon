@@ -8,7 +8,10 @@ use super::{
     tools::{self, web_search},
     trace::TraceContext,
 };
-use crate::model::{ChatClient, ChatError, ChatMessage, Completion, ToolCall, ToolDefinition};
+use crate::{
+    countdown::Clock,
+    model::{ChatClient, ChatError, ChatMessage, Completion, ToolCall, ToolDefinition},
+};
 use serde_json::{json, Value};
 use std::{
     borrow::Borrow,
@@ -71,6 +74,7 @@ pub(super) struct TurnResult {
 
 pub(super) struct TurnContext {
     pub(super) id: u64,
+    pub(super) clock: Clock,
     pub(super) trace: TraceContext,
     pub(super) text: String,
     pub(super) system_prompt: String,
@@ -382,6 +386,7 @@ where
 
 pub(super) fn system_message(
     mut system_prompt: String,
+    clock: Clock,
     skills: &TurnSkills,
     memory: Option<&memory::Capture>,
     has_attachment_history: bool,
@@ -394,7 +399,7 @@ pub(super) fn system_message(
     system_prompt.push_str(tools::reminders::GUIDANCE);
     system_prompt.push_str(&format!(
         "\n本轮开始时的 Mac 本地时间为 {}。",
-        crate::countdown::Clock::now().local_timestamp()
+        clock.local_timestamp()
     ));
     system_prompt.push_str(skills.prompt());
     if uses_attachments || has_attachment_history {
@@ -471,6 +476,7 @@ where
     let history_availability = context.tool_history.availability(&context.history);
     let mut messages = vec![system_message(
         context.system_prompt,
+        context.clock,
         &skills,
         memory.as_ref(),
         context.has_attachment_history,
@@ -645,6 +651,7 @@ where
                                 client,
                                 key,
                                 &messages[original_history_start..turn_start],
+                                context.clock.local.date(),
                                 &context.cancel,
                                 &trace,
                                 |usage| context.requests.add_usage(usage),

@@ -1,6 +1,7 @@
 use super::{policy, CandidateView, MemoryType, Scope, Snapshot, Source};
 use crate::assistant::attachments::HISTORY_ATTACHMENT_METADATA;
 use crate::model::{ChatMessage, Completion, ToolDefinition};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -10,7 +11,7 @@ mod skill;
 pub(super) use skill::ExtractionSkill;
 
 const REQUEST_DECISION_INSTRUCTIONS: &str = concat!(
-    "\n\n现在只补做一次主动记忆意图判定。dialogue 是原对话，currentMessageId 是当前用户消息。",
+    "\n\n现在只补做一次主动记忆意图判定。dialogue 是原对话，currentMessageId 是当前用户消息，currentMessageDate 是这条消息的本地日期。",
     "按完整语义判断用户是否要求你把某项信息保留到未来对话，即使没有直接说「记住」。",
     "转述、假设、询问当前已经记了什么，以及仅限眼前的任务要求，都不能据此认定为主动保存。",
     "如果本轮没有主动保存意图，必须调用 propose_memory，返回 explicitRequest 为 false，proposals 为空。",
@@ -472,11 +473,12 @@ pub(super) fn dialogue(history: &[ChatMessage], authored: &str) -> Vec<TurnDialo
 
 pub(super) fn review_messages(
     dialogue: &[TurnDialogue],
+    date: NaiveDate,
     proposals: &[Proposal],
     snapshot: &Snapshot,
     visible: &HashSet<u64>,
 ) -> Option<[ChatMessage; 2]> {
-    let mut input = evidence_input(dialogue, snapshot, visible)?;
+    let mut input = evidence_input(dialogue, date, snapshot, visible)?;
     input["proposals"] = json!(proposals);
     private_messages(REVIEW_PROMPT, input)
 }
@@ -485,24 +487,26 @@ pub(super) fn request_decision_messages(
     extraction_prompt: &str,
     history: &[ChatMessage],
     authored: &str,
+    date: NaiveDate,
     snapshot: &Snapshot,
     visible: &HashSet<u64>,
 ) -> Option<[ChatMessage; 2]> {
     let dialogue = dialogue(history, authored);
     private_messages(
         format!("{extraction_prompt}{REQUEST_DECISION_INSTRUCTIONS}"),
-        evidence_input(&dialogue, snapshot, visible)?,
+        evidence_input(&dialogue, date, snapshot, visible)?,
     )
 }
 
 fn evidence_input(
     dialogue: &[TurnDialogue],
+    date: NaiveDate,
     snapshot: &Snapshot,
     visible: &HashSet<u64>,
 ) -> Option<serde_json::Value> {
     let current = dialogue.last()?;
     Some(json!({
-        "dialogue":dialogue,"currentMessageId":current.id,
+        "dialogue":dialogue,"currentMessageId":current.id,"currentMessageDate":date.to_string(),
         "existingMemories":existing_entries(snapshot, |entry| visible.contains(&entry.id)),
     }))
 }

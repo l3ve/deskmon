@@ -3,6 +3,7 @@ use crate::{
     assistant::trace::TraceContext,
     model::{ChatClient, ChatMessage, Completion},
 };
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::HashSet, path::Path};
@@ -202,13 +203,18 @@ impl Capture {
         }
     }
 
-    fn review_request(&self, history: &[ChatMessage]) -> Option<ReviewRequest> {
+    fn review_request(&self, history: &[ChatMessage], date: NaiveDate) -> Option<ReviewRequest> {
         if self.proposals.is_empty() {
             return None;
         }
         let dialogue = writing::dialogue(history, &self.authored);
-        let messages =
-            writing::review_messages(&dialogue, &self.proposals, &self.snapshot, &self.visible)?;
+        let messages = writing::review_messages(
+            &dialogue,
+            date,
+            &self.proposals,
+            &self.snapshot,
+            &self.visible,
+        )?;
         Some(ReviewRequest {
             dialogue,
             messages,
@@ -229,6 +235,7 @@ impl Capture {
         client: &ChatClient,
         key: &str,
         history: &[ChatMessage],
+        date: NaiveDate,
         cancel: &CancellationToken,
         trace: &TraceContext,
         mut account_usage: impl FnMut(Option<u64>),
@@ -242,6 +249,7 @@ impl Capture {
                 &skill.instructions,
                 history,
                 &self.authored,
+                date,
                 &self.snapshot,
                 &self.visible,
             ) {
@@ -281,7 +289,7 @@ impl Capture {
             return (None, explicit);
         }
         let proposed = self.proposals.len();
-        let outcome = if let Some(review) = self.review_request(history) {
+        let outcome = if let Some(review) = self.review_request(history, date) {
             let response = client
                 .complete_required_tool(key, &review.messages, &review.tool, cancel)
                 .await;
