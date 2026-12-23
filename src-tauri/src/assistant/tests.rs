@@ -4279,6 +4279,9 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
     let external = directory.path().join("outside.txt");
     fs::write(&external, "OUTSIDE_TAG 落地入住").unwrap();
     symlink(&external, materials.join("outside.txt")).unwrap();
+    let attachment = directory.path().join("draft-note.txt");
+    let attachment_body = "附件正文仅用于本轮对话。";
+    fs::write(&attachment, attachment_body).unwrap();
     let index = Snapshot::build(
         CollectionRoot::select(&materials).unwrap(),
         &directory.path().join("app-data"),
@@ -4295,12 +4298,22 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
     .unwrap();
     let server = thread::spawn(move || {
         let (socket, request) = recv_request(&listener);
-        assert!(!request.to_string().contains(hotel));
-        assert!(!request["messages"]
-            .as_array()
+        let messages = request["messages"].as_array().unwrap();
+        assert!(messages[1]["content"]
+            .as_str()
             .unwrap()
+            .contains(attachment_body));
+        let call = &messages[2]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], "search_document_collection");
+        let args: Value =
+            serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            args["queries"],
+            json!(["能不能把这句改短：祝你入住酒店期间一路平安？[附件 1：draft-note.txt]"])
+        );
+        assert!(messages
             .iter()
-            .any(|m| m["role"] == "tool"));
+            .any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains(hotel)));
         reply(socket, json!({"content":"一路平安。"}), "stop");
 
         let (socket, _) = recv_request(&listener);
@@ -4393,6 +4406,11 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
             .unwrap()
             .iter()
             .any(|tool| { tool["function"]["name"] == "search_document_collection" }));
+        assert!(!request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" || m["tool_calls"].is_array()));
         reply(
             socket,
             json!({"tool_calls":[{
@@ -4418,16 +4436,41 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
     });
 
     let mut state = Session::default();
-    for (enabled, question) in [
-        (true, "能不能把这句改短：祝你入住酒店期间一路平安？"),
-        (true, "我几点落地，酒店几点入住？"),
-        (false, "上条回答里的 11:20 是什么？"),
-        (true, "酒店几点退房？"),
+    for (enabled, question, attached) in [
+        (true, "能不能把这句改短：祝你入住酒店期间一路平安？", true),
+        (true, "我几点落地，酒店几点入住？", false),
+        (false, "上条回答里的 11:20 是什么？", false),
+        (true, "退房？", false),
     ] {
         state.set_document_collection_enabled(enabled);
+        let loaded = attached.then(|| {
+            let result = state.attachments.add(vec![attachment.clone()], false);
+            state
+                .attachments
+                .resolve(vec![
+                    DraftPart::Text {
+                        text: question.into(),
+                    },
+                    DraftPart::Attachment {
+                        id: result.attachments[0].id,
+                    },
+                ])
+                .unwrap()
+                .load(false, 16_000)
+                .unwrap()
+        });
         let mut context = state
-            .begin_reply(question.into(), default_system_prompt())
+            .begin_reply(
+                loaded
+                    .as_ref()
+                    .map_or_else(|| question.into(), |loaded| loaded.display.clone()),
+                default_system_prompt(),
+            )
             .unwrap();
+        if let Some(loaded) = loaded {
+            context.user_reference = Some(loaded.reference);
+            context.user_content = Some(ChatMessage::User(loaded.prompt));
+        }
         context.document_collection = state.document_collection_for_turn(Some(index.clone()));
         let id = context.id;
         let result = turn::complete_turn(
@@ -4691,9 +4734,10 @@ async fn an_early_answer_reports_partial_files_inside_the_requested_file_group()
             batch["files"][1]["evidence"][0]["excerpt"],
             "ORDER_EVIDENCE_01。"
         );
+        let marker = batch["files"][0]["evidence"][0]["marker"].as_str().unwrap();
         reply(
             socket,
-            json!({"content":"第一份文件的第 2 页有可读内容。[资料1]"}),
+            json!({"content":format!("第一份文件的第 2 页有可读内容。{marker}")}),
             "stop",
         );
 

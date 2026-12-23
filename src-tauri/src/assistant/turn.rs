@@ -482,7 +482,8 @@ where
     messages.extend(context.history);
     let turn_start = messages.len();
     let original_history_start = 1 + usize::from(context.has_history_summary);
-    let display = ChatMessage::User(context.user_reference.unwrap_or(context.text));
+    let question = context.text;
+    let display = ChatMessage::User(context.user_reference.unwrap_or_else(|| question.clone()));
     messages.push(context.user_content.unwrap_or_else(|| display.clone()));
 
     let mut call_ids = std::collections::HashSet::new();
@@ -496,33 +497,31 @@ where
     );
     let window = client.context_window();
     let image_tokens = window.map_or(0, |window| window.image_tokens);
-    if !uses_attachments {
-        if let (Some(documents), ChatMessage::User(question)) = (&mut documents, &display) {
-            let room = window.map_or(usize::MAX, |window| {
-                let fixed = context::tool_tokens(&tools)
-                    + messages
-                        .iter()
-                        .map(|message| context::message_tokens(message, image_tokens))
-                        .sum::<usize>();
-                context::send_threshold(window.tokens)
-                    .min(window.tokens.saturating_sub(window.reply_tokens))
-                    .saturating_sub(fixed)
-            });
-            if let Some((call, content)) = documents.prefetch(question, room, context.id).await {
-                let call_id = call.id.clone();
-                call_ids.insert(call_id.clone());
-                let request = ChatMessage::AssistantToolCalls {
-                    content: String::new(),
-                    calls: vec![call],
-                };
-                let response = ChatMessage::ToolResult {
-                    call_id,
-                    content,
-                    failed: false,
-                };
-                skills.account_for(message_bytes([&request, &response]));
-                messages.extend([request, response]);
-            }
+    if let Some(documents) = &mut documents {
+        let room = window.map_or(usize::MAX, |window| {
+            let fixed = context::tool_tokens(&tools)
+                + messages
+                    .iter()
+                    .map(|message| context::message_tokens(message, image_tokens))
+                    .sum::<usize>();
+            context::send_threshold(window.tokens)
+                .min(window.tokens.saturating_sub(window.reply_tokens))
+                .saturating_sub(fixed)
+        });
+        if let Some((call, content)) = documents.prefetch(&question, room, context.id).await {
+            let call_id = call.id.clone();
+            call_ids.insert(call_id.clone());
+            let request = ChatMessage::AssistantToolCalls {
+                content: String::new(),
+                calls: vec![call],
+            };
+            let response = ChatMessage::ToolResult {
+                call_id,
+                content,
+                failed: false,
+            };
+            skills.account_for(message_bytes([&request, &response]));
+            messages.extend([request, response]);
         }
     }
     let mut tool_rounds = 0;

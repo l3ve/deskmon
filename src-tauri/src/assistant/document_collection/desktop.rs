@@ -136,7 +136,7 @@ pub(crate) async fn document_collection_choose_directory(
     if !confirm_dialog(
         app.clone(),
         "选择资料集目录",
-        "Deskmon 可在本机后台读取所选目录及其子目录。对话启用资料集时，回答所需的原文片段会交给当前配置的模型服务。",
+        "Deskmon 可在本机后台读取所选目录及其子目录。对话启用资料集后，每轮会先在本机检索。命中的原文片段可能随消息交给当前配置的模型服务。",
         "继续选择",
     )
     .await?

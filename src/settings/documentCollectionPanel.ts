@@ -54,7 +54,7 @@ export class DocumentCollectionPanel {
     const defaultLabel = element("label", "settings-document-default");
     defaultLabel.append(this.defaultEnabled, "新对话默认启用");
     const description = element("p", "cli-tool-description",
-      "Deskmon 在本机读取所选目录及其子目录。对话启用资料集时，回答所需的原文片段会交给当前配置的模型服务。");
+      "Deskmon 在本机读取所选目录及其子目录。对话启用资料集后，每轮会先在本机检索。命中的原文片段可能随消息交给当前配置的模型服务。");
     this.progress.setAttribute("role", "status");
     this.issues.append(this.issueSummary, this.issueList);
     this.downloadModel.type = "button";
