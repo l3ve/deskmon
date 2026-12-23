@@ -124,14 +124,7 @@ impl Store {
         evidence: Evidence,
         revision: u64,
     ) -> Result<Vec<SavedEntry>, String> {
-        let valid_source = match evidence.source {
-            Source::Auto => true,
-            Source::Manual => changes
-                .iter()
-                .all(|change| matches!(change, Change::New(_))),
-            Source::Edited => false,
-        };
-        if !valid_source
+        if evidence.source == Source::Edited
             || evidence.key.is_empty()
             || evidence.key.len() > MAX_EVIDENCE_KEY_BYTES
             || changes.len() > MAX_BATCH_ENTRIES
@@ -163,7 +156,7 @@ impl Store {
                     entry,
                     target_quote,
                 } => {
-                    if next.update_entry(id, entry, target_quote.as_deref())? {
+                    if next.update_entry(id, entry, target_quote.as_deref(), evidence.source)? {
                         ids.push(id);
                         modified = true;
                     }
@@ -174,7 +167,14 @@ impl Store {
                     entry,
                     remainders,
                 } => {
-                    if next.merge_entries(id, sources, entry, remainders, &mut ids)? {
+                    if next.merge_entries(
+                        id,
+                        sources,
+                        entry,
+                        remainders,
+                        evidence.source,
+                        &mut ids,
+                    )? {
                         modified = true;
                     }
                 }
@@ -370,6 +370,7 @@ impl Database {
         id: u64,
         entry: EntryContent,
         target_quote: Option<&str>,
+        source: Source,
     ) -> Result<bool, String> {
         let mut replacement = bounded(&entry.text, MAX_TEXT, "记忆内容")?;
         let (topic, index) = self.location(id)?;
@@ -422,7 +423,7 @@ impl Database {
         candidate.memory_type = Some(memory_type);
         candidate.updated_at = time;
         if candidate.source != Source::Edited {
-            candidate.source = Source::Auto;
+            candidate.source = source;
         }
         if projected_title {
             topic.title = entry_title(&candidate.text).to_owned();
@@ -436,6 +437,7 @@ impl Database {
         sources: Vec<u64>,
         entry: EntryContent,
         remainders: Vec<EntryContent>,
+        write_source: Source,
         saved: &mut Vec<u64>,
     ) -> Result<bool, String> {
         if (sources.is_empty() && remainders.is_empty())
@@ -453,7 +455,7 @@ impl Database {
                 return Err("合写的个性记忆只能逐项修改".into());
             }
         }
-        let mut modified = self.update_entry(id, entry, None)?;
+        let mut modified = self.update_entry(id, entry, None, write_source)?;
         for source in sources {
             let (topic, index) = self.location(source)?;
             // Keep legacy revoked entries even when their last active occurrence merges.
@@ -469,7 +471,7 @@ impl Database {
             modified = true;
         }
         for remainder in remainders {
-            if let Some(remainder_id) = self.insert_entry(remainder, Source::Auto)? {
+            if let Some(remainder_id) = self.insert_entry(remainder, write_source)? {
                 saved.push(remainder_id);
                 modified = true;
             }

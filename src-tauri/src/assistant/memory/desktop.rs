@@ -252,7 +252,7 @@ pub(crate) async fn assistant_memory_save_selection(
         Ok(Feedback {
             notice: saved
                 .is_empty()
-                .then(|| "选区没有新增可保存的记忆。".into()),
+                .then(|| "选区没有需要新增或修改的个性记忆。".into()),
             saved,
             ..Feedback::default()
         })

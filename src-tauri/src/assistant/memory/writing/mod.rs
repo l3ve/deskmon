@@ -1,8 +1,8 @@
-use super::{policy, MemoryType, Scope, Snapshot, Source};
+use super::{policy, CandidateView, MemoryType, Scope, Snapshot, Source};
 use crate::assistant::attachments::HISTORY_ATTACHMENT_METADATA;
 use crate::model::{ChatMessage, Completion, ToolDefinition};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 pub(in crate::assistant) mod selection;
@@ -110,8 +110,6 @@ struct Reference {
 pub(super) enum Rejection {
     InvalidContent,
     EvidenceNotFound,
-    UnsupportedCalendarYear,
-    MissingRecentCondition,
     CredentialDetected,
     InvalidEntryReference,
     InvalidTargetQuote,
@@ -119,8 +117,12 @@ pub(super) enum Rejection {
 }
 
 pub(in crate::assistant) fn definition() -> ToolDefinition {
-    let content_type = json!({"enum":MemoryType::ALL});
-    let text = json!({"type":"string","maxLength":policy::MAX_TEXT});
+    let mut proposals = proposal_schema();
+    proposals["items"]["properties"]["reference"] = json!({
+        "type":"object","required":["messageId","quote"],"properties":{
+            "messageId":{"type":"string"},"quote":{"type":"string","maxLength":MAX_EVIDENCE}
+        }
+    });
     ToolDefinition {
         name: policy::TOOL_NAME,
         description: "按本轮语义判断用户是否主动要求跨对话记忆，并提供符合规则的写入提案。",
@@ -128,30 +130,38 @@ pub(in crate::assistant) fn definition() -> ToolDefinition {
             "type":"object",
             "additionalProperties":false,
             "required":["explicitRequest","proposals"],
-            "properties":{"explicitRequest":{"type":"boolean","description":"用户明确希望在未来对话保留当前信息时为 true。"},
-                "proposals":{"type":"array","maxItems":12,"items":{
-                "type":"object","additionalProperties":false,
-                "required":["action","text","memoryType","evidence"],
-                "properties":{
-                    "action":{"enum":["new","update","merge"]},
-                    "text":text,
-                    "memoryType":content_type,
-                    "evidence":{"type":"string","maxLength":MAX_EVIDENCE},
-                    "reference":{"type":"object","required":["messageId","quote"],"properties":{
-                        "messageId":{"type":"string"},"quote":{"type":"string","maxLength":MAX_EVIDENCE}
-                    }},
-                    "candidateId":{"type":"integer","minimum":1},
-                    "targetQuote":{"type":"string","maxLength":MAX_EVIDENCE,
-                        "description":"更新带 factQuotes 的合写词条时，只能选中其中一段逐字引用，text 填替换后的整句，其余字句原样保留。"},
-                    "sources":{"type":"array","maxItems":MAX_MERGE_PARTS,"items":{"type":"integer","minimum":1}},
-                    "remainders":{"type":"array","maxItems":MAX_MERGE_PARTS,"items":{
-                        "type":"object","required":["text","memoryType"],"additionalProperties":false,
-                        "properties":{"text":text,"memoryType":content_type}
-                    }}
-                }
-            }}}
+            "properties":{
+                "explicitRequest":{"type":"boolean","description":"用户明确希望在未来对话保留当前信息时为 true。"},
+                "proposals":proposals
+            }
         }),
     }
+}
+
+fn proposal_schema() -> Value {
+    let content_type = json!({"enum":MemoryType::ALL});
+    let text = json!({"type":"string","maxLength":policy::MAX_TEXT});
+    json!({
+        "type":"array","maxItems":12,"items":{
+            "type":"object",
+            "additionalProperties":false,
+            "required":["action","text","memoryType","evidence"],
+            "properties":{
+                "action":{"enum":["new","update","merge"]},
+                "text":text,
+                "memoryType":content_type,
+                "evidence":{"type":"string","maxLength":MAX_EVIDENCE},
+                "candidateId":{"type":"integer","minimum":1},
+                "targetQuote":{"type":"string","maxLength":MAX_EVIDENCE,
+                    "description":"更新带 factQuotes 的合写词条时，只能选中其中一段逐字引用，text 填替换后的整句，其余字句原样保留。"},
+                "sources":{"type":"array","maxItems":MAX_MERGE_PARTS,"items":{"type":"integer","minimum":1}},
+                "remainders":{"type":"array","maxItems":MAX_MERGE_PARTS,"items":{
+                    "type":"object","required":["text","memoryType"],"additionalProperties":false,
+                    "properties":{"text":text,"memoryType":content_type}
+                }}
+            }
+        }
+    })
 }
 
 #[derive(Serialize)]
@@ -167,10 +177,10 @@ pub(super) struct ExistingEntry<'a> {
     fact_quotes: &'a [String],
 }
 
-pub(super) fn existing_entries<'a>(
-    snapshot: &'a Snapshot,
-    visible: &HashSet<u64>,
-) -> Vec<ExistingEntry<'a>> {
+fn existing_entries(
+    snapshot: &Snapshot,
+    include: impl Fn(&CandidateView) -> bool,
+) -> Vec<ExistingEntry<'_>> {
     snapshot
         .topics
         .iter()
@@ -182,7 +192,7 @@ pub(super) fn existing_entries<'a>(
             topic
                 .candidates
                 .iter()
-                .filter(|entry| visible.contains(&entry.id))
+                .filter(|entry| include(entry))
                 .map(move |entry| ExistingEntry {
                     candidate_id: entry.id,
                     text: &entry.text,
@@ -245,22 +255,8 @@ impl Proposal {
         {
             return Err(Rejection::CredentialDetected);
         }
-        if !authored.contains(self.evidence.trim())
-            && self.reference.is_none()
-            && !short_agreement(authored)
-        {
+        if !authored.contains(self.evidence.trim()) && self.reference.is_none() {
             return Err(Rejection::EvidenceNotFound);
-        }
-        if self.action == Action::New
-            && calendar_years(&self.text).any(|year| {
-                !authored.contains(year)
-                    && !reference_quote.is_some_and(|quote| quote.contains(year))
-            })
-        {
-            return Err(Rejection::UnsupportedCalendarYear);
-        }
-        if self.action == Action::New && loses_recent_condition(&self.evidence, &self.text) {
-            return Err(Rejection::MissingRecentCondition);
         }
         let has_merge_parts = !self.sources.is_empty() || !self.remainders.is_empty();
         let known_target = self.candidate_id.is_some_and(|id| visible.contains(&id));
@@ -330,17 +326,25 @@ impl Proposal {
         Ok(())
     }
 
-    fn into_change(
-        self,
+    fn into_reviewed_change(
+        mut self,
         memory_type: MemoryType,
         remainder_kinds: &[ContentKind],
     ) -> Option<Change> {
         if self.remainders.len() != remainder_kinds.len() {
             return None;
         }
+        self.memory_type = memory_type;
+        for (entry, &kind) in self.remainders.iter_mut().zip(remainder_kinds) {
+            entry.memory_type = kind.into();
+        }
+        self.into_change()
+    }
+
+    fn into_change(self) -> Option<Change> {
         let entry = EntryContent {
             text: self.text,
-            memory_type,
+            memory_type: self.memory_type,
         };
         Some(match self.action {
             Action::New => Change::New(entry),
@@ -353,15 +357,7 @@ impl Proposal {
                 id: self.candidate_id?,
                 sources: self.sources,
                 entry,
-                remainders: self
-                    .remainders
-                    .into_iter()
-                    .zip(remainder_kinds)
-                    .map(|(entry, &kind)| EntryContent {
-                        memory_type: kind.into(),
-                        ..entry
-                    })
-                    .collect(),
+                remainders: self.remainders,
             },
         })
     }
@@ -425,45 +421,6 @@ pub(super) fn patched_fact_quotes(
     let mut next = quotes.to_vec();
     next[index] = updated.to_owned();
     valid_fact_quotes(replacement, &next).then_some(next)
-}
-
-fn calendar_years(text: &str) -> impl Iterator<Item = &str> {
-    text.match_indices('年').filter_map(|(end, _)| {
-        let before = text[..end].trim_end();
-        let digits = before
-            .trim_end_matches(|ch: char| ch.is_ascii_digit())
-            .len();
-        let year = &before[digits..];
-        (year.len() == 4).then_some(year)
-    })
-}
-
-fn loses_recent_condition(evidence: &str, text: &str) -> bool {
-    let recent = ["最近", "近期", "近来", "这段时间", "这阵子"];
-    let first_clause = evidence
-        .trim_start()
-        .split([',', '，'])
-        .next()
-        .unwrap_or_default()
-        .trim_end();
-    let timed_condition = recent.iter().any(|word| first_clause.starts_with(word))
-        && (first_clause.ends_with('时') || first_clause.ends_with("时候"));
-    timed_condition && !recent.iter().any(|word| text.contains(word))
-}
-
-#[cfg(test)]
-#[test]
-fn temporal_conditions_cannot_be_dropped_from_new_entries() {
-    let evidence = "最近给我推荐美食时，辣的也多推荐一些。";
-    assert!(loses_recent_condition(evidence, "用户希望多推荐辣味美食。"));
-    assert!(!loses_recent_condition(
-        evidence,
-        "近期给用户推荐美食时，多推荐辣味。"
-    ));
-    assert!(!loses_recent_condition(
-        "我最近搬到上海了。",
-        "用户现居上海。"
-    ));
 }
 
 #[derive(Serialize)]
@@ -546,7 +503,7 @@ fn evidence_input(
     let current = dialogue.last()?;
     Some(json!({
         "dialogue":dialogue,"currentMessageId":current.id,
-        "existingMemories":existing_entries(snapshot, visible),
+        "existingMemories":existing_entries(snapshot, |entry| visible.contains(&entry.id)),
     }))
 }
 
@@ -712,19 +669,22 @@ pub(super) fn accept(
         };
         if row.supports(dialogue) {
             if let Some(change) =
-                proposal.into_change(row.content_kind.into(), &row.remainder_kinds)
+                proposal.into_reviewed_change(row.content_kind.into(), &row.remainder_kinds)
             {
                 changes.push(change);
             }
         }
     }
-    // No two independently approved mutations may write the same old entry.
+    discard_overlapping_changes(&mut changes);
+    Ok(changes)
+}
+
+fn discard_overlapping_changes(changes: &mut Vec<Change>) {
     let mut uses = HashMap::new();
     for id in changes.iter().flat_map(Change::targets) {
         *uses.entry(id).or_insert(0) += 1;
     }
     changes.retain(|change| change.targets().all(|id| uses[&id] == 1));
-    Ok(changes)
 }
 
 impl ReviewDecision {
@@ -745,10 +705,6 @@ impl ReviewDecision {
         if !verified_quote(&self.current_quote, &current.text) {
             return false;
         }
-        let short = short_agreement(&current.text) || short_agreement(&self.current_quote);
-        if short && self.mode != EvidenceMode::ShortConfirmation {
-            return false;
-        }
         if self.mode == EvidenceMode::Direct {
             return self.supporting_rules.is_empty();
         }
@@ -764,15 +720,13 @@ impl ReviewDecision {
             return false;
         }
         if self.mode == EvidenceMode::ShortConfirmation {
-            return short
-                && prior.last().is_some_and(|previous| {
-                    previous.id == source.id && previous.role == "assistant"
-                })
+            return prior
+                .last()
+                .is_some_and(|previous| previous.id == source.id && previous.role == "assistant")
                 && self.pending_requests.len() == 1
-                && !self.pending_requests[0].trim().is_empty()
-                && source.text.matches(['?', '？']).count() <= 1;
+                && !self.pending_requests[0].trim().is_empty();
         }
-        selects_option(&source.text, &rule.quote, &self.current_quote)
+        true
     }
 }
 
@@ -781,83 +735,4 @@ fn verified_quote(quote: &str, message: &str) -> bool {
         && quote.len() <= MAX_EVIDENCE
         && message.contains(quote)
         && !policy::contains_credential(quote)
-}
-
-fn short_agreement(text: &str) -> bool {
-    let text = text
-        .trim()
-        .trim_end_matches(['。', '！', '.', '!'])
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        text.as_str(),
-        "可以"
-            | "行"
-            | "好"
-            | "好的"
-            | "嗯"
-            | "对"
-            | "同意"
-            | "就这么定"
-            | "没问题"
-            | "确认"
-            | "yes"
-            | "ok"
-            | "okay"
-            | "sounds good"
-            | "agreed"
-    )
-}
-
-fn selects_option(source: &str, quote: &str, current: &str) -> bool {
-    let source = source.to_ascii_lowercase();
-    let Some((first, second)) = ["或者", "或是", "还是", " or "]
-        .iter()
-        .find_map(|separator| source.split_once(separator))
-    else {
-        return true;
-    };
-    let current = current.to_ascii_lowercase();
-    if [
-        "两个都",
-        "两种都",
-        "都可以",
-        "都同意",
-        "either option",
-        "both options",
-    ]
-    .iter()
-    .any(|choice| current.contains(choice))
-    {
-        return true;
-    }
-    let quote = quote.to_ascii_lowercase();
-    let first_quote = first.contains(&quote);
-    let second_quote = second.contains(&quote);
-    if first_quote == second_quote {
-        return false;
-    }
-    if (first_quote
-        && ["第一项", "第一种", "第一个", "前者", "first option"]
-            .iter()
-            .any(|s| current.contains(s)))
-        || (second_quote
-            && ["第二项", "第二种", "第二个", "后者", "second option"]
-                .iter()
-                .any(|s| current.contains(s)))
-    {
-        return true;
-    }
-    let selector = [
-        "前面", "那个", "那种", "以后", "可以", "方案", "时间", "规则",
-    ]
-    .into_iter()
-    .fold(current, |text, generic| text.replace(generic, " "));
-    let first_match = policy::shared_term(&selector, first);
-    let second_match = policy::shared_term(&selector, second);
-    if first_quote {
-        first_match >= 2 && first_match > second_match
-    } else {
-        second_match >= 2 && second_match > first_match
-    }
 }

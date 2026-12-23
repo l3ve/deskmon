@@ -1366,17 +1366,52 @@ fn markdown_memory_selection_is_bound_to_the_completed_reply() {
 }
 
 #[tokio::test]
-async fn selected_reply_is_classified_and_appended_to_personal_memory() {
+async fn selected_reply_uses_all_memory_and_saves_only_supported_changes() {
     use crate::assistant::memory::{writing::selection, Evidence, MemoryType, Source, Store};
 
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("memory.json");
+    let store = Store::open(path.clone()).unwrap();
+    store
+        .replace_section(MemoryType::Background, "", "用户常住杭州；办公用 Mac。")
+        .unwrap();
+    store
+        .replace_section(
+            MemoryType::OngoingMatter,
+            "",
+            "Deskmon 的提交说明使用中文。\n\nDeskmon 的 commit message 用中文。",
+        )
+        .unwrap();
+    let long_notes = format!("{}\n最后一条做法。", "保留已有工作记录。".repeat(840));
+    assert!(long_notes.len() > 16 * 1024);
+    store
+        .replace_section(MemoryType::Procedure, "", &long_notes)
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let id_of = |text: &str| {
+        snapshot
+            .topics
+            .iter()
+            .flat_map(|topic| &topic.candidates)
+            .find(|entry| entry.text == text)
+            .unwrap()
+            .id
+    };
+    let background = id_of("用户常住杭州；办公用 Mac。");
+    let first = id_of("Deskmon 的提交说明使用中文。");
+    let second = id_of("Deskmon 的 commit message 用中文。");
+    let notes_end = id_of("最后一条做法。");
+    let memory_count = snapshot
+        .topics
+        .iter()
+        .map(|topic| topic.candidates.len())
+        .sum::<usize>();
+    let selected = "用户已经搬到上海。长文先看结论。Deskmon 的提交说明和 commit message 是同一条约定，继续用中文。";
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let client = ChatClient::for_test(format!(
-        "http://{}/chat/completions",
-        listener.local_addr().unwrap()
-    ))
-    .unwrap();
-    let selected = "用户常住杭州。长文先看结论。改动全局快捷键后，重启 Deskmon 再验证。";
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let client = ChatClient::for_test(endpoint.clone()).unwrap();
+
     let server = thread::spawn(move || {
         let (socket, request) = recv_request(&listener);
         let tool = request["tool_choice"]["function"]["name"].as_str().unwrap();
@@ -1386,12 +1421,22 @@ async fn selected_reply_is_classified_and_appended_to_personal_memory() {
             serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
         assert_eq!(input["messageRole"], "assistant");
         assert_eq!(input["selectedText"], selected);
-        assert_eq!(input["existingMemories"], json!(["用户常住杭州。"]));
+        let entries = input["existingMemories"].as_array().unwrap();
+        assert_eq!(entries.len(), memory_count);
+        assert_eq!(entries.last().unwrap()["candidateId"], notes_end);
+        assert_eq!(entries.last().unwrap()["text"], "最后一条做法。");
         let arguments = json!({"proposals": [
-            {"memoryType":"个人背景","text":"用户常住杭州","evidence":"用户常住杭州。"},
-            {"memoryType":"偏好与习惯","text":"长文先看结论。","evidence":"长文先看结论。"},
-            {"memoryType":"常用做法","text":"改动全局快捷键后，重启 Deskmon 再验证。","evidence":"改动全局快捷键后，重启 Deskmon 再验证。"},
-            {"memoryType":"个人背景","text":"用户使用外接屏。","evidence":"选区不存在的引文"}
+            {"action":"update","candidateId":background,"targetQuote":"常住杭州",
+                "memoryType":"个人背景","text":"用户常住上海；办公用 Mac。","evidence":"用户已经搬到上海。"},
+            {"action":"merge","candidateId":first,"sources":[second],
+                "memoryType":"持续事项","text":"Deskmon 的提交说明使用中文。",
+                "evidence":"Deskmon 的提交说明和 commit message 是同一条约定，继续用中文。"},
+            {"action":"new","memoryType":"偏好与习惯","text":"长文先看结论。","evidence":"长文先看结论。"},
+            {"action":"new","memoryType":"个人背景","text":"用户使用外接屏。","evidence":"选区不存在的引文"},
+            {"action":"update","candidateId":background,"targetQuote":"常住杭州",
+                "memoryType":"个人背景","text":"用户常住上海。","evidence":"用户已经搬到上海。"},
+            {"action":"update","candidateId":999999,"targetQuote":"常住杭州",
+                "memoryType":"个人背景","text":"用户常住上海。","evidence":"用户已经搬到上海。"}
         ]});
         reply(
             socket,
@@ -1403,13 +1448,6 @@ async fn selected_reply_is_classified_and_appended_to_personal_memory() {
         );
     });
 
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("memory.json");
-    let store = Store::open(path.clone()).unwrap();
-    store
-        .replace_section(MemoryType::Background, "", "用户常住杭州。")
-        .unwrap();
-    let snapshot = store.snapshot().unwrap();
     let changes = selection::extract(
         &client,
         "test",
@@ -1420,7 +1458,7 @@ async fn selected_reply_is_classified_and_appended_to_personal_memory() {
     )
     .await
     .unwrap();
-    let result = store
+    let saved = store
         .apply_writes(
             changes,
             Evidence {
@@ -1430,18 +1468,38 @@ async fn selected_reply_is_classified_and_appended_to_personal_memory() {
             snapshot.revision,
         )
         .unwrap();
-    assert_eq!(result.len(), 2);
-    assert_eq!(result[0].memory_type, Some(MemoryType::Preference));
-    assert_eq!(result[1].memory_type, Some(MemoryType::Procedure));
-    let page = serde_json::to_value(Store::open(path).unwrap().sections().unwrap()).unwrap();
-    assert_eq!(page["sections"][0]["text"], "用户常住杭州。");
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[0].candidate_id, background);
+    assert_eq!(saved[1].candidate_id, first);
+    assert_eq!(saved[2].memory_type, Some(MemoryType::Preference));
+    let reopened = Store::open(path).unwrap();
+    let page = serde_json::to_value(reopened.sections().unwrap()).unwrap();
+    assert_eq!(page["sections"][0]["text"], "用户常住上海；办公用 Mac。");
     assert_eq!(page["sections"][1]["text"], "长文先看结论。");
-    assert_eq!(page["sections"][2]["text"], "");
+    assert_eq!(page["sections"][2]["text"], "Deskmon 的提交说明使用中文。");
+    assert_eq!(page["sections"][3]["text"], long_notes);
     assert_eq!(
-        page["sections"][3]["text"],
-        "改动全局快捷键后，重启 Deskmon 再验证。"
+        reopened
+            .snapshot()
+            .unwrap()
+            .candidate_redirects
+            .get(&second),
+        Some(&first)
     );
     server.join().unwrap();
+
+    let compatible = ChatClient::for_compatible_test(endpoint).unwrap();
+    let error = selection::extract(
+        &compatible,
+        "test",
+        selected,
+        "assistant",
+        &snapshot,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("本次请求无法容纳全部可用个性记忆"));
 }
 
 #[tokio::test]
@@ -2840,73 +2898,31 @@ fn empty_memory_decision_response() -> Value {
 }
 
 #[tokio::test]
-async fn memory_proposals_retry_calendar_years_absent_from_the_users_words() {
-    use crate::assistant::memory::{turn::Capture, Snapshot};
+async fn memory_review_rejects_an_invented_year_and_accepts_the_original_time_range() {
+    use crate::assistant::memory::Store;
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let client = ChatClient::for_test(format!(
-        "http://{}/chat/completions",
-        listener.local_addr().unwrap()
-    ))
-    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("memory.json")).unwrap();
     let utterance = "从这个月到六月底，我在准备舞团的夏季演出。";
-    let server = thread::spawn(move || {
-        let propose = |id, text| {
-            json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{
-                "name":"propose_memory","arguments":json!({"explicitRequest":false,"proposals":[
-                    {"action":"new","memoryType":"持续事项","text":text,"evidence":utterance}
-                ]}).to_string()
-            }}]})
-        };
-        let (socket, _) = recv_request(&listener);
-        reply(
-            socket,
-            propose("unquoted", "用户从2026年12月到2027年六月底准备舞团演出。"),
-            "tool_calls",
-        );
-        let (socket, request) = recv_request(&listener);
-        let result: Value = serde_json::from_str(
-            request["messages"].as_array().unwrap().last().unwrap()["content"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
-        reply(
-            socket,
-            propose("relative", "用户从这个月到六月底准备舞团的夏季演出。"),
-            "tool_calls",
-        );
-        assert_eq!(
-            result["rejections"][0]["reason"],
-            "unsupported_calendar_year"
-        );
-        assert!(result["timeRetryHint"].is_string());
-        let (socket, _) = recv_request(&listener);
-        reply(socket, json!({"content":"好的"}), "stop");
-        let (socket, request) = recv_request(&listener);
-        let input: Value =
-            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
-        memory_review_reply(
-            socket,
-            vec![direct_memory_review(0, utterance, "ongoing_matter")],
-        );
-        assert_eq!(input["proposals"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            input["proposals"][0]["text"],
-            "用户从这个月到六月底准备舞团的夏季演出。"
-        );
-    });
+    let invented = "用户从2026年12月到2027年六月底准备舞团演出。";
+    let supported = "用户从这个月到六月底准备舞团的夏季演出。";
+    let mut rejected = direct_memory_review(0, utterance, "ongoing_matter");
+    rejected["contentOk"] = json!(false);
+    rejected["decision"] = json!("skip");
     let mut session = Session::default();
-    let mut context = session
-        .begin_reply(utterance.into(), "提示".into())
-        .unwrap();
-    context.memory = Capture::prepare(Snapshot::default(), utterance.into(), 12_000, None);
-    let result = complete_turn(&client, "sk-test", context, |_| {})
-        .await
-        .unwrap();
-    server.join().unwrap();
-    assert_eq!(result.memory.unwrap().changes.len(), 1);
+    let feedback = complete_memory_scenario(
+        &mut session,
+        &store,
+        utterance,
+        vec![invented, supported]
+            .into_iter()
+            .map(|text| json!({"action":"new","memoryType":"持续事项","text":text,"evidence":utterance}))
+            .collect(),
+        vec![rejected, direct_memory_review(1, utterance, "ongoing_matter")],
+    )
+    .await;
+    assert_eq!(feedback["saved"].as_array().unwrap().len(), 1);
+    assert_eq!(feedback["saved"][0]["text"], supported);
 }
 
 async fn complete_memory_scenario(
@@ -3021,6 +3037,35 @@ async fn repeated_memory_calls_do_not_fail_the_chat_reply() {
 }
 
 #[tokio::test]
+async fn short_confirmation_uses_the_reviewed_evidence_without_a_fixed_phrase() {
+    use crate::assistant::memory::Store;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("memory.json")).unwrap();
+    let mut session = Session::default();
+    let rule = "以后提交说明统一用中文";
+    add_completed_turn(&mut session, "讨论提交规范。", &format!("{rule}，可以吗？"));
+    let text = "就按你说的办。";
+    let mut review = direct_memory_review(0, text, "ongoing_matter");
+    review["mode"] = json!("short_confirmation");
+    review["assertion"] = json!("adopted");
+    review["pendingRequests"] = json!([rule]);
+    review["supportingRules"] = json!([{"messageId":"m2","quote":rule}]);
+    let feedback = complete_memory_scenario(
+        &mut session,
+        &store,
+        text,
+        vec![
+            json!({"action":"new","memoryType":"持续事项","text":rule,"evidence":text,
+            "reference":{"messageId":"m2","quote":rule}}),
+        ],
+        vec![review],
+    )
+    .await;
+    assert_eq!(feedback["saved"][0]["text"], rule);
+}
+
+#[tokio::test]
 async fn compacted_summary_cannot_supply_memory_evidence() {
     let directory = tempfile::tempdir().unwrap();
     let store =
@@ -3071,7 +3116,10 @@ async fn a_reference_to_earlier_options_requires_the_user_to_choose_one() {
     let mut review = direct_memory_review(0, text, "ongoing_matter");
     review["mode"] = json!("explicit_reference");
     review["assertion"] = json!("adopted");
-    review["supportingRules"] = json!([{"messageId":"m2","quote":alternatives}]);
+    review["supportingRules"] = json!([
+        {"messageId":"m2","quote":"周三早上办"},
+        {"messageId":"m2","quote":"周六早上办"}
+    ]);
     let feedback = complete_memory_scenario(
         &mut session,
         &store,

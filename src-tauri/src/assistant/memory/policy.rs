@@ -4,7 +4,6 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 mod context;
 
 pub(crate) use context::history_prompt_with_ids;
-pub(super) use context::shared_term;
 
 pub(crate) const TOOL_NAME: &str = "propose_memory";
 const MAX_PROPOSALS: usize = 12;

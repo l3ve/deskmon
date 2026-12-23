@@ -39,18 +39,12 @@ impl StageReport {
     pub(in crate::assistant) fn tool_result(&self) -> String {
         let mut rejections = Vec::new();
         let mut retry_evidence = false;
-        let mut retry_time = false;
         let mut retry_target_quote = false;
         for (index, proposal) in self.proposals.iter().enumerate() {
             if let Some(reason) = &proposal.rejection {
                 rejections.push(json!({"proposalIndex":index,"reason":reason}));
                 retry_evidence |= matches!(reason, writing::Rejection::EvidenceNotFound);
                 retry_target_quote |= matches!(reason, writing::Rejection::InvalidTargetQuote);
-                retry_time |= matches!(
-                    reason,
-                    writing::Rejection::UnsupportedCalendarYear
-                        | writing::Rejection::MissingRecentCondition
-                );
             }
         }
         let mut result = json!({"staged":self.staged_count});
@@ -60,11 +54,6 @@ impl StageReport {
         if retry_evidence {
             result["evidenceRetryHint"] = json!(
                 "只重试证据有误的提案。从本轮用户原话中逐字摘录连续片段，保留必要的时间和条件。"
-            );
-        }
-        if retry_time {
-            result["timeRetryHint"] = json!(
-                "只重试时间有误的提案。保留用户原话中的相对时间和期限，保持其余已通过的提案。"
             );
         }
         if retry_target_quote {
