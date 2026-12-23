@@ -5,7 +5,7 @@ import type { NotificationPosition } from "../notifications";
 import type { PetLayout, PetPreferences } from "../pet/types";
 import type { ScreenshotPreferences, ScreenshotShortcutStatus } from "../screenshot/types";
 
-export interface Settings extends AssistantPreferences, PetPreferences {
+interface Settings extends AssistantPreferences, PetPreferences {
   notificationPosition: NotificationPosition;
   screenshot: ScreenshotPreferences;
 }

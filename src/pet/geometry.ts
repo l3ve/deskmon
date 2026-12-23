@@ -61,38 +61,6 @@ export function moveTowards(current: Point, target: Point, maxDistance: number):
   };
 }
 
-export function lerp(start: number, end: number, progress: number): number {
-  return start + (end - start) * progress;
-}
-
-export function lerpPoint(start: Point, end: Point, progress: number): Point {
-  return {
-    x: lerp(start.x, end.x, progress),
-    y: lerp(start.y, end.y, progress),
-  };
-}
-
-export function lerpDimensions(
-  start: Dimensions,
-  end: Dimensions,
-  progress: number,
-): Dimensions {
-  return {
-    width: lerp(start.width, end.width, progress),
-    height: lerp(start.height, end.height, progress),
-  };
-}
-
-export function easeOutCubic(progress: number): number {
-  const t = clamp(progress, 0, 1);
-  return 1 - (1 - t) ** 3;
-}
-
-export function easeInOutCubic(progress: number): number {
-  const t = clamp(progress, 0, 1);
-  return t < 0.5 ? 4 * t ** 3 : 1 - ((-2 * t + 2) ** 3) / 2;
-}
-
 export function pointInsideRect(point: Point, rect: Rect, dimensions: Dimensions): boolean {
   return (
     point.x >= rect.x &&

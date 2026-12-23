@@ -55,7 +55,7 @@ export function createReminderState(): ReminderState {
   };
 }
 
-export function normalizeReminder(
+function normalizeReminder(
   payload: ReminderPayload,
 ): ReminderPayload | null {
   const title = truncateGraphemes(normalizeInline(payload.title ?? ""), titleLimit) || null;
@@ -280,7 +280,7 @@ function truncateGraphemes(value: string, limit: number): string {
   return `${graphemes.slice(0, Math.max(0, limit - 1)).join("")}…`;
 }
 
-export function splitGraphemes(value: string): string[] {
+function splitGraphemes(value: string): string[] {
   const constructor = (Intl as unknown as { Segmenter?: SegmenterConstructor }).Segmenter;
   if (constructor) {
     const segmenter = new constructor(undefined, { granularity: "grapheme" });

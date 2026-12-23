@@ -24,7 +24,7 @@ import {
   type ReminderState,
 } from "./state";
 
-export type ReminderPauseReason = "hover" | "drag" | "screenshot" | "conversation";
+type ReminderPauseReason = "hover" | "drag" | "screenshot" | "conversation";
 
 export interface ReminderPresentationEnvironment {
   petPosition: Point;

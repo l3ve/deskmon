@@ -147,7 +147,6 @@ async fn archive_originals_reach_the_model_only_after_the_user_approves() {
         .unwrap();
     drop(session);
     let mut session = Session::open(false, directory.path()).unwrap();
-    assert!(session.recent_memory_context(usize::MAX).is_empty());
     session.set_presentation(Presentation::Full, None);
     let session = Mutex::new(session);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1431,9 +1430,9 @@ async fn selected_reply_is_classified_and_appended_to_personal_memory() {
             snapshot.revision,
         )
         .unwrap();
-    assert_eq!(result.saved.len(), 2);
-    assert_eq!(result.saved[0].memory_type, Some(MemoryType::Preference));
-    assert_eq!(result.saved[1].memory_type, Some(MemoryType::Procedure));
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].memory_type, Some(MemoryType::Preference));
+    assert_eq!(result[1].memory_type, Some(MemoryType::Procedure));
     let page = serde_json::to_value(Store::open(path).unwrap().sections().unwrap()).unwrap();
     assert_eq!(page["sections"][0]["text"], "用户常住杭州。");
     assert_eq!(page["sections"][1]["text"], "长文先看结论。");
@@ -1447,28 +1446,29 @@ async fn selected_reply_is_classified_and_appended_to_personal_memory() {
 
 #[tokio::test]
 async fn new_chat_sends_saved_memory_without_a_text_match() {
-    use crate::assistant::memory::{turn::Capture, Draft, Evidence, ScopeTarget, Source, Store};
+    use crate::assistant::memory::{
+        turn::Capture,
+        writing::{Change, EntryContent},
+        Evidence, MemoryType, Source, Store,
+    };
 
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path().join("memory.json")).unwrap();
     let fact = "用户叫小林";
-    let snapshot = store
-        .apply(
-            vec![Draft {
-                scope: ScopeTarget::Global,
-                topic: "称呼".into(),
-                condition: None,
+    store
+        .apply_writes(
+            vec![Change::New(EntryContent {
                 text: fact.into(),
-                replace: false,
-            }],
+                memory_type: MemoryType::Background,
+            })],
             Evidence {
                 source: Source::Manual,
                 key: "saved-name".into(),
             },
-            store.snapshot().unwrap().revision,
+            0,
         )
-        .unwrap()
-        .snapshot;
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let client = ChatClient::for_test(format!(
@@ -2260,8 +2260,7 @@ async fn memory_tool_stages_only_authored_evidence_and_leaves_no_tool_history() 
                     },
                     staged.revision,
                 )
-                .unwrap()
-                .saved,
+                .unwrap(),
             ..Feedback::default()
         })
         .unwrap();
@@ -2527,7 +2526,7 @@ async fn memory_evidence_feedback_allows_retrying_a_recent_preference() {
             staged.revision,
         )
         .unwrap();
-    assert_eq!(saved.saved.len(), 2);
+    assert_eq!(saved.len(), 2);
     let stored = Store::open(path).unwrap().snapshot().unwrap();
     let spicy_topic = stored
         .topics
@@ -2687,7 +2686,7 @@ async fn an_explicit_memory_request_recovers_a_missing_proposal_and_reports_the_
                     )
                     .unwrap();
                 Feedback {
-                    saved: result.saved,
+                    saved: result,
                     ..Feedback::default()
                 }
             })
@@ -2964,8 +2963,7 @@ async fn complete_memory_scenario(
                     },
                     staged.revision,
                 )
-                .unwrap()
-                .saved;
+                .unwrap();
             Feedback {
                 saved,
                 ..Feedback::default()
@@ -3111,46 +3109,42 @@ async fn a_reference_to_earlier_options_requires_the_user_to_choose_one() {
 
 #[tokio::test]
 async fn memory_updates_keep_the_identifier_and_merging_keeps_the_other_agreement() {
-    use crate::assistant::memory::{Draft, Evidence, ScopeTarget, Source, Store};
+    use crate::assistant::memory::{
+        writing::{Change, EntryContent},
+        Evidence, MemoryType, Source, Store,
+    };
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("memory.json");
     let store = Store::open(path.clone()).unwrap();
     let entries = [
-        ("我的居住地", "用户常住杭州。"),
-        ("提交", "Deskmon 的提交说明用中文。"),
+        ("用户常住杭州。", MemoryType::Background),
+        ("Deskmon 的提交说明用中文。", MemoryType::OngoingMatter),
         (
-            "团队的文字习惯",
             "Deskmon 的 commit message 和界面文案都用中文。",
+            MemoryType::OngoingMatter,
         ),
-        ("口味", "用户喜欢甜食。"),
+        ("用户喜欢甜食。", MemoryType::Preference),
     ];
     let old = store
-        .apply(
+        .apply_writes(
             entries
                 .iter()
-                .map(|(topic, text)| Draft {
-                    scope: ScopeTarget::Global,
-                    topic: (*topic).into(),
-                    text: (*text).into(),
-                    condition: None,
-                    replace: false,
+                .map(|&(text, memory_type)| {
+                    Change::New(EntryContent {
+                        text: text.into(),
+                        memory_type,
+                    })
                 })
                 .collect(),
             Evidence {
                 source: Source::Manual,
-                key: "legacy".into(),
+                key: "existing".into(),
             },
             0,
         )
-        .unwrap()
-        .saved;
-    let id = |i: usize| {
-        old.iter()
-            .find(|note| note.text == entries[i].1)
-            .unwrap()
-            .candidate_id
-    };
+        .unwrap();
+    let id = |i: usize| old[i].candidate_id;
     let residence = "我搬到上海了";
     let submission = "Deskmon 的提交说明还是用中文";
     let food = "最近给我推荐美食时，辣的也多推荐一些";
@@ -3190,7 +3184,7 @@ async fn memory_updates_keep_the_identifier_and_merging_keeps_the_other_agreemen
         .flat_map(|topic| &topic.candidates)
         .any(|entry| {
             entry.text == "Deskmon 的界面文案用中文。"
-                && entry.memory_type == Some(crate::assistant::memory::MemoryType::OngoingMatter)
+                && entry.memory_type == MemoryType::OngoingMatter
         }));
     assert!(actual
         .values()
@@ -3343,7 +3337,7 @@ async fn check_memory_acceptance(
             staged.revision,
         ) {
             Ok(result) => Feedback {
-                saved: result.saved,
+                saved: result,
                 ..Feedback::default()
             },
             Err(error) => Feedback {
@@ -3378,10 +3372,7 @@ async fn check_memory_acceptance(
             return Err("原词条标识没有保留".into());
         }
     }
-    let types: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| entry.memory_type)
-        .collect();
+    let types: Vec<_> = entries.iter().map(|entry| entry.memory_type).collect();
     let texts = entries
         .iter()
         .map(|entry| entry.text.as_str())
@@ -3489,7 +3480,7 @@ async fn automatic_memory_writes_only_the_entries_supported_by_independent_revie
                 )
                 .unwrap();
             crate::assistant::memory::turn::Feedback {
-                saved: result.saved,
+                saved: result,
                 ..Default::default()
             }
         })

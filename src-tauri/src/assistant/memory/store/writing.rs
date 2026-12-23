@@ -1,20 +1,21 @@
 use super::{
-    bounded, folded, write_database, ApplyResult, Candidate, Database, Evidence, Receipt, Source,
-    Store, Topic, AUTO_WEIGHT, MAX_BATCH_ENTRIES, MAX_EVIDENCE_KEY_BYTES, MAX_TERM, MAX_TEXT,
+    bounded, folded, write_database, Candidate, Database, Evidence, Receipt, Source, Store, Topic,
+    AUTO_WEIGHT, MAX_BATCH_ENTRIES, MAX_EVIDENCE_KEY_BYTES, MAX_TEXT,
 };
 use crate::assistant::memory::{
     organize::{Fragment, OrganizationInput, OriginalEntry},
     writing::{patched_fact_quotes, replacement_preserves_context, Change, EntryContent},
-    MemoryType, Section, SectionSnapshot,
+    MemoryType, SavedEntry, Section, SectionSnapshot,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_SECTION_BYTES: usize = 64 * 1024;
+const MAX_TERM: usize = 256;
 
 impl Store {
     pub(in crate::assistant) fn sections(&self) -> Result<SectionSnapshot, String> {
-        Ok(self.lock()?.database.sections())
+        Ok(self.lock()?.sections())
     }
 
     pub(in crate::assistant) fn replace_section(
@@ -24,25 +25,24 @@ impl Store {
         text: &str,
     ) -> Result<SectionSnapshot, String> {
         validate_section(text)?;
-        let mut state = self.lock()?;
-        let current = state.database.section_text(memory_type);
+        let mut database = self.lock()?;
+        let current = database.section_text(memory_type);
         if current != expected_text {
             return Err("这栏记忆已更新。请核对最新正文后再保存。".into());
         }
         if current != text {
-            let mut next = state.database.clone();
+            let mut next = database.clone();
             next.replace_section(memory_type, text, Source::Edited, true);
-            self.commit(&mut state, next)?;
+            self.commit(&mut database, next)?;
         }
-        Ok(state.database.sections())
+        Ok(database.sections())
     }
 
     pub(in crate::assistant::memory) fn organization_input(
         &self,
         pending_only: bool,
     ) -> Result<Option<OrganizationInput>, String> {
-        let state = self.lock()?;
-        let database = &state.database;
+        let database = self.lock()?;
         if pending_only && database.organized_sections.as_ref() == Some(&database.section_digest())
         {
             return Ok(None);
@@ -72,9 +72,9 @@ impl Store {
         revision: u64,
         entries: &[Fragment],
     ) -> Result<bool, String> {
-        let mut state = self.lock()?;
-        state.database.check_revision(revision)?;
-        let mut next = state.database.clone();
+        let mut database = self.lock()?;
+        database.check_revision(revision)?;
+        let mut next = database.clone();
         let mut changed = false;
         for memory_type in MemoryType::ALL {
             let fragments: Vec<_> = entries
@@ -110,10 +110,10 @@ impl Store {
         }
         next.organized_sections = Some(next.section_digest());
         if changed {
-            self.commit(&mut state, next)?;
-        } else if next.organized_sections != state.database.organized_sections {
+            self.commit(&mut database, next)?;
+        } else if next.organized_sections != database.organized_sections {
             write_database(&self.path, &next)?;
-            state.database.organized_sections = next.organized_sections;
+            database.organized_sections = next.organized_sections;
         }
         Ok(changed)
     }
@@ -123,10 +123,12 @@ impl Store {
         changes: Vec<Change>,
         evidence: Evidence,
         revision: u64,
-    ) -> Result<ApplyResult, String> {
+    ) -> Result<Vec<SavedEntry>, String> {
         let valid_source = match evidence.source {
             Source::Auto => true,
-            Source::Manual => changes.iter().all(|change| matches!(change, Change::New(_))),
+            Source::Manual => changes
+                .iter()
+                .all(|change| matches!(change, Change::New(_))),
             Source::Edited => false,
         };
         if !valid_source
@@ -136,20 +138,16 @@ impl Store {
         {
             return Err("个性记忆提交超出允许范围".into());
         }
-        let mut state = self.lock()?;
-        if let Some(receipt) = state
-            .database
+        let mut database = self.lock()?;
+        if let Some(receipt) = database
             .receipts
             .iter()
             .find(|entry| entry.source == evidence.source && entry.key == evidence.key)
         {
-            return Ok(ApplyResult {
-                saved: state.database.saved_entries(&receipt.candidate_ids),
-                snapshot: state.snapshot(),
-            });
+            return Ok(database.saved_entries(&receipt.candidate_ids));
         }
-        state.database.check_revision(revision)?;
-        let mut next = state.database.clone();
+        database.check_revision(revision)?;
+        let mut next = database.clone();
         let mut ids = Vec::new();
         let mut modified = false;
         for change in changes {
@@ -185,7 +183,7 @@ impl Store {
         if modified {
             for kind in MemoryType::ALL {
                 let length = next.section_text(kind).len();
-                if length > MAX_SECTION_BYTES && length > state.database.section_text(kind).len() {
+                if length > MAX_SECTION_BYTES && length > database.section_text(kind).len() {
                     return Err("个性记忆正文已达到存储上限".into());
                 }
             }
@@ -194,12 +192,9 @@ impl Store {
                 key: evidence.key,
                 candidate_ids: ids.clone(),
             });
-            self.commit(&mut state, next)?;
+            self.commit(&mut database, next)?;
         }
-        Ok(ApplyResult {
-            saved: state.database.saved_entries(&ids),
-            snapshot: state.snapshot(),
-        })
+        Ok(database.saved_entries(&ids))
     }
 }
 
@@ -359,8 +354,7 @@ impl Database {
     }
 
     fn push_typed_candidate(&mut self, candidate: Candidate) {
-        // Older readers still present a list of topics. Each new entry gets its own
-        // projection, so its identity and write rules never depend on a topic name.
+        // Keep each entry in its own topic in the existing on-disk format.
         let mut topic = Topic::new(
             self.id(),
             None,

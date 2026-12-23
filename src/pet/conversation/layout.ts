@@ -6,7 +6,7 @@ export interface ConversationMonitor {
   workArea: Rect;
 }
 
-export type ConversationPlacement = "right" | "left" | "below";
+type ConversationPlacement = "right" | "left" | "below";
 
 const fallbackWorkArea: Rect = { x: 0, y: 0, width: 1200, height: 800 };
 const gutter = 8;

@@ -159,12 +159,11 @@ pub(in crate::assistant) fn definition() -> ToolDefinition {
 pub(super) struct ExistingEntry<'a> {
     candidate_id: u64,
     text: &'a str,
-    memory_type: Option<MemoryType>,
+    memory_type: MemoryType,
     source: Source,
     condition: Option<&'a str>,
     project: Option<&'a str>,
     project_path: Option<&'a str>,
-    legacy_topic: Option<&'a str>,
     fact_quotes: &'a [String],
 }
 
@@ -192,7 +191,6 @@ pub(super) fn existing_entries<'a>(
                     condition: topic.condition.as_deref(),
                     project,
                     project_path,
-                    legacy_topic: entry.memory_type.is_none().then_some(topic.title.as_str()),
                     fact_quotes: &entry.fact_quotes,
                 })
         })
@@ -322,7 +320,7 @@ impl Proposal {
                     {
                         return Err(Rejection::InvalidTargetQuote);
                     }
-                } else if existing.source == Source::Edited && existing.memory_type.is_some() {
+                } else if existing.source == Source::Edited {
                     return Err(Rejection::InvalidTargetQuote);
                 }
             }

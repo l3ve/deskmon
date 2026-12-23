@@ -26,7 +26,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const RECENT_MEMORY_MESSAGES: usize = 12;
 pub(super) const MAX_MESSAGE_BYTES: usize = 24_000;
 
 #[derive(Default)]
@@ -1031,27 +1030,6 @@ impl Session {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn recent_memory_context(&self, before: usize) -> Vec<String> {
-        let mut recent: Vec<_> = self
-            .messages
-            .get(self.covered_messages..before.min(self.messages.len()))
-            .unwrap_or_default()
-            .iter()
-            .rev()
-            .filter(|message| message.role == "user")
-            .take(RECENT_MEMORY_MESSAGES)
-            .map(|message| {
-                message
-                    .memory_context
-                    .as_ref()
-                    .unwrap_or(&message.text)
-                    .clone()
-            })
-            .collect();
-        recent.reverse();
-        recent
     }
 
     pub(super) fn set_latest_memory_context(&mut self, context: String) {

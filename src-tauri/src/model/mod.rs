@@ -434,20 +434,6 @@ impl ChatClient {
             })
     }
 
-    pub(crate) async fn complete(
-        &self,
-        key: &str,
-        messages: &[ChatMessage],
-        tools: &[ToolDefinition],
-        cancel: &CancellationToken,
-        trace: Option<&ChatTrace<'_>>,
-        on_text: impl FnMut(&str) + Send,
-    ) -> Result<Completion, String> {
-        self.complete_with_context(key, messages, tools, cancel, trace, on_text)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
     pub(crate) async fn complete_with_context(
         &self,
         key: &str,

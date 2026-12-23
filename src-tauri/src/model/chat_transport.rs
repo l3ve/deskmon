@@ -828,7 +828,7 @@ mod tests {
         });
         let client = ChatClient::for_compatible_test(endpoint).unwrap();
         let completion = client
-            .complete(
+            .complete_with_context(
                 "compatible-test-key",
                 &[ChatMessage::User("测试".into())],
                 &tools(),
@@ -1136,7 +1136,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let mut emitted = String::new();
         let completion = client
-            .complete(
+            .complete_with_context(
                 "sk-test-private",
                 &messages,
                 &tools(),
@@ -1172,7 +1172,7 @@ mod tests {
         let mut emitted = String::new();
         let result = tokio::time::timeout(
             TIMEOUT,
-            client.complete(
+            client.complete_with_context(
                 "sk-test-private",
                 &[],
                 &tools(),
@@ -1187,7 +1187,10 @@ mod tests {
         .await;
         let _ = finished.send(());
         server.join().unwrap();
-        assert_eq!(result.unwrap().unwrap_err(), "已停止 DeepSeek 回复");
+        assert_eq!(
+            result.unwrap().unwrap_err().to_string(),
+            "已停止 DeepSeek 回复"
+        );
         assert_eq!(emitted, "一");
         let events = events.into_inner().unwrap();
         assert_eq!(events[2].0, "llm_stream");
@@ -1202,7 +1205,7 @@ mod tests {
         });
         let client = ChatClient::for_test(endpoint).unwrap();
         let error = client
-            .complete(
+            .complete_with_context(
                 "sk-test-private",
                 &[],
                 &tools(),
@@ -1212,7 +1215,10 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(error, "DeepSeek API Key 无效或没有访问权限，请检查偏好设置");
+        assert_eq!(
+            error.to_string(),
+            "DeepSeek API Key 无效或没有访问权限，请检查偏好设置"
+        );
         server.join().unwrap();
     }
 
@@ -1228,7 +1234,7 @@ mod tests {
         });
         let client = ChatClient::for_test(endpoint).unwrap();
         let error = client
-            .complete(
+            .complete_with_context(
                 "sk-test-private",
                 &[],
                 &tools(),
@@ -1238,7 +1244,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(error, "DeepSeek 服务返回了意外的重定向");
+        assert_eq!(error.to_string(), "DeepSeek 服务返回了意外的重定向");
         server.join().unwrap();
     }
 

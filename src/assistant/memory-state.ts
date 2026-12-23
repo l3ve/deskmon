@@ -1,7 +1,7 @@
 export const memoryTypes = ["个人背景", "偏好与习惯", "持续事项", "常用做法"] as const;
 export type MemoryType = typeof memoryTypes[number];
 
-export interface MemorySection {
+interface MemorySection {
   memoryType: MemoryType;
   text: string;
 }

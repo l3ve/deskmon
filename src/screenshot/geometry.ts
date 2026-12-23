@@ -13,7 +13,7 @@ export interface ScreenshotSize {
   height: number;
 }
 
-export interface ToolbarPlacement extends ScreenshotPoint {
+interface ToolbarPlacement extends ScreenshotPoint {
   insideSelection: boolean;
 }
 

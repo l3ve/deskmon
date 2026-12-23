@@ -1,6 +1,6 @@
 export type PermissionLevel = 0 | 1 | 2;
 export type GlobalPermissionLevel = PermissionLevel | 3;
-export interface DirectoryPermissionRule {
+interface DirectoryPermissionRule {
   path: string;
   level: PermissionLevel;
 }

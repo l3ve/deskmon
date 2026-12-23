@@ -27,7 +27,7 @@ export interface DocumentCollectionStatus {
 
 export type DocumentCollectionRetrievalMode = "bm25" | "vector" | "hybrid";
 
-export type DocumentCollectionSemanticModel =
+type DocumentCollectionSemanticModel =
   | { kind: "checking" }
   | { kind: "missing"; totalBytes: number }
   | { kind: "downloading"; downloadedBytes: number; totalBytes: number }

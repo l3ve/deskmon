@@ -32,11 +32,11 @@ export interface CursorInteractionEnvironment {
   coordinateScale: number;
 }
 
-export interface CursorInteractionSample extends CursorInteractionEnvironment {
+interface CursorInteractionSample extends CursorInteractionEnvironment {
   cursor: Point;
 }
 
-export interface CursorInteractionBlockers {
+interface CursorInteractionBlockers {
   petVisible: boolean;
   movementPaused: boolean;
   focusActive: boolean;

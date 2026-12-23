@@ -1,7 +1,7 @@
 import type { ActivityLevel } from "./types";
 import type { PetMood } from "./slime";
 
-export interface ActivityProfile {
+interface ActivityProfile {
   speed: number;
   runChance: number;
   runSpeedMultiplier: number;

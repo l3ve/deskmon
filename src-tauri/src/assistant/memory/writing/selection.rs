@@ -101,11 +101,7 @@ fn comparison_memories<'a>(snapshot: &'a Snapshot, selected: &str, budget: usize
         .iter()
         .filter(|topic| topic.scope == Scope::Global && topic.condition.is_none())
         .flat_map(|topic| &topic.candidates)
-        .filter(|entry| {
-            entry.available
-                && entry.memory_type.is_some()
-                && !policy::contains_credential(&entry.text)
-        })
+        .filter(|entry| entry.available && !policy::contains_credential(&entry.text))
         .map(|entry| {
             (
                 policy::shared_term(&query, &entry.text.to_lowercase()),

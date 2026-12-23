@@ -872,7 +872,7 @@ pub(crate) async fn assistant_reset(
             return Err("对话已切换，请重试".into());
         }
         let archived = state.start_new_chat(collection_default, super::persistence::now())?;
-        memory::clear_pending(app);
+        memory::cancel_selections(app);
         Ok(archived)
     })?;
     if archived {
