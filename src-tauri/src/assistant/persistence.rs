@@ -55,7 +55,7 @@ impl Store {
         let version: i64 = transaction
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(storage_error)?;
-        if version > 2 {
+        if !(0..=2).contains(&version) {
             return Err("对话存储由更新版本创建，当前版本无法读取".into());
         }
         if version == 0 {
@@ -80,9 +80,11 @@ impl Store {
                 .execute("DELETE FROM conversation", [])
                 .map_err(storage_error)?;
         }
-        transaction
-            .pragma_update(None, "user_version", 2)
-            .map_err(storage_error)?;
+        if version < 2 {
+            transaction
+                .pragma_update(None, "user_version", 2)
+                .map_err(storage_error)?;
+        }
         transaction.commit().map_err(storage_error)?;
         Ok(Self(connection))
     }

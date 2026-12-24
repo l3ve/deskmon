@@ -1081,6 +1081,59 @@ async fn invalid_fragment_assignments_leave_the_conversation_available_for_retry
 }
 
 #[tokio::test]
+async fn lowering_the_summary_limit_rewrites_an_existing_fragment_without_new_messages() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("context-compaction.json");
+    fs::write(&config, r#"{"maxSummaryChars":12}"#).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        let input: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(input["fragmentId"], 1);
+        assert_eq!(input["maxSummaryChars"], 12);
+        assert!(input["sources"].to_string().contains("ORIGINAL-CHECKPOINT"));
+        reply(
+            socket,
+            json!({"content":r#"{"summary":"备份已验证"}"#}),
+            "stop",
+        );
+    });
+    let mut state = Session::open(false, directory.path()).unwrap();
+    add_completed_turn(
+        &mut state,
+        "ORIGINAL-CHECKPOINT",
+        "已验证备份可以正常恢复。沿用历史的备份位置，随后核对日志和关联配置。",
+    );
+    let first = state.begin_compaction(None).unwrap();
+    state
+        .finish_compaction(
+            first.id,
+            Ok(first.fixture_summary(
+                "已验证备份可以正常恢复，沿用历史备份位置，随后核对日志和关联配置",
+            )),
+        )
+        .unwrap();
+
+    let mut job = state.begin_compaction(None).unwrap();
+    job.limits = super::super::compaction::Limits::load(&config).unwrap();
+    let summary = job.run(&client, Ok("sk-test".into())).await.unwrap();
+    state.finish_compaction(job.id, Ok(summary)).unwrap();
+    drop(state);
+    let restored = Session::open(false, directory.path()).unwrap();
+    assert!(
+        matches!(restored.history_messages().next(), Some(ChatMessage::Assistant(text)) if text.contains(r#""fragmentId":1"#) && text.contains("备份已验证") && !text.contains("核对日志"))
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
 async fn configured_fragment_limit_prompts_the_model_to_merge_related_material() {
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("context-compaction.json");

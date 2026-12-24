@@ -286,7 +286,9 @@ impl Session {
         store.restore(|current| {
             let mut saved: SavedSession = serde_json::from_slice(&current.payload)
                 .map_err(|error| format!("无法恢复对话：{error}"))?;
-            if saved.covered > saved.history.len() || saved.covered_messages > saved.messages.len()
+            if saved.covered > saved.history.len()
+                || saved.covered_messages > saved.messages.len()
+                || (saved.covered > 0) != saved.summary.is_some()
             {
                 return Err("归档轮次范围无效".into());
             }
@@ -309,7 +311,7 @@ impl Session {
             session.covered = saved.covered;
             session.covered_messages = saved.covered_messages;
             session.summary = saved.summary.map(|mut summary| {
-                summary.message = summary.fragments.message();
+                summary.restore_message();
                 summary
             });
             session.draft = saved.draft;
@@ -467,7 +469,7 @@ impl Session {
             document_collection_enabled: self.document_collection_enabled,
             attachment_conflict: self.attachment_conflicts.card(),
             context_revision: self.context_revision,
-            can_compact: self.covered < self.history.len(),
+            can_compact: self.summary.is_some() || self.covered < self.history.len(),
             compacting: self.compaction.is_some(),
             context_limit: self.context_limit,
             rejected_draft: self.rejected_draft.clone(),
@@ -977,7 +979,7 @@ impl Session {
         if self.pending_submission.is_some() || self.reply.is_some() || self.compaction.is_some() {
             return Err("请先结束当前回复或压缩".into());
         }
-        if self.covered == self.history.len() {
+        if self.summary.is_none() && self.covered == self.history.len() {
             return Err("当前没有可压缩的历史".into());
         }
         self.next_id += 1;

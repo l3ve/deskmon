@@ -120,7 +120,6 @@ pub(super) fn sources(history: &[Vec<ChatMessage>], from: usize) -> Vec<Source> 
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Fragment {
-    pub(super) id: u64,
     pub(super) summary: String,
     pub(super) sources: Vec<Source>,
 }
@@ -137,14 +136,7 @@ impl Fragments {
         self.next_id += 1;
         let id = self.next_id;
         sources.sort_unstable();
-        self.entries.insert(
-            id,
-            Fragment {
-                id,
-                summary,
-                sources,
-            },
-        );
+        self.entries.insert(id, Fragment { summary, sources });
         id
     }
 
@@ -160,14 +152,7 @@ impl Fragments {
         }
         let target = if let Some(id) = keep {
             sources.sort_unstable();
-            self.entries.insert(
-                id,
-                Fragment {
-                    id,
-                    summary,
-                    sources,
-                },
-            );
+            self.entries.insert(id, Fragment { summary, sources });
             id
         } else {
             self.insert(summary, sources)
@@ -186,16 +171,21 @@ impl Fragments {
         );
     }
 
-    pub(in crate::assistant) fn message(&self) -> ChatMessage {
+    pub(super) fn message(&self, private: bool) -> ChatMessage {
         let entries: Vec<_> = self
             .entries
-            .values()
-            .map(|entry| serde_json::json!({"fragmentId": entry.id, "summary": entry.summary}))
+            .iter()
+            .map(|(id, entry)| serde_json::json!({"fragmentId": id, "summary": entry.summary}))
             .collect();
-        ChatMessage::Assistant(format!(
+        let content = format!(
             "已压缩的对话片段摘要：\n{}",
             serde_json::Value::Array(entries)
-        ))
+        );
+        if private {
+            ChatMessage::ToolHistory { content, private }
+        } else {
+            ChatMessage::Assistant(content)
+        }
     }
 
     pub(in crate::assistant) fn readback(

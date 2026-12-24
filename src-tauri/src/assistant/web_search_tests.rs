@@ -337,7 +337,17 @@ async fn raw_web_search_inputs_are_kept_out_of_history_and_compaction_traces() {
         let input = request["messages"][1]["content"].as_str().unwrap();
         assert!(input.contains("private-query-marker"));
         assert!(input.contains("raw-search-result-marker"));
-        reply_compaction_draft(socket, &request, "此前找到公开资料。");
+        reply_compaction_draft(
+            socket,
+            &request,
+            "此前找到公开资料，检索词 private-query-marker。",
+        );
+        let (socket, request) = recv_request(&listener);
+        assert!(request["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("private-query-marker"));
+        reply(socket, json!({"content":"继续处理。"}), "stop");
     });
     let (requested, _approvals) = tokio::sync::mpsc::unbounded_channel();
     run_web_search_dialogue(&session, &client, 3, requested)
@@ -360,6 +370,14 @@ async fn raw_web_search_inputs_are_kept_out_of_history_and_compaction_traces() {
     let job = session.lock().unwrap().begin_compaction(None).unwrap();
     let summary = job.run(&client, Ok("test-search-key".into())).await;
     assert!(summary.is_ok());
+    let next = {
+        let mut state = session.lock().unwrap();
+        state.finish_compaction(job.id, summary).unwrap();
+        state.begin_reply("继续".into(), "提示".into()).unwrap()
+    };
+    complete_turn(&client, "test-search-key", next, |_| {})
+        .await
+        .unwrap();
     server.join().unwrap();
     let path = std::fs::read_dir(directory)
         .unwrap()
