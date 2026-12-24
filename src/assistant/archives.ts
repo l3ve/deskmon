@@ -108,6 +108,7 @@ export class ConversationArchives {
   private readonly status = element("p", "assistant-archive-status");
   private rows: ArchiveEntry[] = [];
   private busy = false;
+  private catalogRevision = 0;
 
   constructor() {
     const heading = element("h2", "", "对话归档");
@@ -126,7 +127,8 @@ export class ConversationArchives {
   }
 
   update(rows: readonly ArchiveEntry[]): void {
-    if (!this.dialog.open || this.busy) return;
+    if (!this.dialog.open) return;
+    this.catalogRevision += 1;
     this.rows = [...rows];
     this.status.textContent = rows.length ? "" : "暂无已结束的对话";
     this.render();
@@ -138,7 +140,7 @@ export class ConversationArchives {
     this.status.textContent = "正在读取归档…";
     this.render();
     try {
-      this.rows = await invoke<ArchiveEntry[]>("assistant_archives");
+      await this.readRows();
       this.status.textContent = this.rows.length ? "" : "暂无已结束的对话";
     } catch (error) {
       this.status.textContent = String(error);
@@ -155,7 +157,7 @@ export class ConversationArchives {
     this.render();
     try {
       await invoke(command, { id });
-      this.rows = await invoke<ArchiveEntry[]>("assistant_archives");
+      await this.readRows();
       this.status.textContent = this.rows.length ? "" : "暂无已结束的对话";
     } catch (error) {
       this.status.textContent = String(error);
@@ -163,6 +165,12 @@ export class ConversationArchives {
       this.busy = false;
       this.render();
     }
+  }
+
+  private async readRows(): Promise<void> {
+    const revision = this.catalogRevision;
+    const rows = await invoke<ArchiveEntry[]>("assistant_archives");
+    if (revision === this.catalogRevision) this.rows = rows;
   }
 
   private render(): void {

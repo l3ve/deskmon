@@ -307,6 +307,77 @@ async fn ending_the_conversation_during_its_first_reply_preserves_the_sent_turn_
     assert!(session.snapshot().messages.is_empty());
 }
 
+#[tokio::test]
+async fn removing_an_archive_stops_model_continuation_even_during_the_same_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::open(false, directory.path()).unwrap();
+    let now = persistence::now();
+    add_completed_turn(&mut session, "需要引用的对话", "原答复");
+    session.start_new_chat(false, now).unwrap();
+    let (id, job) = session.next_archive_job(now).unwrap().unwrap();
+    session
+        .finish_archive_job(
+            id,
+            now,
+            Ok(super::super::archive::Prepared {
+                title: "旧对话".into(),
+                summary: job.unwrap().fixture_summary("REMOVABLE_SUMMARY"),
+            }),
+        )
+        .unwrap();
+    let mut context = session
+        .begin_reply_with_draft(
+            "继续处理".into(),
+            "提示".into(),
+            vec![DraftPart::Archive { id }],
+        )
+        .unwrap();
+    let session = Arc::new(Mutex::new(session));
+    let validator_session = Arc::clone(&session);
+    context
+        .archive_context
+        .as_mut()
+        .unwrap()
+        .set_validator(move |ids| {
+            validator_session
+                .lock()
+                .unwrap()
+                .require_archive_sources(ids, now)
+        });
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        assert!(request.to_string().contains("REMOVABLE_SUMMARY"));
+        reply(
+            socket,
+            json!({"tool_calls":[{"index":0,"id":"tool","type":"function","function":{"name":"read_dir","arguments":"{\"path\":\"/tmp\"}"}}]}),
+            "tool_calls",
+        );
+    });
+    let result = turn::complete_turn(
+        &client,
+        "key",
+        context,
+        |_| {},
+        |_, _, _| {
+            let result = session.lock().unwrap().remove_archive_reference(id);
+            async move { result.map(|()| "[]".into()) }
+        },
+    )
+    .await;
+    assert!(
+        matches!(result, Err(TurnFailure::Request(error)) if error == super::super::archive::UNAVAILABLE)
+    );
+    server.join().unwrap();
+}
+
 #[test]
 fn an_archive_failure_waits_for_retry_and_a_deleted_archive_cannot_be_published() {
     let directory = tempfile::tempdir().unwrap();

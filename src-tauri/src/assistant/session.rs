@@ -563,6 +563,11 @@ impl Session {
             .map(|reference| reference.title.clone())
     }
 
+    pub(super) fn require_archive_sources(&self, ids: &[u64], now: i64) -> Result<(), String> {
+        ids.iter()
+            .try_for_each(|&id| self.require_archive_source(id, now))
+    }
+
     pub(super) fn read_archive(&self, id: u64, now: i64) -> Result<tool_history::Archive, String> {
         self.require_archive_source(id, now)?;
         let store = self.store.as_ref().ok_or(archive::UNAVAILABLE)?;
@@ -1097,7 +1102,7 @@ impl Session {
             text,
             system_prompt,
             history: self.history_messages().cloned().collect(),
-            archive_context: sources.message(),
+            archive_context: sources.turn(),
             has_history_summary: self.summary.is_some(),
             tool_history: Arc::clone(&self.tool_history),
             cancel,

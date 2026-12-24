@@ -1442,6 +1442,16 @@ async fn send_reserved_draft(
             parts,
             &items,
         )?;
+        if let Some(archives) = &mut context.archive_context {
+            let archive_app = app.clone();
+            let scope = draft_context.scope;
+            archives.set_validator(move |ids| {
+                with_state(&archive_app, |state| {
+                    require_scope(state, scope)?;
+                    state.require_archive_sources(ids, super::persistence::now())
+                })?
+            });
+        }
         context.skills = skills;
         context.memory = memory;
         context.document_collection = draft_context.document_collection;

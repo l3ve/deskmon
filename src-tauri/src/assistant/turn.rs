@@ -79,7 +79,7 @@ pub(super) struct TurnContext {
     pub(super) text: String,
     pub(super) system_prompt: String,
     pub(super) history: Vec<ChatMessage>,
-    pub(super) archive_context: Option<ChatMessage>,
+    pub(super) archive_context: Option<super::archive::TurnContext>,
     pub(super) has_history_summary: bool,
     pub(super) tool_history: Arc<tool_history::Archive>,
     pub(super) cancel: CancellationToken,
@@ -499,7 +499,12 @@ where
         history_availability,
         referenced_archives,
     )];
-    messages.extend(context.archive_context);
+    messages.extend(
+        context
+            .archive_context
+            .iter()
+            .map(|archive| archive.message.clone()),
+    );
     messages.extend(context.history);
     let turn_start = messages.len();
     let original_history_start =
@@ -603,6 +608,9 @@ where
                 .sum::<usize>();
         if context::input_exceeds_window(window, request_tokens) {
             return Err(over_limit(LimitReason::FollowUp));
+        }
+        if let Some(archives) = &context.archive_context {
+            archives.require_sources()?;
         }
         let completion = context
             .requests

@@ -78,6 +78,37 @@ impl Sources {
         self.message()
             .map_or(0, |message| context::message_tokens(&message, 0))
     }
+
+    pub(super) fn turn(&self) -> Option<TurnContext> {
+        self.message().map(|message| TurnContext {
+            message,
+            ids: self.references().map(|reference| reference.id).collect(),
+            validate: None,
+        })
+    }
+}
+
+type SourceValidator = Box<dyn Fn(&[u64]) -> Result<(), String> + Send + Sync>;
+
+pub(super) struct TurnContext {
+    pub(super) message: ChatMessage,
+    ids: Vec<u64>,
+    validate: Option<SourceValidator>,
+}
+
+impl TurnContext {
+    pub(super) fn set_validator(
+        &mut self,
+        validate: impl Fn(&[u64]) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        self.validate = Some(Box::new(validate));
+    }
+
+    pub(super) fn require_sources(&self) -> Result<(), String> {
+        self.validate
+            .as_ref()
+            .map_or(Ok(()), |validate| validate(&self.ids))
+    }
 }
 
 pub(super) struct Lookup {
