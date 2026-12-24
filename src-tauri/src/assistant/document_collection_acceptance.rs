@@ -318,7 +318,7 @@ async fn run_question(
         "sk-synthetic-collection-qa",
         context,
         |text| state.append_reply(id, text).unwrap(),
-        |call, _| async move { Err(format!("验收只使用资料集工具：{}", call.name)) },
+        |call, _, _| async move { Err(format!("验收只使用资料集工具：{}", call.name)) },
     )
     .await;
     state

@@ -5,6 +5,7 @@
 - **规格 Issue** [Deskmon #66](https://github.com/l3ve/deskmon/issues/66)。
 - **交付 PR** [Deskmon #67](https://github.com/l3ve/deskmon/pull/67)。
 - **后续覆盖** [PRD 032](032-ai-context-compaction-fragments.md) 定义按片段归档和回读，以及首次升级时的旧对话清理。
+- **后续覆盖（新增于 2026-12-24）** [PRD 033](033-ai-conversation-archive-references.md) 定义归档后台压缩、主题名、跨对话 `@` 引用和回读。三个月保留期继续适用。
 - **覆盖关系** 补充 [PRD 018 上下文压缩](018-ai-context-compaction.md)的提交条件，更新 [PRD 026 工具历史](026-ai-tool-history-references.md)的保存期限和回读授权，以及 [PRD 015 对话附件](015-ai-conversation-attachments.md)的跨重启生命周期，包含应用内截图附件。审批交互沿用 [PRD 013](013-ai-file-tool-permissions.md)。桌宠与完整对话继续使用 [PRD 023](023-pet-conversation.md)规定的同一对话。
 
 ## 目标与范围

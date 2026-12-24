@@ -7,7 +7,7 @@ import {
   type DocumentCollectionChatState,
 } from "../documentCollectionClient";
 import { ApprovalView, type ApprovalResponse } from "./approval";
-import { ConversationArchives } from "./archives";
+import { ArchiveReferences, ConversationArchives } from "./archives";
 import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
 import { DraftComposer } from "./composer";
 import {
@@ -96,6 +96,15 @@ class AssistantController {
     () => void this.submit(),
     () => this.sharedDraft.selectionChanged(),
   );
+  private readonly archiveReferences = new ArchiveReferences(entries => {
+    this.editor.setArchives(entries);
+    this.archives.update(entries);
+    this.exactUsage = null;
+    this.scheduleDraftCheck();
+  }, error => {
+    this.feedback = error;
+    this.renderError();
+  });
   private readonly sharedDraft = new ConversationDraft("full", this.editor, error => {
     this.feedback = error;
     this.renderError();
@@ -152,7 +161,7 @@ class AssistantController {
     this.send.type = "submit";
 
     const composerBar = element("div", "assistant-composer-bar");
-    this.inputHint.textContent = "Enter 发送 · Shift + Enter 换行 · @ 选择 Skill 或附件";
+    this.inputHint.textContent = "Enter 发送 · Shift + Enter 换行 · @ 选择引用";
     this.inputHint.id = "assistant-input-hint";
     this.attachmentStatus.setAttribute("role", "status");
     this.attachmentStatus.hidden = true;
@@ -165,7 +174,7 @@ class AssistantController {
     const composerHints = element("div", "assistant-composer-hints");
     composerHints.append(this.contextStatus, this.compactDisclosure, this.inputHint, this.attachmentStatus);
     composerBar.append(composerHints, composerActions);
-    this.composer.append(this.error, this.editor.root, composerBar);
+    this.composer.append(this.error, this.archiveReferences.root, this.editor.root, composerBar);
     shell.append(headerGroup, workspace, this.composer);
     root.append(shell, this.memory.dialog, this.archives.dialog);
 
@@ -192,6 +201,7 @@ class AssistantController {
   async start(): Promise<void> {
     try {
       await Promise.all([
+        this.archiveReferences.start(),
         listen<ConversationSnapshot>(CONVERSATION_STATE_EVENT, ({ payload }) => this.accept(payload)),
         listen<PresentationHandoff>(PRESENTATION_HANDOFF_EVENT, ({ payload }) => void this.handoff(payload)),
         listen<number>(PRESENTATION_RESUME_EVENT, ({ payload }) => {
@@ -217,6 +227,7 @@ class AssistantController {
       void this.refresh().then(() => this.scheduleDraftCheck());
       void this.refreshSkills();
       void this.refreshDocumentCollection();
+      void this.archiveReferences.refresh();
     });
   }
 
@@ -315,6 +326,7 @@ class AssistantController {
     const followingReply = this.isFollowingReply();
     const scopeChanged = previous && previous.scopeId !== snapshot.scopeId;
     this.snapshot = snapshot;
+    this.archiveReferences.update(snapshot.scopeId, snapshot.archiveReferences ?? []);
     if (scopeChanged) {
       this.memorySelection.reset();
       this.markdown.clear();
@@ -713,6 +725,7 @@ class AssistantController {
     const usage = this.exactUsage ?? this.estimatedUsage;
     const rejected = snapshot?.rejectedDraft;
     const modelBlocked = Boolean(snapshot?.contextLimit && (!rejected || sameDraft(draft, rejected.parts)));
+    const usesArchives = Boolean(snapshot?.archiveReferences?.length || draft.some(part => part.type === "archive"));
     this.send.disabled = snapshot?.presentation !== "full" || !snapshot.keyConfigured || snapshot.replyRunning || snapshot.compacting || busy || this.pendingDrops > 0
       || Boolean(usage?.blocked) || modelBlocked
       || !draft.length || draft.some(part => part.type === "attachment" && this.removingAttachments.has(part.id));
@@ -722,6 +735,7 @@ class AssistantController {
     this.restore.hidden = !rejected || rejected.id === this.restoredDraftId;
     this.restore.disabled = busy;
     const contextMessage = snapshot?.compacting ? "正在压缩上下文…"
+      : usesArchives && (usage?.blocked || modelBlocked) ? "上下文容量不足，请缩短草稿、移除归档引用或压缩上下文。"
       : usage?.draftTooLarge ? "本轮输入超过发送门槛，请缩短草稿或移除附件。"
       : modelBlocked && !snapshot?.canCompact ? "本轮请求超过模型容量，请缩短草稿或移除附件。"
       : modelBlocked ? "本轮请求超过模型上下文容量，请压缩上下文或新建对话。"

@@ -1,4 +1,5 @@
 import type { Attachment } from "./attachments";
+import { localDateTime, type ArchiveEntry } from "./archives";
 import {
   draftMention,
   draftLength,
@@ -39,6 +40,7 @@ export class DraftComposer {
   private selection: DraftSelection = { start: 0, end: 0 };
   private attachments = new Map<number, Attachment>();
   private skills = new Map<string, SkillEntry>();
+  private archives = new Map<number, ArchiveEntry>();
   private candidates: MentionCandidate[] = [];
   private options: HTMLElement[] = [];
   private menuKey = "";
@@ -77,14 +79,14 @@ export class DraftComposer {
     this.menu.className = "assistant-mention-menu";
     this.menu.id = "assistant-mention-menu";
     this.menu.setAttribute("role", "listbox");
-    this.menu.setAttribute("aria-label", "选择 Skill 或附件");
+    this.menu.setAttribute("aria-label", "选择引用");
     this.menu.hidden = true;
     this.root.append(this.input);
     if (this.referencePopup) {
       this.referenceSearch.type = "search";
-      this.referenceSearch.setAttribute("aria-label", "搜索 Skill 或附件");
+      this.referenceSearch.setAttribute("aria-label", "搜索引用");
       this.referenceSearch.setAttribute("aria-controls", this.menu.id);
-      this.referenceSearch.placeholder = "搜索 Skill 或附件";
+      this.referenceSearch.placeholder = "搜索引用";
       this.referenceSearch.addEventListener("input", () => this.renderMenu());
       this.referenceSearch.addEventListener("keydown", event => this.onMentionKey(event));
       this.referenceSearch.addEventListener("blur", () => { if (this.explicitSelection) this.closeMenu(); });
@@ -191,6 +193,11 @@ export class DraftComposer {
     this.reconcileReferences();
   }
 
+  setArchives(entries: readonly ArchiveEntry[]): void {
+    this.archives = new Map(entries.filter(entry => entry.status === "ready").map(entry => [entry.id, entry]));
+    this.reconcileReferences();
+  }
+
   dropTarget(): DropTarget {
     this.updateSelection();
     return { version: this.revision, selection: { ...this.selection } };
@@ -241,6 +248,9 @@ export class DraftComposer {
     });
     this.input.querySelectorAll<HTMLElement>("[data-skill-id]").forEach(chip => {
       this.updateSkillChip(chip, chip.dataset.skillId ?? "");
+    });
+    this.input.querySelectorAll<HTMLElement>("[data-archive-id]").forEach(chip => {
+      this.updateArchiveChip(chip, Number(chip.dataset.archiveId));
     });
     this.updateSelection();
   }
@@ -350,7 +360,7 @@ export class DraftComposer {
     const chip = document.createElement("span");
     chip.className = attachment
       ? `assistant-inline-attachment assistant-attachment-${attachment.kind}`
-      : "assistant-inline-attachment assistant-inline-skill";
+      : `assistant-inline-attachment assistant-inline-${reference.type}`;
     chip.contentEditable = "false";
     const name = document.createElement("span");
     name.className = "assistant-inline-name";
@@ -370,6 +380,9 @@ export class DraftComposer {
     if (reference.type === "skill") {
       chip.dataset.skillId = reference.id;
       this.updateSkillChip(chip, reference.id);
+    } else if (reference.type === "archive") {
+      chip.dataset.archiveId = String(reference.id);
+      this.updateArchiveChip(chip, reference.id);
     } else if (attachment) {
       chip.dataset.attachmentId = String(attachment.id);
       chip.title = attachment.path;
@@ -378,6 +391,16 @@ export class DraftComposer {
       remove.setAttribute("aria-label", `删除引用 ${attachment.name}`);
     }
     return chip;
+  }
+
+  private updateArchiveChip(chip: HTMLElement, id: number): void {
+    const archive = this.archives.get(id);
+    const name = archive?.title ?? "已失效的对话归档";
+    chip.classList.toggle("is-unavailable", !archive);
+    chip.title = archive ? `${name} · ${localDateTime(archive.endedAt)}` : name;
+    const label = chip.querySelector(".assistant-inline-name");
+    if (label && label.textContent !== name) label.textContent = name;
+    chip.querySelector("button")?.setAttribute("aria-label", `删除归档引用 ${name}`);
   }
 
   private updateSkillChip(chip: HTMLElement, id: string): void {
@@ -448,7 +471,7 @@ export class DraftComposer {
           const mark = node.firstChild;
           if (mark instanceof Text && remaining <= mark.length - 1) return [mark, remaining + 1];
           if (mark instanceof Text) remaining -= mark.length - 1;
-        } else if (node instanceof HTMLElement && ("attachmentId" in node.dataset || "skillId" in node.dataset)) {
+        } else if (node instanceof HTMLElement && ("attachmentId" in node.dataset || "skillId" in node.dataset || "archiveId" in node.dataset)) {
           remaining -= 1;
         }
       }
@@ -467,7 +490,7 @@ export class DraftComposer {
       : this.selection.start === this.selection.end ? draftMention(this.parts, this.selection.start) : null;
     if (mention?.start !== this.dismissedMentionStart) this.dismissedMentionStart = null;
     if (!mention || (!explicit && mention.start === this.dismissedMentionStart)
-      || (!this.referencePopup && !this.attachments.size && !this.skills.size)) {
+      || (!this.referencePopup && !this.attachments.size && !this.skills.size && !this.archives.size)) {
       this.closeMenu();
       return;
     }
@@ -479,7 +502,10 @@ export class DraftComposer {
     const attachments: MentionCandidate[] = [...this.attachments.values()]
       .filter(item => !item.unavailable && !this.excluded.has(item.id) && matches(item.name, item.path))
       .map(({ id, name, path }) => ({ reference: { type: "attachment", id }, name, path }));
-    const candidates = [...skills, ...attachments];
+    const archives: MentionCandidate[] = [...this.archives.values()]
+      .filter(item => item.title && matches(item.title))
+      .map(({ id, title, endedAt }) => ({ reference: { type: "archive", id }, name: title ?? "", path: localDateTime(endedAt) }));
+    const candidates = [...skills, ...attachments, ...archives];
     const key = JSON.stringify([Boolean(explicit), mention, candidates]);
     if (this.mention && this.menuKey === key) return;
     this.mention = mention;
@@ -491,11 +517,12 @@ export class DraftComposer {
     if (!candidates.length) {
       const empty = document.createElement("div");
       empty.className = "assistant-mention-empty";
-      empty.textContent = "没有匹配的 Skill 或附件";
+      empty.textContent = "没有匹配的引用";
       this.menu.append(empty);
     }
     this.renderGroup("Skill", skills);
     this.renderGroup("附件", attachments);
+    this.renderGroup("对话归档", archives);
     this.menu.hidden = false;
     if (this.referencePopup) {
       this.referenceSearch.hidden = !explicit;
@@ -586,6 +613,8 @@ function readDraft(root: ParentNode): DraftPart[] {
         result.push({ type: "attachment", id: Number(child.dataset.attachmentId) });
       } else if (child.dataset.skillId !== undefined) {
         result.push({ type: "skill", id: child.dataset.skillId });
+      } else if (child.dataset.archiveId !== undefined) {
+        result.push({ type: "archive", id: Number(child.dataset.archiveId) });
       } else if ("caretMark" in child.dataset) {
         result.push({ type: "text", text: (child.textContent ?? "").replace(CARET_MARK, "") });
       } else if (child.tagName === "BR") {

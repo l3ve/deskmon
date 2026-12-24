@@ -49,7 +49,7 @@ pub fn run() {
                 app.handle(),
                 document_collection_enabled,
             ));
-            assistant::desktop::start_archive_cleanup(app.handle().clone());
+            assistant::desktop::start_archive_maintenance(app.handle().clone());
             assistant::configure_trace(app.handle(), trace_enabled);
             assistant::document_collection::desktop::initialize(app.handle())?;
             remember::desktop::initialize(app.handle());
@@ -117,6 +117,8 @@ pub fn run() {
             assistant::desktop::assistant_reset,
             assistant::desktop::assistant_archives,
             assistant::desktop::assistant_delete_archive,
+            assistant::desktop::assistant_retry_archive,
+            assistant::desktop::assistant_remove_archive_reference,
             assistant::desktop::assistant_resolve_approval,
             assistant::desktop::assistant_revoke_permissions,
             assistant::desktop::assistant_session_permissions,

@@ -171,15 +171,17 @@ impl Fragments {
         );
     }
 
-    pub(super) fn message(&self, private: bool) -> ChatMessage {
-        let entries: Vec<_> = self
-            .entries
+    pub(in crate::assistant) fn summaries(&self) -> Vec<serde_json::Value> {
+        self.entries
             .iter()
             .map(|(id, entry)| serde_json::json!({"fragmentId": id, "summary": entry.summary}))
-            .collect();
+            .collect()
+    }
+
+    pub(super) fn message(&self, private: bool) -> ChatMessage {
         let content = format!(
             "已压缩的对话片段摘要：\n{}",
-            serde_json::Value::Array(entries)
+            serde_json::Value::Array(self.summaries())
         );
         if private {
             ChatMessage::ToolHistory { content, private }

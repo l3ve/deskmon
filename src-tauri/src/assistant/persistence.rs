@@ -1,6 +1,6 @@
+use super::archive;
 use chrono::{Local, Months, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde::Serialize;
 use std::{fs, path::Path};
 
 pub(super) struct Store(Connection);
@@ -16,14 +16,6 @@ pub(super) struct Checkpoint<'a> {
     pub(super) started: Option<i64>,
     pub(super) payload: &'a [u8],
     pub(super) previous: Option<&'a [u8]>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ArchiveEntry {
-    id: u64,
-    started_at: i64,
-    ended_at: i64,
 }
 
 pub(super) fn now() -> i64 {
@@ -55,7 +47,7 @@ impl Store {
         let version: i64 = transaction
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(storage_error)?;
-        if !(0..=2).contains(&version) {
+        if !(0..=3).contains(&version) {
             return Err("对话存储由更新版本创建，当前版本无法读取".into());
         }
         if version == 0 {
@@ -80,9 +72,17 @@ impl Store {
                 .execute("DELETE FROM conversation", [])
                 .map_err(storage_error)?;
         }
-        if version < 2 {
+        if version < 3 {
             transaction
-                .pragma_update(None, "user_version", 2)
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS archive_compaction (
+                     conversation INTEGER PRIMARY KEY REFERENCES conversation(id) ON DELETE CASCADE,
+                     title TEXT, summary BLOB, error TEXT
+                 );",
+                )
+                .map_err(storage_error)?;
+            transaction
+                .pragma_update(None, "user_version", 3)
                 .map_err(storage_error)?;
         }
         transaction.commit().map_err(storage_error)?;
@@ -176,19 +176,12 @@ impl Store {
                 |row| row.get::<_, i64>(0),
             )
             .map_err(storage_error)? as usize;
-        for (position, record) in records
-            .encoded_from(offset)
-            .map_err(storage_error)?
-            .into_iter()
-            .enumerate()
-        {
-            transaction
-                .execute(
-                    "INSERT INTO tool_record VALUES (?1, ?2, ?3)",
-                    params![id, (offset + position) as i64, record],
-                )
-                .map_err(storage_error)?;
-        }
+        append_tool_records(
+            &transaction,
+            id,
+            offset,
+            records.encoded_from(offset).map_err(storage_error)?,
+        )?;
         transaction.commit().map_err(storage_error)
     }
 
@@ -219,6 +212,7 @@ impl Store {
         next_payload: &[u8],
         now: i64,
         unsent_screenshots: impl Iterator<Item = u64>,
+        final_tool_records: (usize, Vec<Vec<u8>>),
     ) -> Result<(), String> {
         let expires = Local
             .timestamp_millis_opt(now)
@@ -234,6 +228,16 @@ impl Store {
         }.map_err(storage_error)?;
         if changed != 1 {
             return Err("当前对话的存档已变化，请重新打开 Deskmon".into());
+        }
+        if old.started.is_some() {
+            transaction
+                .execute(
+                    "INSERT INTO archive_compaction (conversation) VALUES (?1)",
+                    [old.id as i64],
+                )
+                .map_err(storage_error)?;
+            let (offset, records) = final_tool_records;
+            append_tool_records(&transaction, old.id as i64, offset, records)?;
         }
         for asset in unsent_screenshots {
             transaction
@@ -252,18 +256,116 @@ impl Store {
         transaction.commit().map_err(storage_error)
     }
 
-    pub(super) fn archives(&self) -> Result<Vec<ArchiveEntry>, String> {
-        let mut statement = self.0.prepare("SELECT id, started, ended FROM conversation WHERE ended IS NOT NULL ORDER BY ended DESC, id DESC").map_err(storage_error)?;
+    pub(super) fn archives(&self, now: i64) -> Result<Vec<archive::Entry>, String> {
+        let mut statement = self
+            .0
+            .prepare(
+                "SELECT c.id, c.started, c.ended, a.conversation IS NOT NULL, a.title, a.error
+             FROM conversation c LEFT JOIN archive_compaction a ON a.conversation = c.id
+             WHERE c.expires > ?1 ORDER BY c.ended DESC, c.id DESC",
+            )
+            .map_err(storage_error)?;
         let rows = statement
-            .query_map([], |row| {
-                Ok(ArchiveEntry {
+            .query_map([now], |row| {
+                let tracked: bool = row.get(3)?;
+                let title: Option<String> = row.get(4)?;
+                let error: Option<String> = row.get(5)?;
+                let status = if title.is_some() {
+                    archive::Status::Ready
+                } else if error.is_some() {
+                    archive::Status::Failed
+                } else if tracked {
+                    archive::Status::Pending
+                } else {
+                    archive::Status::Unavailable
+                };
+                Ok(archive::Entry {
                     id: row.get::<_, i64>(0)? as u64,
                     started_at: row.get(1)?,
                     ended_at: row.get(2)?,
+                    title,
+                    error,
+                    status,
                 })
             })
             .map_err(storage_error)?;
         rows.collect::<Result<_, _>>().map_err(storage_error)
+    }
+
+    pub(super) fn pending_archive(&self, now: i64) -> Result<Option<(u64, Vec<u8>)>, String> {
+        self.0.query_row(
+            "SELECT c.id, c.payload FROM archive_compaction a JOIN conversation c ON c.id = a.conversation
+             WHERE a.title IS NULL AND a.error IS NULL AND c.expires > ?1 ORDER BY c.id LIMIT 1",
+            [now], |row| Ok((row.get::<_, i64>(0)? as u64, row.get(1)?)),
+        ).optional().map_err(storage_error)
+    }
+
+    pub(super) fn finish_archive(
+        &self,
+        id: u64,
+        now: i64,
+        result: Result<archive::Prepared, String>,
+    ) -> Result<bool, String> {
+        let (title, summary, error) = match result {
+            Ok(prepared) => (
+                Some(prepared.title),
+                Some(serde_json::to_vec(&prepared.summary).map_err(storage_error)?),
+                None,
+            ),
+            Err(error) => (None, None, Some(error)),
+        };
+        self.0
+            .execute(
+                "UPDATE archive_compaction SET title = ?3, summary = ?4, error = ?5
+             WHERE conversation = ?1 AND title IS NULL AND error IS NULL
+               AND EXISTS (SELECT 1 FROM conversation WHERE id = ?1 AND expires > ?2)",
+                params![id as i64, now, title, summary, error],
+            )
+            .map(|changed| changed != 0)
+            .map_err(storage_error)
+    }
+
+    pub(super) fn retry_archive(&self, id: u64, now: i64) -> Result<(), String> {
+        let changed = self.0.execute(
+            "UPDATE archive_compaction SET error = NULL WHERE conversation = ?1 AND error IS NOT NULL
+               AND EXISTS (SELECT 1 FROM conversation WHERE id = ?1 AND expires > ?2)",
+            params![id as i64, now],
+        ).map_err(storage_error)?;
+        (changed == 1)
+            .then_some(())
+            .ok_or_else(|| "这条归档已失效或无需重试".into())
+    }
+
+    pub(super) fn archive_summary(
+        &self,
+        id: u64,
+        now: i64,
+    ) -> Result<Option<(String, Vec<u8>)>, String> {
+        self.0.query_row(
+            "SELECT a.title, a.summary FROM archive_compaction a JOIN conversation c ON c.id = a.conversation
+             WHERE c.id = ?1 AND c.expires > ?2 AND a.title IS NOT NULL",
+            params![id as i64, now], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(storage_error)
+    }
+
+    pub(super) fn archive_payload(&self, id: u64, now: i64) -> Result<Vec<u8>, String> {
+        self.0
+            .query_row(
+                "SELECT payload FROM conversation WHERE id = ?1 AND expires > ?2",
+                params![id as i64, now],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?
+            .ok_or_else(|| archive::UNAVAILABLE.into())
+    }
+
+    pub(super) fn archive_available(&self, id: u64, now: i64) -> Result<bool, String> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM archive_compaction a JOIN conversation c ON c.id = a.conversation
+              WHERE c.id = ?1 AND c.expires > ?2 AND a.title IS NOT NULL)",
+            params![id as i64, now], |row| row.get(0),
+        ).map_err(storage_error)
     }
 
     pub(super) fn delete(&self, id: u64) -> Result<(), String> {
@@ -280,10 +382,27 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn clean_expired(&self, now: i64) -> Result<(), String> {
+    pub(super) fn clean_expired(&self, now: i64) -> Result<bool, String> {
         self.0
             .execute("DELETE FROM conversation WHERE expires <= ?1", [now])
-            .map_err(storage_error)?;
-        Ok(())
+            .map(|changed| changed > 0)
+            .map_err(storage_error)
     }
+}
+
+fn append_tool_records(
+    transaction: &rusqlite::Transaction<'_>,
+    conversation: i64,
+    offset: usize,
+    records: Vec<Vec<u8>>,
+) -> Result<(), String> {
+    for (position, record) in records.into_iter().enumerate() {
+        transaction
+            .execute(
+                "INSERT INTO tool_record VALUES (?1, ?2, ?3)",
+                params![conversation, (offset + position) as i64, record],
+            )
+            .map_err(storage_error)?;
+    }
+    Ok(())
 }

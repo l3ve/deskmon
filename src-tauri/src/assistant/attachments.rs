@@ -41,6 +41,7 @@ pub(crate) enum DraftPart {
     Text { text: String },
     Attachment { id: u64 },
     Skill { id: String },
+    Archive { id: u64 },
 }
 
 impl DraftPart {
@@ -52,6 +53,13 @@ impl DraftPart {
                 _ => None,
             })
             .collect()
+    }
+
+    pub(super) fn archive_ids(parts: &[Self]) -> impl Iterator<Item = u64> + '_ {
+        parts.iter().filter_map(|part| match part {
+            Self::Archive { id } => Some(*id),
+            _ => None,
+        })
     }
 }
 
@@ -299,13 +307,18 @@ impl Shelf {
 
     #[cfg(test)]
     pub(super) fn resolve(&self, parts: Vec<DraftPart>) -> Result<Draft, String> {
-        self.resolve_with_skills(parts, |_| Err("所选 Skill 已不可用，请更新引用".into()))
+        self.resolve_references(
+            parts,
+            |_| Err("所选 Skill 已不可用，请更新引用".into()),
+            |_| Err(super::archive::UNAVAILABLE.into()),
+        )
     }
 
-    pub(super) fn resolve_with_skills<'a>(
+    pub(super) fn resolve_references<'a>(
         &self,
         parts: Vec<DraftPart>,
         skill_name: impl Fn(&str) -> Result<&'a str, String>,
+        archive_title: impl Fn(u64) -> Result<&'a str, String>,
     ) -> Result<Draft, String> {
         let mut items = Vec::<Attachment>::new();
         let mut numbers = HashMap::new();
@@ -338,6 +351,9 @@ impl Shelf {
                 }
                 DraftPart::Skill { id } => {
                     display.push_str(&format!("[Skill：{}]", skill_name(&id)?));
+                }
+                DraftPart::Archive { id } => {
+                    display.push_str(&format!("[对话归档：{}]", archive_title(id)?));
                 }
             }
         }

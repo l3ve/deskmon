@@ -499,6 +499,23 @@
   content: "◇";
 }
 
+.assistant-inline-archive::before {
+  content: "↪";
+}
+
+.assistant-archive-references:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 5rem;
+  overflow: auto;
+  pointer-events: auto;
+}
+
+.assistant-archive-references .assistant-inline-archive {
+  max-width: 100%;
+}
+
 .assistant-inline-name,
 .assistant-shelf-insert span,
 .assistant-mention-option > * {
@@ -787,6 +804,12 @@
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
+}
+
+.assistant-archive-info {
+  display: grid;
+  gap: 0.2rem;
+  overflow-wrap: anywhere;
 }
 
 .assistant-archive-header h2 {

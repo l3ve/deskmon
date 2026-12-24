@@ -137,6 +137,330 @@ fn upgrading_legacy_conversations_clears_the_current_chat_and_archives_once() {
     assert_eq!(reopened.snapshot().messages[0].text, "新聊天");
 }
 
+#[tokio::test]
+async fn a_short_archived_conversation_resumes_preparation_and_gets_a_topic() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = persistence::now();
+    let mut session = Session::open(false, directory.path()).unwrap();
+    add_completed_turn(&mut session, "退款？", "可以。");
+    session.start_new_chat(false, now).unwrap();
+    assert!(session.snapshot().messages.is_empty());
+    let entries = serde_json::to_value(session.archive_entries(now).unwrap()).unwrap();
+    assert_eq!(entries[0]["status"], "pending");
+    drop(session);
+
+    let session = Session::open(false, directory.path()).unwrap();
+    let (id, job) = session.next_archive_job(now).unwrap().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        assert!(request.to_string().contains("退款？"));
+        reply_compaction_draft(socket, &request, "已确认可以申请退款。");
+        let (socket, request) = recv_request(&listener);
+        assert!(request.to_string().contains("已确认可以申请退款。"));
+        reply(
+            socket,
+            json!({"content":"{\"title\":\"退款方案\"}"}),
+            "stop",
+        );
+    });
+    let result = job
+        .unwrap()
+        .run_archive(&client, Ok("test-key".into()))
+        .await;
+    session.finish_archive_job(id, now, result).unwrap();
+    server.join().unwrap();
+    let entries = serde_json::to_value(session.archive_entries(now).unwrap()).unwrap();
+    assert_eq!(entries[0]["title"], "退款方案");
+    assert_eq!(entries[0]["status"], "ready");
+    assert!(session.next_archive_job(now).unwrap().is_none());
+    assert!(session.snapshot().messages.is_empty());
+}
+
+#[tokio::test]
+async fn a_sent_archive_reference_reaches_follow_up_requests_until_the_source_is_deleted() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::open(false, directory.path()).unwrap();
+    let now = persistence::now();
+    add_completed_turn(&mut session, "PRIVATE_ORIGINAL", "已确定方案。");
+    session.start_new_chat(false, now).unwrap();
+    let (id, job) = session.next_archive_job(now).unwrap().unwrap();
+    session
+        .finish_archive_job(
+            id,
+            now,
+            Ok(super::super::archive::Prepared {
+                title: "旧方案".into(),
+                summary: job.unwrap().fixture_summary("ARCHIVE_SUMMARY"),
+            }),
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        for expected in [true, true, false] {
+            let (socket, request) = recv_request(&listener);
+            let payload = request.to_string();
+            assert_eq!(
+                payload.matches("ARCHIVE_SUMMARY").count(),
+                usize::from(expected)
+            );
+            assert!(!payload.contains("PRIVATE_ORIGINAL"));
+            reply(socket, json!({"content":"收到"}), "stop");
+        }
+    });
+    let turn = session
+        .begin_reply_with_draft(
+            "继续".into(),
+            "提示".into(),
+            vec![DraftPart::Archive { id }, DraftPart::Archive { id }],
+        )
+        .unwrap();
+    let turn_id = turn.id;
+    session
+        .finish_reply(
+            turn_id,
+            complete_turn(&client, "key", turn, |_| {})
+                .await
+                .map_err(|error| error.to_string()),
+        )
+        .unwrap();
+    session.checkpoint();
+    drop(session);
+
+    let mut session = Session::open(false, directory.path()).unwrap();
+    let follow_up = session
+        .begin_reply("展开第二步".into(), "提示".into())
+        .unwrap();
+    let turn_id = follow_up.id;
+    session
+        .finish_reply(
+            turn_id,
+            complete_turn(&client, "key", follow_up, |_| {})
+                .await
+                .map_err(|error| error.to_string()),
+        )
+        .unwrap();
+    session.delete_archive(id).unwrap();
+    let after_delete = session
+        .begin_reply("继续第三步".into(), "提示".into())
+        .unwrap();
+    complete_turn(&client, "key", after_delete, |_| {})
+        .await
+        .unwrap();
+    server.join().unwrap();
+    assert!(session
+        .snapshot()
+        .messages
+        .iter()
+        .any(|message| message.text == "继续"));
+}
+
+#[tokio::test]
+async fn ending_the_conversation_during_its_first_reply_preserves_the_sent_turn_for_archiving() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::open(false, directory.path()).unwrap();
+    let pending = session
+        .begin_reply("正在处理的约定".into(), "提示".into())
+        .unwrap();
+    session.append_reply(pending.id, "已经收到请求。").unwrap();
+    let now = persistence::now();
+    session.start_new_chat(false, now).unwrap();
+    let (_, job) = session.next_archive_job(now).unwrap().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        let payload = request.to_string();
+        assert!(payload.contains("正在处理的约定"));
+        assert!(payload.contains("已经收到请求。"));
+        reply_compaction_draft(socket, &request, "约定尚在处理。");
+        let (socket, _) = recv_request(&listener);
+        reply(
+            socket,
+            json!({"content":"{\"title\":\"待处理约定\"}"}),
+            "stop",
+        );
+    });
+    job.unwrap()
+        .run_archive(&client, Ok("test-key".into()))
+        .await
+        .unwrap();
+    server.join().unwrap();
+    assert!(session.snapshot().messages.is_empty());
+}
+
+#[test]
+fn an_archive_failure_waits_for_retry_and_a_deleted_archive_cannot_be_published() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::open(false, directory.path()).unwrap();
+    let now = persistence::now();
+    add_completed_turn(&mut session, "归档请求", "答复");
+    session.start_new_chat(false, now).unwrap();
+    let (id, _) = session.next_archive_job(now).unwrap().unwrap();
+    assert!(session
+        .finish_archive_job(id, now, Err("模拟模型失败".into()))
+        .unwrap());
+    drop(session);
+
+    let session = Session::open(false, directory.path()).unwrap();
+    let entries = serde_json::to_value(session.archive_entries(now).unwrap()).unwrap();
+    assert_eq!(entries[0]["status"], "failed");
+    assert_eq!(entries[0]["error"], "模拟模型失败");
+    assert!(session.next_archive_job(now).unwrap().is_none());
+    session.retry_archive(id, now).unwrap();
+    let (retried, job) = session.next_archive_job(now).unwrap().unwrap();
+    assert_eq!(retried, id);
+    session.delete_archive(id).unwrap();
+    assert!(!session
+        .finish_archive_job(
+            id,
+            now,
+            Ok(super::super::archive::Prepared {
+                title: "晚到的归档".into(),
+                summary: job.unwrap().fixture_summary("迟到摘要"),
+            })
+        )
+        .unwrap());
+    assert!(session.archive_entries(now).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn archive_readback_distinguishes_equal_fragment_ids_and_respects_scoped_approval() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut state = Session::open(false, directory.path()).unwrap();
+    let now = persistence::now();
+    let mut ids = Vec::new();
+    for original in ["SOURCE_ONE_ORIGINAL", "SOURCE_TWO_ORIGINAL"] {
+        add_completed_turn(&mut state, original, "归档历史");
+        state.start_new_chat(false, now).unwrap();
+        let (id, job) = state.next_archive_job(now).unwrap().unwrap();
+        state
+            .finish_archive_job(
+                id,
+                now,
+                Ok(super::super::archive::Prepared {
+                    title: "同名归档".into(),
+                    summary: job.unwrap().fixture_summary("可引用摘要"),
+                }),
+            )
+            .unwrap();
+        ids.push(id);
+    }
+    let [first, second] = ids[..] else {
+        unreachable!()
+    };
+    state.set_presentation(Presentation::Full, None);
+    let turn = state
+        .begin_reply_with_draft(
+            "请核对原话".into(),
+            "提示".into(),
+            vec![
+                DraftPart::Archive { id: first },
+                DraftPart::Archive { id: second },
+            ],
+        )
+        .unwrap();
+    let turn_id = turn.id;
+    let state = Mutex::new(state);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        let payload = request.to_string();
+        assert!(!payload.contains("SOURCE_ONE_ORIGINAL"));
+        assert!(!payload.contains("SOURCE_TWO_ORIGINAL"));
+        let calls = [first, second].into_iter().enumerate().map(|(index, id)| json!({
+            "index":index, "id":format!("scope-{index}"), "type":"function", "function":{
+                "name":"read_content_fragment", "arguments":json!({"archiveId":id,"fragmentId":1}).to_string()
+            }
+        })).collect::<Vec<_>>();
+        reply(socket, json!({"tool_calls":calls}), "tool_calls");
+        let (socket, request) = recv_request(&listener);
+        let payload = request.to_string();
+        assert!(payload.contains("SOURCE_ONE_ORIGINAL"));
+        assert!(!payload.contains("SOURCE_TWO_ORIGINAL"));
+        assert!(payload.contains("用户拒绝"));
+        reply(socket, json!({"content":"已核对。"}), "stop");
+    });
+    turn::complete_turn(
+        &client,
+        "key",
+        turn,
+        |_| {},
+        |call, _, room| {
+            let state = &state;
+            async move {
+                let source = super::super::archive::Lookup::parse(&call)?.unwrap();
+                let (authorization, reader) = {
+                    let mut state = state.lock().unwrap();
+                    let reader = state.read_archive(source.id, now)?;
+                    let access = source.access(&reader)?.unwrap();
+                    let authorization = state.authorize_tool(
+                        turn_id,
+                        PermissionRequest {
+                            invocation_id: call.id,
+                            tool_name: call.name,
+                            requirement: permissions::PermissionRequirement::ConversationArchive(
+                                access.key,
+                            ),
+                        },
+                        &ToolPermissions::default(),
+                    )?;
+                    let card = state.snapshot().approval.unwrap();
+                    let revision = state.presentation_revision();
+                    let decision = if source.id == first {
+                        ApprovalDecision::Once
+                    } else {
+                        ApprovalDecision::Deny
+                    };
+                    state.resolve_approval_from(
+                        Presentation::Full,
+                        revision,
+                        card.id,
+                        decision,
+                        None,
+                    )?;
+                    (authorization, reader)
+                };
+                if !authorization.decision.unwrap().await.unwrap() {
+                    return Err("用户拒绝".into());
+                }
+                state
+                    .lock()
+                    .unwrap()
+                    .require_archive_source(source.id, now)?;
+                reader.execute(source.call, room)
+            }
+        },
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+}
+
 #[test]
 fn failed_archive_checkpoint_keeps_the_original_model_history() {
     let directory = tempfile::tempdir().unwrap();
@@ -249,7 +573,7 @@ async fn archive_originals_reach_the_model_only_after_the_user_approves() {
             "sk-test",
             context,
             |_| {},
-            |call, _| {
+            |call, _, _| {
                 let decision = {
                     let mut session = session.lock().unwrap();
                     let scope = session.archive_lookup_access(&call).unwrap().unwrap();
@@ -729,7 +1053,7 @@ async fn run_reminder_dialogue(
         "sk-test",
         context,
         |_| {},
-        |call, _| async move {
+        |call, _, _| async move {
             tools::reminders::prepare(&call)
                 .expect("countdown tool")?
                 .execute(
@@ -1033,7 +1357,7 @@ async fn merged_fragment_ids_redirect_after_restart_and_return_original_order() 
         "sk-test",
         reply,
         |_| {},
-        |call, _| async move {
+        |call, _, _| async move {
             assert_eq!(call.id, "target");
             Ok(String::new())
         },
@@ -1221,7 +1545,7 @@ async fn an_unknown_window_provider_can_reject_and_restore_the_original_structur
         "sk-test",
         next,
         |_| panic!("provider should reject the request"),
-        |_, _| async { panic!("no tool should execute") },
+        |_, _, _| async { panic!("no tool should execute") },
     )
     .await;
     assert!(matches!(
@@ -1345,7 +1669,7 @@ async fn tool_history_uses_the_serialized_record_to_split_mixed_results_at_the_l
         "sk-test",
         first,
         |_| {},
-        |call, _| async move {
+        |call, _, _| async move {
             // The empty-result record is 65 estimated tokens. Each 中 adds one token.
             let length = match call.id.as_str() {
                 "reminder_0" => 958,
@@ -1480,7 +1804,7 @@ async fn archived_tool_history_can_be_found_after_compaction_and_expires_on_rese
         "sk-test",
         first,
         |_| {},
-        |_, _| std::future::ready(Ok(original.clone())),
+        |_, _, _| std::future::ready(Ok(original.clone())),
     )
     .await
     .unwrap();
@@ -1499,7 +1823,7 @@ async fn archived_tool_history_can_be_found_after_compaction_and_expires_on_rese
         "sk-test",
         follow_up,
         |_| {},
-        |call, _| async move {
+        |call, _, _| async move {
             if tool_history::is_lookup(&call.name) {
                 return Ok(String::new());
             }
@@ -1522,7 +1846,7 @@ async fn archived_tool_history_can_be_found_after_compaction_and_expires_on_rese
         "sk-test",
         next,
         |_| {},
-        |_, _| async { panic!("a stale archive read must return a tool error") },
+        |_, _, _| async { panic!("a stale archive read must return a tool error") },
     )
     .await
     .unwrap();
@@ -1575,7 +1899,7 @@ async fn real_deepseek_compacts_updates_and_recalls_a_fragment() {
         &key,
         next,
         |_| {},
-        |call, _| {
+        |call, _, _| {
             assert!(tool_history::is_fragment_read(&call.name));
             read.store(true, std::sync::atomic::Ordering::Relaxed);
             std::future::ready(Ok(String::new()))
@@ -1614,7 +1938,7 @@ async fn real_deepseek_answers_from_short_history_and_recalls_archived_result() 
         &key,
         first,
         |_| {},
-        |call, _| async move {
+        |call, _, _| async move {
             if call.name != "read_file" {
                 return Err("此验收只提供两个读取文件的工具结果".into());
             }
@@ -1652,7 +1976,7 @@ async fn real_deepseek_answers_from_short_history_and_recalls_archived_result() 
         &key,
         follow_up,
         |_| {},
-        |_, _| async { Err("请用历史记录，文件已不可读取".into()) },
+        |_, _, _| async { Err("请用历史记录，文件已不可读取".into()) },
     )
     .await
     .unwrap();
@@ -1670,7 +1994,7 @@ async fn real_deepseek_answers_from_short_history_and_recalls_archived_result() 
         &key,
         follow_up,
         |_| {},
-        |call, _| async move {
+        |call, _, _| async move {
             if tool_history::is_lookup(&call.name) {
                 Ok(String::new())
             } else {
@@ -1730,7 +2054,7 @@ async fn oversized_tool_result_stops_the_follow_up_request_and_retains_the_opera
         "sk-test",
         next,
         |_| {},
-        |_, _| async { Ok("内".repeat(1_048_576)) },
+        |_, _, _| async { Ok("内".repeat(1_048_576)) },
     )
     .await;
     assert!(matches!(
@@ -3785,7 +4109,7 @@ async fn run_memory_acceptance_reply(
         |text| {
             session.append_reply(id, text).unwrap();
         },
-        |_, _| async { Err("此验收仅提供个性记忆写入".into()) },
+        |_, _, _| async { Err("此验收仅提供个性记忆写入".into()) },
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -4082,9 +4406,13 @@ async fn complete_turn(
     context: TurnContext,
     on_text: impl FnMut(&str) + Send,
 ) -> Result<TurnResult, String> {
-    turn::complete_turn(client, key, context, on_text, |call, cancel| async move {
-        execute_unchecked_tool(call, &cancel).await
-    })
+    turn::complete_turn(
+        client,
+        key,
+        context,
+        on_text,
+        |call, cancel, _| async move { execute_unchecked_tool(call, &cancel).await },
+    )
     .await
     .map_err(|error| error.to_string())
 }
@@ -4513,7 +4841,7 @@ async fn the_model_turn_waits_for_file_approval_before_reading_and_continuing() 
         "sk-test",
         context,
         |_| {},
-        move |call, cancel| {
+        move |call, cancel, _| {
             let permissions = executor_permissions.clone();
             let requested = requested.take().unwrap();
             async move {
@@ -4639,7 +4967,7 @@ async fn a_colloquial_question_receives_work_history_despite_repeated_keyword_ma
         "sk-test",
         context,
         |text| state.append_reply(id, text).unwrap(),
-        |_, _| async { panic!("the first model request already has the local evidence") },
+        |_, _, _| async { panic!("the first model request already has the local evidence") },
     )
     .await
     .unwrap();
@@ -4724,7 +5052,7 @@ async fn document_collection_question_cites_the_original_passage_and_opens_the_c
         "sk-test",
         context,
         |text| state.append_reply(id, text).unwrap(),
-        |_, _| async { panic!("the collection uses only its own authorization") },
+        |_, _, _| async { panic!("the collection uses only its own authorization") },
     )
     .await
     .unwrap();
@@ -4996,7 +5324,7 @@ async fn document_collection_uses_chinese_keywords_across_files_and_respects_the
             "sk-test",
             context,
             |text| state.append_reply(id, text).unwrap(),
-            |_, _| async { panic!("all requested tools belonged to the collection") },
+            |_, _, _| async { panic!("all requested tools belonged to the collection") },
         )
         .await
         .unwrap();
@@ -5154,7 +5482,7 @@ async fn all_orders_are_checked_across_batches_with_evidence_and_file_issues() {
         "sk-test",
         context,
         |text| state.append_reply(id, text).unwrap(),
-        |_, _| async { panic!("the check must use the enabled collection") },
+        |_, _, _| async { panic!("the check must use the enabled collection") },
     )
     .await
     .unwrap();
@@ -5289,7 +5617,7 @@ async fn an_early_answer_reports_partial_files_inside_the_requested_file_group()
             "sk-test",
             context,
             |text| state.append_reply(id, text).unwrap(),
-            |_, _| async { panic!("the check must use the enabled collection") },
+            |_, _, _| async { panic!("the check must use the enabled collection") },
         )
         .await
         .unwrap();
@@ -5431,7 +5759,7 @@ async fn read_dir_returns_listing_to_the_model_after_permission_check() {
         "sk-test",
         context,
         |_| {},
-        |call, cancel| async move {
+        |call, cancel, _| async move {
             tools::execute_call(
                 &call,
                 &cancel,
@@ -5909,7 +6237,7 @@ async fn attachment_body_is_sent_once_then_retained_as_a_reference_only() {
         "sk-test",
         context,
         |_| {},
-        |call, _| async move {
+        |call, _, _| async move {
             assert_eq!(call.name, "edit_file");
             Ok("changed".into())
         },
@@ -6145,7 +6473,7 @@ async fn attachment_read_tool_uses_current_turn_body_for_both_directory_permissi
             "sk-test",
             context,
             |_| {},
-            |call, _| {
+            |call, _, _| {
                 let result = edits
                     .read(&call)
                     .and_then(|read| read.ok_or("expected attachment".into()));
@@ -6254,7 +6582,7 @@ async fn follow_up_edit_uses_previous_attachment_path_and_still_requires_write_p
             "sk-test",
             context,
             |_| {},
-            |call, cancel| {
+            |call, cancel, _| {
                 let expected = canonical.clone();
                 let checked = checked.clone();
                 let result = async move {
@@ -6340,7 +6668,7 @@ async fn skill_catalog_and_latest_selected_bodies_follow_the_model_turn_boundary
         .remove(0);
     let draft = state
         .attachments
-        .resolve_with_skills(
+        .resolve_references(
             vec![
                 DraftPart::Skill {
                     id: "explicit".into(),
@@ -6348,6 +6676,7 @@ async fn skill_catalog_and_latest_selected_bodies_follow_the_model_turn_boundary
                 DraftPart::Attachment { id: item.id },
             ],
             |id| skills.name(id),
+            |_| Err("归档不可用".into()),
         )
         .unwrap();
     let loaded = draft.load(true, 64_000).unwrap();
@@ -6412,7 +6741,7 @@ async fn skill_catalog_and_latest_selected_bodies_follow_the_model_turn_boundary
         "sk-test",
         context,
         |text| state.append_reply(turn_id, text).unwrap(),
-        |_, _| async { panic!("load_skill is scoped to the conversation turn") },
+        |_, _, _| async { panic!("load_skill is scoped to the conversation turn") },
     )
     .await
     .unwrap();

@@ -52,7 +52,9 @@ export class ApprovalView {
         this.heading.textContent = "对话归档回读授权";
         if (card.archive) {
           const started = card.archive.startedAt;
-          const source = started === null ? "当前对话" : `当前对话 · ${new Date(started).toLocaleString()}`;
+          const source = card.archive.sourceTitle
+            ? `归档 · ${card.archive.sourceTitle}`
+            : started === null ? "当前对话" : `当前对话 · ${new Date(started).toLocaleString()}`;
           this.details.append(
             element("p", "", source),
             element("p", "assistant-approval-path", card.archive.description),

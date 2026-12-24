@@ -75,20 +75,44 @@ pub(super) fn is_fragment_read(name: &str) -> bool {
     name == READ_FRAGMENT
 }
 
-pub(super) fn fragment_page(call: &ToolCall) -> Option<(u64, String)> {
+pub(super) fn fragment_page(call: &ToolCall) -> Option<(Option<u64>, u64, String)> {
     if !is_fragment_read(&call.name) {
         return None;
     }
-    let request: FragmentRequest = serde_json::from_str(&call.arguments).ok()?;
-    Some((request.fragment_id, request.cursor?))
+    let source = super::archive::Lookup::parse(call).ok()?;
+    let request: FragmentRequest = serde_json::from_str(
+        source
+            .as_ref()
+            .map_or(&call.arguments, |source| &source.call.arguments),
+    )
+    .ok()?;
+    Some((
+        source.map(|source| source.id),
+        request.fragment_id,
+        request.cursor?,
+    ))
 }
 
-pub(super) fn next_fragment_page(content: &str) -> Option<(u64, String)> {
+pub(super) fn next_fragment_page(
+    archive_id: Option<u64>,
+    content: &str,
+) -> Option<(Option<u64>, u64, String)> {
     let response: serde_json::Value = serde_json::from_str(content).ok()?;
     Some((
+        archive_id,
         response["fragmentId"].as_u64()?,
         response["nextCursor"].as_str()?.into(),
     ))
+}
+
+pub(super) fn with_archive_source(mut tool: ToolDefinition, include: bool) -> ToolDefinition {
+    if include {
+        tool.parameters["properties"]["archiveId"] = json!({
+            "type":"integer", "minimum":0,
+            "description":"读取已引用的对话归档时，填写它的 archiveId。读取当前对话时省略。"
+        });
+    }
+    tool
 }
 
 pub(super) fn fragment_definition() -> ToolDefinition {

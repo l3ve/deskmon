@@ -1,4 +1,5 @@
 mod approval;
+mod archive;
 mod attachment_edit;
 mod attachments;
 mod compaction;

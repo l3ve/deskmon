@@ -444,7 +444,7 @@ async fn run_search_for(
         |text| {
             session.lock().unwrap().append_reply(id, text).unwrap();
         },
-        |call, cancel| async move {
+        |call, cancel, _| async move {
             let mut result = tool_set
                 .execute(
                     &call,
@@ -785,7 +785,7 @@ async fn compatible_dialogue_still_offers_ordinary_tools_on_its_last_model_reque
         "test-key",
         context,
         |_| {},
-        |_, _| {
+        |_, _, _| {
             executed += 1;
             std::future::ready(Ok("{}".into()))
         },

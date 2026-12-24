@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ArrowUp, createElement as createLucideElement, Maximize2, Square } from "lucide";
 import { ApprovalView, type ApprovalResponse } from "../../assistant/approval";
 import { DraftComposer } from "../../assistant/composer";
+import { ArchiveReferences } from "../../assistant/archives";
 import {
   completePresentationHandoff, CONVERSATION_STATE_EVENT, ConversationDraft,
   PRESENTATION_HANDOFF_EVENT, PRESENTATION_RESUME_EVENT,
@@ -76,6 +77,10 @@ class PetConversation {
     () => this.draft.selectionChanged(),
     this.referencePopup,
   );
+  private readonly archiveReferences = new ArchiveReferences(entries => {
+    this.editor.setArchives(entries);
+    this.render();
+  }, error => this.report(error));
   private readonly context: PetConversationContext;
   private readonly input = this.editor.root.querySelector<HTMLElement>('[role="textbox"]')!;
   private readonly draft = new ConversationDraft("pet", this.editor, message => this.report(message));
@@ -155,7 +160,8 @@ class PetConversation {
     this.feedback.className = "pet-conversation-feedback";
     this.feedback.dataset.petHitRegion = "";
     this.feedback.setAttribute("role", "status");
-    this.panel.append(this.reply.root, this.approval.root, this.composerBar, this.referencePopup, this.feedback);
+    this.archiveReferences.root.dataset.petHitRegion = "";
+    this.panel.append(this.reply.root, this.approval.root, this.archiveReferences.root, this.composerBar, this.referencePopup, this.feedback);
     options.root.append(this.panel);
     if (typeof ResizeObserver === "function") {
       new ResizeObserver(() => void this.project()).observe(this.panel);
@@ -177,6 +183,7 @@ class PetConversation {
   async start(): Promise<void> {
     await Promise.all([
       this.context.start(),
+      this.archiveReferences.start(),
       listen<ConversationSnapshot>(CONVERSATION_STATE_EVENT, ({ payload }) => this.accept(payload)),
       listen<PetWindowReset>("deskmon-pet-window-reset", ({ payload }) => this.resetAnchor(payload)),
       listen<PresentationHandoff>(PRESENTATION_HANDOFF_EVENT, ({ payload }) => void this.handoff(payload)),
@@ -292,6 +299,7 @@ class PetConversation {
       this.panel.inert = false;
     }
     this.snapshot = snapshot;
+    this.archiveReferences.update(snapshot.scopeId, snapshot.archiveReferences ?? []);
     this.requests.update(snapshot, this.environment?.visible === true);
     const attachmentKey = JSON.stringify(snapshot.attachments);
     if (attachmentKey !== this.attachmentKey) {

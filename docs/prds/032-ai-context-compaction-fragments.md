@@ -5,6 +5,7 @@
 - **实施规格** [Deskmon #75](https://github.com/l3ve/deskmon/issues/75)。
 - **覆盖关系** 实施后更新 [PRD 018](018-ai-context-compaction.md) 的历史压缩规则及 [PRD 028](028-ai-conversation-persistence-and-archive.md) 的压缩原文归档和回读范围。继续沿用 PRD 018 的发送门槛和超限恢复、[PRD 026](026-ai-tool-history-references.md) 的工具记录及 PRD 028 的对话生命周期。
 - **设计决策** [对话上下文按内容片段压缩](../adr/0001-fragment-based-context-compaction.md)。
+- **关联需求（新增于 2026-12-24）** [PRD 033](033-ai-conversation-archive-references.md) 将内容片段用于结束对话后的后台压缩和跨对话引用。
 
 ## 用户目标
 

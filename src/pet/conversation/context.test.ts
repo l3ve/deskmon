@@ -242,8 +242,8 @@ describe("桌宠对话的输入上下文", () => {
     await Promise.resolve();
 
     expect(root.querySelector('[aria-label="更多输入选项"]')).toBeNull();
-    root.querySelector<HTMLButtonElement>('[aria-label="引用附件或 Skill"]')!.click();
-    const search = root.querySelector<HTMLInputElement>('[aria-label="搜索 Skill 或附件"]')!;
+    root.querySelector<HTMLButtonElement>('[aria-label="插入引用"]')!.click();
+    const search = root.querySelector<HTMLInputElement>('[aria-label="搜索引用"]')!;
     expect(document.activeElement).toBe(search);
     expect(root.querySelector('[role="listbox"]')?.textContent).not.toMatch(/不可用|已停用/);
     search.value = "摘录";

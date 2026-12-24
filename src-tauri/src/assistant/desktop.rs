@@ -1,5 +1,6 @@
 use super::{
     approval::{ApprovalPreview, ArchiveApproval},
+    archive,
     attachment_edit::{ConflictDecision, EditModel, TurnEdits},
     attachments::{
         self, AddedAttachments, Draft, DraftFailure, DraftPart, DropPreflight, ScreenshotAttachment,
@@ -44,11 +45,12 @@ use tauri::{
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
     WindowEvent,
 };
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const WINDOW: &str = "assistant";
 const STATE_EVENT: &str = "deskmon-assistant-state";
+const ARCHIVES_EVENT: &str = "deskmon-assistant-archives";
 const HANDOFF_EVENT: &str = "deskmon-assistant-presentation-request";
 const RESUME_EVENT: &str = "deskmon-assistant-presentation-resume";
 
@@ -64,10 +66,12 @@ pub(crate) struct Assistant {
     trace_access: Mutex<()>,
     presentation_access: AsyncMutex<()>,
     handoff: Mutex<Handoff>,
+    archive_ready: Notify,
 }
 
 struct DesktopState {
     session: Session,
+    active_archive: Option<(u64, CancellationToken)>,
 }
 
 impl Assistant {
@@ -84,11 +88,15 @@ impl Assistant {
             })
             .unwrap_or_else(|error| Session::unavailable(document_collection_enabled, error));
         Self {
-            state: Mutex::new(DesktopState { session }),
+            state: Mutex::new(DesktopState {
+                session,
+                active_archive: None,
+            }),
             key_access: Mutex::default(),
             trace_access: Mutex::default(),
             presentation_access: AsyncMutex::default(),
             handoff: Mutex::default(),
+            archive_ready: Notify::new(),
         }
     }
 }
@@ -244,21 +252,75 @@ pub(crate) fn release_session_attachments(app: &AppHandle) {
     }
 }
 
-pub(crate) fn start_archive_cleanup(app: AppHandle) {
+pub(crate) fn start_archive_maintenance(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        let shared = app.state::<Assistant>();
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            timer.tick().await;
-            if let Err(error) = with_state(&app, |state| {
-                state.clean_archives(super::persistence::now())
-            })
-            .and_then(|result| result)
-            {
-                eprintln!("无法清理对话归档：{error}");
+            tokio::select! {
+                _ = timer.tick() => {
+                    match with_state(&app, |state| state.clean_archives(super::persistence::now())).and_then(|result| result) {
+                        Ok(true) => { let _ = app.emit(ARCHIVES_EVENT, ()); }
+                        Ok(false) => {}
+                        Err(error) => eprintln!("无法清理对话归档：{error}"),
+                    }
+                },
+                _ = shared.archive_ready.notified() => {},
+            }
+            loop {
+                match prepare_next_archive(&app).await {
+                    Ok(true) => {
+                        let _ = app.emit(ARCHIVES_EVENT, ());
+                    }
+                    Ok(false) => break,
+                    Err(error) => {
+                        eprintln!("无法保存归档压缩结果：{error}");
+                        break;
+                    }
+                }
             }
         }
     });
+}
+
+async fn prepare_next_archive(app: &AppHandle) -> Result<bool, String> {
+    let shared = app.state::<Assistant>();
+    let pending = {
+        let mut state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
+        let pending = state.session.next_archive_job(super::persistence::now())?;
+        state.active_archive = pending
+            .as_ref()
+            .and_then(|(id, result)| result.as_ref().ok().map(|job| (*id, job.cancel.clone())));
+        pending
+    };
+    let Some((id, job)) = pending else {
+        return Ok(false);
+    };
+    let result = async {
+        let mut job = job?;
+        let client = model_preferences(app)?.chat_model()?;
+        let directory = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| error.to_string())?;
+        job.limits = super::compaction::Limits::load(&directory.join("context-compaction.json"))?;
+        job.record_start(&client);
+        job.run_archive(&client, read_required_key(app, client.provider()).await)
+            .await
+    }
+    .await;
+    let mut state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
+    state.active_archive = None;
+    state
+        .session
+        .finish_archive_job(id, super::persistence::now(), result)?;
+    Ok(true)
+}
+
+fn archive_changed(app: &AppHandle) {
+    let _ = app.emit(ARCHIVES_EVENT, ());
+    app.state::<Assistant>().archive_ready.notify_one();
 }
 
 pub(crate) async fn open_notification_request(
@@ -876,6 +938,7 @@ pub(crate) async fn assistant_reset(
         Ok(archived)
     })?;
     if archived {
+        archive_changed(app);
         memory::organize_after_conversation(app);
     }
     Ok(())
@@ -884,8 +947,8 @@ pub(crate) async fn assistant_reset(
 #[tauri::command]
 pub(crate) fn assistant_archives(
     window: WebviewWindow,
-) -> Result<Vec<super::persistence::ArchiveEntry>, String> {
-    require_window(&window, WINDOW)?;
+) -> Result<Vec<super::archive::Entry>, String> {
+    window_presentation(window.label())?;
     with_state(window.app_handle(), |state| {
         state.archive_entries(super::persistence::now())
     })?
@@ -894,7 +957,46 @@ pub(crate) fn assistant_archives(
 #[tauri::command]
 pub(crate) fn assistant_delete_archive(window: WebviewWindow, id: u64) -> Result<(), String> {
     require_window(&window, WINDOW)?;
-    with_state(window.app_handle(), |state| state.delete_archive(id))?
+    let app = window.app_handle();
+    {
+        let shared = app.state::<Assistant>();
+        let state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
+        state.session.delete_archive(id)?;
+        if let Some((_, cancel)) = state
+            .active_archive
+            .as_ref()
+            .filter(|(active, _)| *active == id)
+        {
+            cancel.cancel();
+        }
+    }
+    archive_changed(app);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn assistant_retry_archive(window: WebviewWindow, id: u64) -> Result<(), String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle();
+    with_state(app, |state| {
+        state.retry_archive(id, super::persistence::now())
+    })??;
+    archive_changed(app);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn assistant_remove_archive_reference(
+    window: WebviewWindow,
+    scope_id: u64,
+    id: u64,
+) -> Result<(), String> {
+    let owner = window_presentation(window.label())?;
+    update(window.app_handle(), |state| {
+        state.require_presentation(owner)?;
+        require_scope(state, scope_id)?;
+        state.remove_archive_reference(id)
+    })
 }
 
 #[tauri::command]
@@ -1042,6 +1144,7 @@ struct DraftContext {
     revision: u64,
     system_prompt: String,
     history_tokens: usize,
+    referenced_archives: bool,
     has_attachment_history: bool,
     tool_history: tool_history::Availability,
     authored: String,
@@ -1076,6 +1179,7 @@ impl DraftContext {
             client.supports_web_search(),
             self.document_collection.is_some(),
             self.tool_history,
+            self.referenced_archives,
         );
         let tools = turn::request_tools(
             client,
@@ -1083,6 +1187,7 @@ impl DraftContext {
             memory,
             self.document_collection.is_some(),
             self.tool_history,
+            self.referenced_archives,
         );
         let fixed =
             context::message_tokens(&system, 0) + context::tool_tokens(&tools) + user_tokens;
@@ -1112,16 +1217,18 @@ async fn resolve_draft(
         has_attachment_history,
         tool_history,
         document_collection,
+        archives,
     ) = with_state(app, |state| {
-        (
+        Ok::<_, String>((
             state.scope_id(),
             state.context_revision(),
             state.history_tokens(),
             state.has_attachment_history(),
             state.tool_history_availability(),
             state.document_collection_for_turn(published),
-        )
-    })?;
+            state.reference_sources(parts, super::persistence::now())?,
+        ))
+    })??;
     // This is a local attachment/Skill byte ceiling. History uses the token budget.
     let budget = client
         .attachment_text_budget_bytes()
@@ -1131,7 +1238,8 @@ async fn resolve_draft(
         scope,
         revision,
         system_prompt,
-        history_tokens,
+        history_tokens: history_tokens + archives.tokens(),
+        referenced_archives: archives.references().next().is_some(),
         has_attachment_history,
         tool_history,
         authored,
@@ -1140,9 +1248,11 @@ async fn resolve_draft(
     };
     let draft = with_state(app, |state| {
         context.require_current(state)?;
-        state
-            .attachments
-            .resolve_with_skills(parts.to_vec(), |id| skills.name(id))
+        state.attachments.resolve_references(
+            parts.to_vec(),
+            |id| skills.name(id),
+            |id| archives.title(id),
+        )
     })??;
     Ok((context, draft, skills))
 }
@@ -1381,15 +1491,33 @@ async fn run_reply(
     let requests = requests.as_ref();
     let archive_permits = Mutex::new(BTreeMap::new());
     let archive_permits = &archive_permits;
+    let archive_readers = Mutex::new(BTreeMap::new());
+    let archive_readers = &archive_readers;
     let result = turn::run(
         context,
         connection,
         |text| {
             let _ = update(app, |state| state.append_reply(id, text));
         },
-        |call, cancel| async move {
+        |call, cancel, room| async move {
             if tool_history::is_lookup(&call.name) {
-                authorize_archive_read(app, id, &call, &cancel, archive_permits).await?;
+                if let Some(source) = archive::Lookup::parse(&call)? {
+                    let (access, title) =
+                        with_archive_reader(app, &source, archive_readers, |state, reader| {
+                            Ok((source.access(reader)?, state.archive_title(source.id)))
+                        })?;
+                    authorize_archive_read(app, id, &call, &cancel, archive_permits, access, title)
+                        .await?;
+                    if cancel.is_cancelled() {
+                        return Err(tools::CANCELLED.into());
+                    }
+                    return with_archive_reader(app, &source, archive_readers, |_, reader| {
+                        reader.execute(source.call.clone(), room)
+                    });
+                }
+                let access = with_state(app, |state| state.archive_lookup_access(&call))??;
+                authorize_archive_read(app, id, &call, &cancel, archive_permits, access, None)
+                    .await?;
                 return Ok(String::new());
             }
             update(app, |state| state.record_tool_start(id, &call))?;
@@ -1444,14 +1572,36 @@ async fn run_reply(
     });
 }
 
+fn with_archive_reader<T>(
+    app: &AppHandle,
+    source: &archive::Lookup,
+    readers: &Mutex<BTreeMap<u64, tool_history::Archive>>,
+    action: impl FnOnce(&Session, &tool_history::Archive) -> Result<T, String>,
+) -> Result<T, String> {
+    with_state(app, |state| {
+        let now = super::persistence::now();
+        state.require_archive_source(source.id, now)?;
+        let mut readers = readers.lock().map_err(|_| "归档原文暂不可用")?;
+        let reader = match readers.entry(source.id) {
+            std::collections::btree_map::Entry::Occupied(reader) => reader.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(state.read_archive(source.id, now)?)
+            }
+        };
+        action(state, reader)
+    })?
+}
+
 async fn authorize_archive_read(
     app: &AppHandle,
     turn: u64,
     call: &ToolCall,
     cancel: &CancellationToken,
     permits: &Mutex<BTreeMap<String, CancellationToken>>,
+    access: Option<tool_history::LookupAccess>,
+    source_title: Option<String>,
 ) -> Result<(), String> {
-    let Some(scope) = with_state(app, |state| state.archive_lookup_access(call))?? else {
+    let Some(scope) = access else {
         return Ok(());
     };
     {
@@ -1475,6 +1625,7 @@ async fn authorize_archive_read(
             &call.id,
             ApprovalPreview::ConversationArchive(ArchiveApproval {
                 started_at: state.started_at(),
+                source_title,
                 description: scope.description,
             }),
         )
