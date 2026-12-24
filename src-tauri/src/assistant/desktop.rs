@@ -915,9 +915,15 @@ pub(crate) fn assistant_compact(
     require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     let client = model_preferences(&app)?.chat_model()?;
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    let limits = super::compaction::Limits::load(&data_dir.join("context-compaction.json"))?;
     let job = update(&app, |state| {
         state.require_presentation(Presentation::Full)?;
-        let job = state.begin_compaction(estimated_limit.then_some(LimitReason::Estimated))?;
+        let mut job = state.begin_compaction(estimated_limit.then_some(LimitReason::Estimated))?;
+        job.limits = limits;
         job.record_start(&client);
         Ok(job)
     })?;
@@ -1445,7 +1451,7 @@ async fn authorize_archive_read(
     cancel: &CancellationToken,
     permits: &Mutex<BTreeMap<String, CancellationToken>>,
 ) -> Result<(), String> {
-    let Some(scope) = tool_history::lookup_access(call)? else {
+    let Some(scope) = with_state(app, |state| state.archive_lookup_access(call))?? else {
         return Ok(());
     };
     {

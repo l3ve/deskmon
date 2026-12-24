@@ -109,6 +109,7 @@ class AssistantController {
   private readonly inputHint = element("small", "assistant-hint");
   private readonly attachmentStatus = element("small", "assistant-hint assistant-attachment-status");
   private readonly contextStatus = element("small", "assistant-hint assistant-context-status");
+  private readonly compactDisclosure = element("small", "assistant-hint");
   private readonly send = action("发送", "assistant-primary");
   private readonly compact = action("压缩上下文");
   private readonly restore = action("恢复上次草稿");
@@ -156,10 +157,13 @@ class AssistantController {
     this.attachmentStatus.setAttribute("role", "status");
     this.attachmentStatus.hidden = true;
     this.contextStatus.setAttribute("role", "status");
+    this.compactDisclosure.id = "assistant-compact-disclosure";
+    this.compactDisclosure.textContent = "压缩时，需合并或更新的旧片段原文会发送给当前模型核对。";
+    this.compact.setAttribute("aria-describedby", this.compactDisclosure.id);
     const composerActions = element("div", "assistant-actions");
     composerActions.append(this.restore, this.stopReply, this.compact, this.send);
     const composerHints = element("div", "assistant-composer-hints");
-    composerHints.append(this.contextStatus, this.inputHint, this.attachmentStatus);
+    composerHints.append(this.contextStatus, this.compactDisclosure, this.inputHint, this.attachmentStatus);
     composerBar.append(composerHints, composerActions);
     this.composer.append(this.error, this.editor.root, composerBar);
     shell.append(headerGroup, workspace, this.composer);
@@ -517,6 +521,7 @@ class AssistantController {
     setText(this.emptyState, snapshot ? "输入消息开始对话。" : "正在读取对话…");
     const reply = snapshot?.attachmentConflict ? "等待处理附件修改冲突…"
       : snapshot?.approval?.kind === "webSearch" ? "等待网页搜索授权…"
+      : snapshot?.approval?.kind === "conversationArchive" ? "等待对话归档回读授权…"
       : snapshot?.approval ? "等待文件授权…" : "正在回复…";
     setText(this.replyStatus, snapshot?.replyRunning ? reply : "");
     this.replyStatus.classList.toggle("is-responding", Boolean(snapshot?.replyRunning));
@@ -713,6 +718,7 @@ class AssistantController {
       || !draft.length || draft.some(part => part.type === "attachment" && this.removingAttachments.has(part.id));
     this.compact.hidden = !snapshot?.canCompact && !this.hasContextLimit();
     this.compact.disabled = !snapshot?.keyConfigured || !snapshot.canCompact || snapshot.replyRunning || snapshot.compacting || busy;
+    this.compactDisclosure.hidden = this.compact.hidden || this.compact.disabled;
     this.restore.hidden = !rejected || rejected.id === this.restoredDraftId;
     this.restore.disabled = busy;
     const contextMessage = snapshot?.compacting ? "正在压缩上下文…"

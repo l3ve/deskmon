@@ -2,7 +2,8 @@ use super::{
     approval::{ApprovalCard, ApprovalPreview, ApprovalPreviews},
     attachment_edit::{ConflictCard, ConflictDecision, Conflicts},
     attachments::{Attachment, DraftFailure, DraftPart, SavedShelf, ScreenshotAttachment, Shelf},
-    context::{self, Compaction, LimitReason, Summary},
+    compaction::{Compaction, Readback, Summary},
+    context::{self, LimitReason},
     document_collection::{self, Citation},
     execution,
     memory::turn::{Feedback as MemoryFeedback, Staged as StagedMemory},
@@ -307,16 +308,21 @@ impl Session {
                 .collect();
             session.covered = saved.covered;
             session.covered_messages = saved.covered_messages;
-            session.summary = saved.summary;
+            session.summary = saved.summary.map(|mut summary| {
+                summary.message = summary.fragments.message();
+                summary
+            });
             session.draft = saved.draft;
             session.attachments =
                 Shelf::restore(saved.attachments, |id| store.screenshot(current.id, id))?;
             session.tool_history = Arc::new(tool_history::Archive::restore(
                 store.tool_records(current.id)?,
             )?);
-            session
-                .tool_history
-                .add_turns(session.archive_text(0, session.covered)?);
+            if let Some(summary) = &session.summary {
+                session
+                    .tool_history
+                    .install_fragments(session.fragment_readback(summary, session.covered)?);
+            }
             session.next_id = saved.next_id;
             session.last_saved = Some(current.payload);
             session.document_collection_enabled = saved.document_collection_enabled;
@@ -461,7 +467,7 @@ impl Session {
             document_collection_enabled: self.document_collection_enabled,
             attachment_conflict: self.attachment_conflicts.card(),
             context_revision: self.context_revision,
-            can_compact: self.summary.is_some() || self.covered < self.history.len(),
+            can_compact: self.covered < self.history.len(),
             compacting: self.compaction.is_some(),
             context_limit: self.context_limit,
             rejected_draft: self.rejected_draft.clone(),
@@ -914,14 +920,12 @@ impl Session {
         self.started
     }
 
-    fn archive_text(&self, from: usize, to: usize) -> Result<Vec<String>, String> {
-        self.history[from..to]
+    fn fragment_readback(&self, summary: &Summary, covered: usize) -> Result<Readback, String> {
+        let history: Vec<_> = self.history[..covered]
             .iter()
-            .map(|turn| {
-                serde_json::to_string(&turn.messages)
-                    .map_err(|error| format!("无法整理归档原文：{error}"))
-            })
-            .collect()
+            .map(|turn| turn.messages.as_slice())
+            .collect();
+        summary.fragments.readback(&history)
     }
 
     fn history_messages(&self) -> impl Iterator<Item = &ChatMessage> {
@@ -946,6 +950,13 @@ impl Session {
         self.tool_history.availability(self.history_messages())
     }
 
+    pub(super) fn archive_lookup_access(
+        &self,
+        call: &ToolCall,
+    ) -> Result<Option<tool_history::LookupAccess>, String> {
+        self.tool_history.lookup_access(call)
+    }
+
     pub(super) fn context_revision(&self) -> u64 {
         self.context_revision
     }
@@ -966,7 +977,7 @@ impl Session {
         if self.pending_submission.is_some() || self.reply.is_some() || self.compaction.is_some() {
             return Err("请先结束当前回复或压缩".into());
         }
-        if self.summary.is_none() && self.covered == self.history.len() {
+        if self.covered == self.history.len() {
             return Err("当前没有可压缩的历史".into());
         }
         self.next_id += 1;
@@ -978,7 +989,14 @@ impl Session {
             id,
             cancel,
             trace: self.trace_scope().compaction(id),
-            history: self.history_messages().cloned().collect(),
+            history: self
+                .history
+                .iter()
+                .map(|turn| turn.messages.clone())
+                .collect(),
+            covered: self.covered,
+            previous: self.summary.clone(),
+            limits: Default::default(),
             has_attachment_reference: self.has_attachment_history(),
             reason: self.context_limit.or(reason),
             before: self.history_tokens(),
@@ -1001,10 +1019,10 @@ impl Session {
         self.compaction = None;
         let trace = self.trace_scope().compaction(id);
         match result.and_then(|summary| {
-            self.archive_text(self.covered, self.history.len())
-                .map(|turns| (summary, turns))
+            self.fragment_readback(&summary, self.history.len())
+                .map(|readback| (summary, readback))
         }) {
-            Ok((summary, turns)) => {
+            Ok((summary, readback)) => {
                 let previous_summary = self.summary.replace(summary);
                 let previous_covered = std::mem::replace(&mut self.covered, self.history.len());
                 let previous_messages =
@@ -1017,7 +1035,7 @@ impl Session {
                     trace.record("context_compaction_finished", || json!({"status":"failed"}));
                     return Ok(());
                 }
-                self.tool_history.add_turns(turns);
+                self.tool_history.install_fragments(readback);
                 self.context_revision += 1;
                 self.context_limit = None;
                 trace.record(

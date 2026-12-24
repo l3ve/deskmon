@@ -1,6 +1,7 @@
 mod approval;
 mod attachment_edit;
 mod attachments;
+mod compaction;
 mod context;
 pub(crate) mod desktop;
 pub(crate) mod document_collection;

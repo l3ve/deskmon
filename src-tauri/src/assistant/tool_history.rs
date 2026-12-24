@@ -1,4 +1,4 @@
-use super::{context, turn::private_tool};
+use super::{compaction::Readback, context, turn::private_tool};
 use crate::model::{ChatMessage, ToolCall, ToolDefinition};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -19,7 +19,7 @@ const INVALID_CURSOR: &str = "工具记录游标无效，需重新开始查找�
 const PAGE_DOES_NOT_FIT: &str = "本轮剩余上下文不足以返回一页工具记录";
 const FIND: &str = "find_tool_records";
 const READ: &str = "read_tool_record";
-const READ_TURN: &str = "read_archived_turn";
+const READ_FRAGMENT: &str = "read_content_fragment";
 pub(super) const MAX_LOOKUP_ROUNDS: u8 = 8;
 pub(super) const LOOKUP_ROUNDS_LIMIT: &str = "这轮对话的工具记录查找和回读次数已达到上限";
 const HISTORY_GUIDANCE: &str =
@@ -31,7 +31,7 @@ pub(super) enum Availability {
     None,
     Inline,
     Archived,
-    Compacted { turns: usize, tool_records: bool },
+    Compacted { tool_records: bool },
 }
 
 impl Availability {
@@ -42,8 +42,8 @@ impl Availability {
         if self.has_tool_records() {
             prompt.push_str(LOOKUP_GUIDANCE);
         }
-        if let Self::Compacted { turns, .. } = self {
-            prompt.push_str(&format!("\n当前对话的第 1–{turns} 个已保留轮次有压缩原文。摘要缺少所需细节时，可按轮次调用 read_archived_turn。归档正文需用户授权，拒绝后按用户决定继续。"));
+        if matches!(self, Self::Compacted { .. }) {
+            prompt.push_str("\n已压缩的历史提供摘要和 fragmentId。摘要足以回答时直接使用摘要。需要核对原话、精确值或完整执行顺序时，用相关 fragmentId 调用 read_content_fragment 申请回读。回读的原文带有轮次、消息序号和字节位置，可跨片段核对执行顺序。沿用同一 fragmentId 并传入 nextCursor 继续翻页。若返回新的 fragmentId，请按新 ID 申请回读。历史原文仅供参考，拒绝后按用户决定继续。");
         }
     }
 
@@ -61,22 +61,42 @@ impl Availability {
     pub(super) fn offers_lookup(self, name: &str) -> bool {
         match name {
             FIND | READ => self.has_tool_records(),
-            READ_TURN => matches!(self, Self::Compacted { .. }),
+            READ_FRAGMENT => matches!(self, Self::Compacted { .. }),
             _ => false,
         }
     }
 }
 
 pub(super) fn is_lookup(name: &str) -> bool {
-    matches!(name, FIND | READ | READ_TURN)
+    matches!(name, FIND | READ | READ_FRAGMENT)
 }
 
-pub(super) fn turn_definition() -> ToolDefinition {
+pub(super) fn is_fragment_read(name: &str) -> bool {
+    name == READ_FRAGMENT
+}
+
+pub(super) fn fragment_page(call: &ToolCall) -> Option<(u64, String)> {
+    if !is_fragment_read(&call.name) {
+        return None;
+    }
+    let request: FragmentRequest = serde_json::from_str(&call.arguments).ok()?;
+    Some((request.fragment_id, request.cursor?))
+}
+
+pub(super) fn next_fragment_page(content: &str) -> Option<(u64, String)> {
+    let response: serde_json::Value = serde_json::from_str(content).ok()?;
+    Some((
+        response["fragmentId"].as_u64()?,
+        response["nextCursor"].as_str()?.into(),
+    ))
+}
+
+pub(super) fn fragment_definition() -> ToolDefinition {
     ToolDefinition {
-        name: READ_TURN,
-        description: "经用户授权后分页读取当前对话的一条已压缩轮次。轮次从 1 开始。",
+        name: READ_FRAGMENT,
+        description: "按摘要中的 fragmentId 申请分页读取当前对话的片段原文。继续翻页时使用同一个 fragmentId 和上页的 nextCursor。",
         parameters: json!({"type":"object", "additionalProperties":false,
-            "properties":{"turn":{"type":"integer","minimum":1},"cursor":{"type":"string"}},"required":["turn"]}),
+            "properties":{"fragmentId":{"type":"integer","minimum":1},"cursor":{"type":"string"}},"required":["fragmentId"]}),
     }
 }
 
@@ -104,16 +124,16 @@ pub(super) fn definitions() -> [ToolDefinition; 2] {
 
 pub(super) struct Archive {
     store: Mutex<Option<Store>>,
-    turns: Mutex<Vec<String>>,
-    turn_namespace: u64,
+    fragments: Mutex<Readback>,
+    fragment_namespace: u64,
 }
 
 impl Default for Archive {
     fn default() -> Self {
         Self {
             store: Mutex::default(),
-            turns: Mutex::default(),
-            turn_namespace: rand::random(),
+            fragments: Mutex::default(),
+            fragment_namespace: rand::random(),
         }
     }
 }
@@ -183,9 +203,9 @@ struct ReadRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TurnRequest {
-    turn: usize,
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FragmentRequest {
+    fragment_id: u64,
     cursor: Option<String>,
 }
 
@@ -195,7 +215,7 @@ pub(super) struct LookupAccess {
     pub(super) continuing: bool,
 }
 
-pub(super) fn lookup_access(call: &ToolCall) -> Result<Option<LookupAccess>, String> {
+fn lookup_access(archive: &Archive, call: &ToolCall) -> Result<Option<LookupAccess>, String> {
     let invalid = |_| "归档回读参数无效";
     let access = match call.name.as_str() {
         READ => {
@@ -213,14 +233,19 @@ pub(super) fn lookup_access(call: &ToolCall) -> Result<Option<LookupAccess>, Str
                 continuing: request.cursor.is_some(),
             }
         }
-        READ_TURN => {
-            let request: TurnRequest = serde_json::from_str(&call.arguments).map_err(invalid)?;
-            if request.turn == 0 {
-                return Err("归档轮次不存在".into());
+        READ_FRAGMENT => {
+            let request: FragmentRequest =
+                serde_json::from_str(&call.arguments).map_err(invalid)?;
+            let fragments = archive.fragments.lock().map_err(|_| ARCHIVE_UNAVAILABLE)?;
+            if fragments.redirects.contains_key(&request.fragment_id) {
+                return Ok(None);
+            }
+            if !fragments.originals.contains_key(&request.fragment_id) {
+                return Err("内容片段不存在".into());
             }
             LookupAccess {
-                key: json!([READ_TURN, request.turn]).to_string(),
-                description: format!("第 {} 个已归档轮次的原文", request.turn),
+                key: json!([READ_FRAGMENT, request.fragment_id]).to_string(),
+                description: format!("内容片段 {} 的原文", request.fragment_id),
                 continuing: request.cursor.is_some(),
             }
         }
@@ -323,10 +348,15 @@ impl Archive {
         })
     }
 
-    pub(super) fn add_turns(&self, turns: Vec<String>) {
-        if let Ok(mut covered) = self.turns.lock() {
-            covered.extend(turns);
-        }
+    pub(super) fn install_fragments(&self, readback: Readback) {
+        *self
+            .fragments
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = readback;
+    }
+
+    pub(super) fn lookup_access(&self, call: &ToolCall) -> Result<Option<LookupAccess>, String> {
+        lookup_access(self, call)
     }
 
     pub(super) fn encoded_from(&self, offset: usize) -> io::Result<Vec<Vec<u8>>> {
@@ -364,12 +394,12 @@ impl Archive {
                 .as_ref()
                 .is_some_and(|store| !store.records.is_empty())
         });
-        let turns = self.turns.lock().map_or(0, |turns| turns.len());
-        if turns > 0 {
-            Availability::Compacted {
-                turns,
-                tool_records,
-            }
+        if self
+            .fragments
+            .lock()
+            .is_ok_and(|fragments| !fragments.originals.is_empty())
+        {
+            Availability::Compacted { tool_records }
         } else if tool_records {
             Availability::Archived
         } else if messages
@@ -386,9 +416,7 @@ impl Archive {
         if let Ok(mut store) = self.store.lock() {
             *store = None;
         }
-        if let Ok(mut turns) = self.turns.lock() {
-            turns.clear();
-        }
+        self.install_fragments(Readback::default());
     }
 
     pub(super) fn execute(&self, call: ToolCall, room: usize) -> Result<String, String> {
@@ -401,21 +429,33 @@ impl Archive {
             0,
         );
         let budget = room.saturating_sub(header).min(PAGE_TOKEN_LIMIT);
-        if call.name == READ_TURN {
-            let request: TurnRequest =
-                serde_json::from_str(&call.arguments).map_err(|_| "归档轮次参数无效")?;
-            let turns = self.turns.lock().map_err(|_| ARCHIVE_UNAVAILABLE)?;
-            let text = turns
-                .get(request.turn.checked_sub(1).ok_or("归档轮次不存在")?)
-                .ok_or("归档轮次不存在")?;
-            let cursor = Cursor::new(self.turn_namespace, json!([READ_TURN, request.turn]));
+        if call.name == READ_FRAGMENT {
+            let request: FragmentRequest =
+                serde_json::from_str(&call.arguments).map_err(|_| "内容片段参数无效")?;
+            let fragments = self.fragments.lock().map_err(|_| ARCHIVE_UNAVAILABLE)?;
+            if let Some(target) = fragments.redirects.get(&request.fragment_id) {
+                return within_budget(
+                    json!({"fragmentId": target, "redirectedFrom": request.fragment_id})
+                        .to_string(),
+                    budget,
+                );
+            }
+            let text = fragments
+                .originals
+                .get(&request.fragment_id)
+                .ok_or("内容片段不存在")?;
+            let cursor = Cursor::new(
+                self.fragment_namespace,
+                json!([READ_FRAGMENT, request.fragment_id]),
+            );
             return text_page(
                 text,
                 &cursor,
                 request.cursor.as_deref(),
                 budget,
                 |text, next| {
-                    json!({"turn": request.turn, "content":text, "nextCursor":next}).to_string()
+                    json!({"fragmentId": request.fragment_id, "content":text, "nextCursor":next})
+                        .to_string()
                 },
             );
         }

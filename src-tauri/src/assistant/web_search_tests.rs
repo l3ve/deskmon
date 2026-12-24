@@ -337,7 +337,7 @@ async fn raw_web_search_inputs_are_kept_out_of_history_and_compaction_traces() {
         let input = request["messages"][1]["content"].as_str().unwrap();
         assert!(input.contains("private-query-marker"));
         assert!(input.contains("raw-search-result-marker"));
-        reply(socket, json!({"content":"此前找到公开资料。"}), "stop");
+        reply_compaction_draft(socket, &request, "此前找到公开资料。");
     });
     let (requested, _approvals) = tokio::sync::mpsc::unbounded_channel();
     run_web_search_dialogue(&session, &client, 3, requested)

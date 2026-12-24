@@ -1,5 +1,5 @@
 use chrono::{Local, Months, TimeZone, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::{fs, path::Path};
 
@@ -44,18 +44,23 @@ impl Store {
             builder.mode(0o700);
         }
         builder.create(directory).map_err(storage_error)?;
-        let connection =
+        let mut connection =
             Connection::open(directory.join("conversations.sqlite3")).map_err(storage_error)?;
-        let version: i64 = connection
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")
+            .map_err(storage_error)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let version: i64 = transaction
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(storage_error)?;
-        if version > 1 {
+        if version > 2 {
             return Err("对话存储由更新版本创建，当前版本无法读取".into());
         }
-        connection.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             PRAGMA secure_delete = ON;
-             CREATE TABLE IF NOT EXISTS conversation (
+        if version == 0 {
+            transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS conversation (
                  id INTEGER PRIMARY KEY, started INTEGER, ended INTEGER, expires INTEGER,
                  payload BLOB NOT NULL
              );
@@ -67,9 +72,18 @@ impl Store {
              CREATE TABLE IF NOT EXISTS tool_record (
                  conversation INTEGER REFERENCES conversation(id) ON DELETE CASCADE,
                  position INTEGER, payload BLOB NOT NULL, PRIMARY KEY (conversation, position)
-             );
-             PRAGMA user_version = 1;"
-        ).map_err(storage_error)?;
+             );"
+            ).map_err(storage_error)?;
+        }
+        if version == 1 {
+            transaction
+                .execute("DELETE FROM conversation", [])
+                .map_err(storage_error)?;
+        }
+        transaction
+            .pragma_update(None, "user_version", 2)
+            .map_err(storage_error)?;
+        transaction.commit().map_err(storage_error)?;
         Ok(Self(connection))
     }
 

@@ -97,6 +97,47 @@ fn only_ended_conversations_expire_three_calendar_months_after_switching() {
 }
 
 #[test]
+fn upgrading_legacy_conversations_clears_the_current_chat_and_archives_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut legacy = Session::open(false, directory.path()).unwrap();
+    let now = persistence::now();
+    add_completed_turn(&mut legacy, "旧归档", "已结束");
+    let old_archive = legacy.scope_id();
+    legacy.start_new_chat(false, now).unwrap();
+    add_completed_turn(&mut legacy, "旧聊天", "仍打开");
+    let old_current = legacy.scope_id();
+    legacy.checkpoint();
+    drop(legacy);
+    let fixture =
+        rusqlite::Connection::open(directory.path().join("conversations.sqlite3")).unwrap();
+    fixture.pragma_update(None, "user_version", 1).unwrap();
+    for id in [old_archive, old_current] {
+        fixture
+            .execute("INSERT INTO screenshot VALUES (?1, 1, x'01')", [id as i64])
+            .unwrap();
+        fixture
+            .execute("INSERT INTO tool_record VALUES (?1, 0, x'01')", [id as i64])
+            .unwrap();
+    }
+    drop(fixture);
+
+    let mut upgraded = Session::open(false, directory.path()).unwrap();
+    assert!(upgraded.snapshot().messages.is_empty());
+    assert!(upgraded.archive_entries(now).unwrap().is_empty());
+    let store = Store::open(directory.path()).unwrap();
+    for id in [old_archive, old_current] {
+        assert!(store.screenshot(id, 1).is_err());
+        assert!(store.tool_records(id).unwrap().is_empty());
+    }
+    add_completed_turn(&mut upgraded, "新聊天", "升级后保存");
+    upgraded.checkpoint();
+    drop(upgraded);
+
+    let reopened = Session::open(false, directory.path()).unwrap();
+    assert_eq!(reopened.snapshot().messages[0].text, "新聊天");
+}
+
+#[test]
 fn failed_archive_checkpoint_keeps_the_original_model_history() {
     let directory = tempfile::tempdir().unwrap();
     let mut session = Session::open(false, directory.path()).unwrap();
@@ -107,14 +148,7 @@ fn failed_archive_checkpoint_keeps_the_original_model_history() {
     failure.execute_batch("CREATE TRIGGER reject_save BEFORE UPDATE ON conversation BEGIN SELECT RAISE(ABORT, 'fixture checkpoint failure'); END;").unwrap();
     let job = session.begin_compaction(None).unwrap();
     session
-        .finish_compaction(
-            job.id,
-            Ok(Summary {
-                id: job.id,
-                message: ChatMessage::Assistant("摘要".into()),
-                has_attachment_reference: false,
-            }),
-        )
+        .finish_compaction(job.id, Ok(job.fixture_summary("摘要")))
         .unwrap();
     assert!(session.snapshot().error.is_some());
     assert_eq!(
@@ -133,17 +167,11 @@ fn failed_archive_checkpoint_keeps_the_original_model_history() {
 async fn archive_originals_reach_the_model_only_after_the_user_approves() {
     let directory = tempfile::tempdir().unwrap();
     let mut session = Session::open(false, directory.path()).unwrap();
-    add_completed_turn(&mut session, "ARCHIVED-ORIGINAL", "旧回复");
+    let long_reply = "原".repeat(9_300);
+    add_completed_turn(&mut session, "ARCHIVED-ORIGINAL", &long_reply);
     let job = session.begin_compaction(None).unwrap();
     session
-        .finish_compaction(
-            job.id,
-            Ok(Summary {
-                id: job.id,
-                message: ChatMessage::Assistant("任务摘要".into()),
-                has_attachment_reference: false,
-            }),
-        )
+        .finish_compaction(job.id, Ok(job.fixture_summary("任务摘要")))
         .unwrap();
     drop(session);
     let mut session = Session::open(false, directory.path()).unwrap();
@@ -160,17 +188,53 @@ async fn archive_originals_reach_the_model_only_after_the_user_approves() {
         for allowed in [false, true] {
             let (socket, request) = recv_request(&listener);
             assert!(!request.to_string().contains("ARCHIVED-ORIGINAL"));
-            assert!(request.to_string().contains("read_archived_turn"));
+            assert!(request.to_string().contains("read_content_fragment"));
             reply(
                 socket,
-                json!({"tool_calls":[{"index":0,"id":"lookup", "type":"function", "function":{"name":"read_archived_turn","arguments":"{\"turn\":1}"}}]}),
+                json!({"tool_calls":[{"index":0,"id":"lookup", "type":"function", "function":{"name":"read_content_fragment","arguments":"{\"fragmentId\":1}"}}]}),
                 "tool_calls",
             );
-            let (socket, request) = recv_request(&listener);
-            let results = reminder_results(&request);
-            assert_eq!(request.to_string().contains("ARCHIVED-ORIGINAL"), allowed);
-            assert_eq!(results[0]["error"].is_string(), !allowed);
-            reply(socket, json!({"content":"已完成。"}), "stop");
+            let mut original = String::new();
+            for page in 1..=20 {
+                let (socket, request) = recv_request(&listener);
+                let results = reminder_results(&request);
+                let result = results.last().unwrap();
+                if !allowed {
+                    assert!(result["error"].is_string());
+                    assert!(!request.to_string().contains("ARCHIVED-ORIGINAL"));
+                    reply(socket, json!({"content":"尊重拒绝。"}), "stop");
+                    break;
+                }
+                original.push_str(result["content"].as_str().unwrap());
+                if let Some(cursor) = result["nextCursor"].as_str() {
+                    assert!(request["tools"]
+                        .to_string()
+                        .contains("read_content_fragment"));
+                    let arguments = json!({"fragmentId":1,"cursor":cursor}).to_string();
+                    reply(
+                        socket,
+                        json!({"tool_calls":[{"index":0,"id":format!("lookup-{page}"),"type":"function","function":{"name":"read_content_fragment","arguments":arguments}}]}),
+                        "tool_calls",
+                    );
+                } else {
+                    assert!(page > 8);
+                    let raw: Vec<Value> = original
+                        .lines()
+                        .map(|line| serde_json::from_str(line).unwrap())
+                        .collect();
+                    assert_eq!(raw[0]["text"], "ARCHIVED-ORIGINAL");
+                    assert_eq!(raw[0]["turn"], 1);
+                    assert_eq!(raw[0]["message"], 1);
+                    assert_eq!(raw[1]["message"], 2);
+                    let joined: String = raw[1..]
+                        .iter()
+                        .map(|part| part["text"].as_str().unwrap())
+                        .collect();
+                    assert_eq!(joined, long_reply);
+                    reply(socket, json!({"content":"已完成。"}), "stop");
+                    break;
+                }
+            }
         }
     });
     for allowed in [false, true] {
@@ -186,38 +250,56 @@ async fn archive_originals_reach_the_model_only_after_the_user_approves() {
             context,
             |_| {},
             |call, _| {
-                let scope = tool_history::lookup_access(&call).unwrap().unwrap();
-                let mut session = session.lock().unwrap();
-                let mut policy = ToolPermissions::default();
-                policy.default_level = permissions::PermissionLevel::Full;
-                let authorization = session
-                    .authorize_tool(
-                        turn,
-                        PermissionRequest {
-                            invocation_id: call.id,
-                            tool_name: call.name,
-                            requirement: permissions::PermissionRequirement::ConversationArchive(
-                                scope.key,
-                            ),
-                        },
-                        &policy,
-                    )
-                    .unwrap();
-                let card = session.snapshot().approval.unwrap();
-                let revision = session.presentation_revision();
-                let decision = if allowed {
-                    ApprovalDecision::Once
-                } else {
-                    ApprovalDecision::Deny
-                };
-                session
-                    .resolve_approval_from(Presentation::Full, revision, card.id, decision, None)
-                    .unwrap();
-                async move {
-                    if authorization.decision.unwrap().await.unwrap() {
-                        Ok(String::new())
+                let decision = {
+                    let mut session = session.lock().unwrap();
+                    let scope = session.archive_lookup_access(&call).unwrap().unwrap();
+                    if scope.continuing {
+                        assert!(allowed);
+                        None
                     } else {
-                        Err("用户拒绝了这次归档回读".into())
+                        let mut policy = ToolPermissions::default();
+                        policy.default_level = permissions::PermissionLevel::Full;
+                        let authorization = session
+                            .authorize_tool(
+                                turn,
+                                PermissionRequest {
+                                    invocation_id: call.id,
+                                    tool_name: call.name,
+                                    requirement:
+                                        permissions::PermissionRequirement::ConversationArchive(
+                                            scope.key,
+                                        ),
+                                },
+                                &policy,
+                            )
+                            .unwrap();
+                        let card = session.snapshot().approval.unwrap();
+                        let revision = session.presentation_revision();
+                        let decision = if allowed {
+                            ApprovalDecision::Once
+                        } else {
+                            ApprovalDecision::Deny
+                        };
+                        session
+                            .resolve_approval_from(
+                                Presentation::Full,
+                                revision,
+                                card.id,
+                                decision,
+                                None,
+                            )
+                            .unwrap();
+                        authorization.decision
+                    }
+                };
+                async move {
+                    if let Some(decision) = decision {
+                        if !decision.await.unwrap() {
+                            return Err("用户拒绝了这次归档回读".into());
+                        }
+                    }
+                    {
+                        Ok(String::new())
                     }
                 }
             },
@@ -701,7 +783,7 @@ async fn compaction_replaces_all_model_history_and_links_the_next_request_in_the
     let first = state
         .begin_compaction(Some(LimitReason::Estimated))
         .unwrap();
-    assert_eq!(first.history.len(), 28);
+    assert_eq!(first.history.len(), 14);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let client = ChatClient::for_test(format!(
@@ -711,24 +793,69 @@ async fn compaction_replaces_all_model_history_and_links_the_next_request_in_the
     .unwrap();
     let server = thread::spawn(move || {
         let (socket, body) = recv_request(&listener);
-        let input = body["messages"][1]["content"].as_str().unwrap();
+        let input: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
         for index in 1..=14 {
-            assert!(input.contains(&format!("[historical-{index}]")));
+            assert!(input.to_string().contains(&format!("[historical-{index}]")));
         }
         assert_eq!(body["tools"], json!([]));
-        reply(socket, json!({"content":"一次摘要"}), "stop");
+        let ids = input["sources"].as_array().unwrap();
+        let first_ids: Vec<_> = ids
+            .iter()
+            .take(2)
+            .map(|source| source["id"].clone())
+            .collect();
+        let other_ids: Vec<_> = ids
+            .iter()
+            .skip(2)
+            .map(|source| source["id"].clone())
+            .collect();
+        reply(
+            socket,
+            json!({"content":json!({"fragments":[
+            {"sourceIds":first_ids,"summary":"准备材料"},
+            {"sourceIds":other_ids,"summary":"此前处理了其他材料"}
+        ]}).to_string()}),
+            "stop",
+        );
+        let (socket, body) = recv_request(&listener);
+        let input: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert!(input.to_string().contains("新一轮的约定"));
+        assert!(!input.to_string().contains("[historical-14]"));
+        let new_ids: Vec<_> = input["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|source| source["id"].clone())
+            .collect();
+        reply(
+            socket,
+            json!({"content":json!({"fragments":[{"sourceIds":new_ids,"summary":"补充材料要求"}]}).to_string()}),
+            "stop",
+        );
         let (socket, body) = recv_request(&listener);
         let input = body["messages"][1]["content"].as_str().unwrap();
-        assert!(input.contains("一次摘要"));
+        assert!(input.contains("补充材料要求"));
+        assert!(input.contains("准备材料"));
+        assert!(!input.contains("[historical-1]"));
+        reply(socket, json!({"content":r#"{"groups":[[1,3]]}"#}), "stop");
+        let (socket, body) = recv_request(&listener);
+        let input = body["messages"][1]["content"].as_str().unwrap();
+        assert!(input.contains("[historical-1]"));
         assert!(input.contains("新一轮的约定"));
         assert!(!input.contains("[historical-14]"));
-        reply(socket, json!({"content":"二次摘要"}), "stop");
+        reply(
+            socket,
+            json!({"content":r#"{"merges":[{"fragmentIds":[1,3],"summary":"准备材料并遵循新增要求"}]}"#}),
+            "stop",
+        );
         let (socket, body) = recv_request(&listener);
         assert_eq!(body["messages"].as_array().unwrap().len(), 3);
-        assert!(body["messages"][1]["content"]
-            .as_str()
-            .unwrap()
-            .ends_with("二次摘要"));
+        let summary = body["messages"][1]["content"].as_str().unwrap();
+        assert!(summary.contains("准备材料并遵循新增要求"));
+        assert!(summary.contains("此前处理了其他材料"));
+        assert!(!summary.contains("[historical-1]"));
         assert_eq!(body["messages"][2]["content"], "这才发出草稿");
         reply(socket, json!({"content":"继续处理"}), "stop");
     });
@@ -798,16 +925,214 @@ fn failed_and_stale_compactions_preserve_the_current_history() {
     state.cancel_reply();
     assert!(second.cancel.is_cancelled());
     assert!(state
-        .finish_compaction(
-            second.id,
-            Ok(Summary {
-                id: second.id,
-                message: ChatMessage::Assistant("过期摘要".into()),
-                has_attachment_reference: false,
-            })
-        )
+        .finish_compaction(second.id, Ok(second.fixture_summary("过期摘要")))
         .is_err());
     assert_eq!(state.history_messages().count(), 2);
+}
+
+#[tokio::test]
+async fn merged_fragment_ids_redirect_after_restart_and_return_original_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        let source: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let ids = |turn| {
+            source["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|source| source["position"]["turn"] == turn)
+                .map(|source| &source["id"])
+                .collect::<Vec<_>>()
+        };
+        reply(
+            socket,
+            json!({"content": json!({"fragments":[
+            {"sourceIds":ids(1),"summary":"备份已完成"},
+            {"sourceIds":ids(2),"summary":"写入配置失败"}
+        ]}).to_string()}),
+            "stop",
+        );
+        let (socket, request) = recv_request(&listener);
+        assert!(!request.to_string().contains("BACKUP-FIRST"));
+        reply_compaction_draft(socket, &request, "验证待执行");
+        let (socket, request) = recv_request(&listener);
+        assert!(request.to_string().contains("备份已完成"));
+        assert!(!request.to_string().contains("BACKUP-FIRST"));
+        reply(socket, json!({"content":r#"{"groups":[[1,2,3]]}"#}), "stop");
+        let (socket, request) = recv_request(&listener);
+        let raw: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(raw["sources"][0]["position"]["text"], "BACKUP-FIRST");
+        reply(
+            socket,
+            json!({"content":r#"{"merges":[{"fragmentIds":[1,2,3],"summary":"备份成功，写入失败，验证待执行"}]}"#}),
+            "stop",
+        );
+
+        let (socket, request) = recv_request(&listener);
+        assert!(!request.to_string().contains("BACKUP-FIRST"));
+        let call = |id, fragment_id| json!({"index":0,"id":id,"type":"function","function":{"name":"read_content_fragment","arguments":json!({"fragmentId":fragment_id}).to_string()}});
+        reply(
+            socket,
+            json!({"tool_calls":[call("redirect", 1)]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        assert_eq!(
+            reminder_results(&request)[0],
+            json!({"fragmentId":4,"redirectedFrom":1})
+        );
+        assert!(!request.to_string().contains("BACKUP-FIRST"));
+        reply(
+            socket,
+            json!({"tool_calls":[call("target", 4)]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        let results = reminder_results(&request);
+        let original = results[1]["content"].as_str().unwrap();
+        assert!(original.find("BACKUP-FIRST").unwrap() < original.find("WRITE-SECOND").unwrap());
+        assert!(original.find("WRITE-SECOND").unwrap() < original.find("VERIFY-THIRD").unwrap());
+        assert!(results[1]["nextCursor"].is_null());
+        reply(socket, json!({"content":"接着验证"}), "stop");
+    });
+    let mut state = Session::open(false, directory.path()).unwrap();
+    add_completed_turn(
+        &mut state,
+        "BACKUP-FIRST",
+        &"先将旧配置完整备份。".repeat(5),
+    );
+    add_completed_turn(
+        &mut state,
+        "WRITE-SECOND",
+        &"写入失败并保留备份。".repeat(5),
+    );
+    let first = state.begin_compaction(None).unwrap();
+    let summary = first.run(&client, Ok("sk-test".into())).await.unwrap();
+    state.finish_compaction(first.id, Ok(summary)).unwrap();
+    add_completed_turn(&mut state, "VERIFY-THIRD", "接下来核对配置，验证待执行。");
+    let second = state.begin_compaction(None).unwrap();
+    let summary = second.run(&client, Ok("sk-test".into())).await.unwrap();
+    state.finish_compaction(second.id, Ok(summary)).unwrap();
+    drop(state);
+    let mut restored = Session::open(false, directory.path()).unwrap();
+    let reply = restored
+        .begin_reply("根据上次操作继续".into(), "提示".into())
+        .unwrap();
+    turn::complete_turn(
+        &client,
+        "sk-test",
+        reply,
+        |_| {},
+        |call, _| async move {
+            assert_eq!(call.id, "target");
+            Ok(String::new())
+        },
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn invalid_fragment_assignments_leave_the_conversation_available_for_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        for invalid in [json!([1]), json!([1, 1, 2]), json!([1, 2, 9000])] {
+            let (socket, _) = recv_request(&listener);
+            reply(
+                socket,
+                json!({"content":json!({"fragments":[{"sourceIds":invalid,"summary":"错误提案"}]}).to_string()}),
+                "stop",
+            );
+        }
+    });
+    let mut state = Session::default();
+    add_completed_turn(&mut state, "ORIGINAL USER", "ORIGINAL ANSWER");
+    for _ in 0..3 {
+        let job = state.begin_compaction(None).unwrap();
+        let failed = job.run(&client, Ok("sk-test".into())).await;
+        assert!(failed.is_err());
+        state.finish_compaction(job.id, failed).unwrap();
+        assert_eq!(
+            state.history_messages().cloned().collect::<Vec<_>>(),
+            [
+                ChatMessage::User("ORIGINAL USER".into()),
+                ChatMessage::Assistant("ORIGINAL ANSWER".into())
+            ]
+        );
+    }
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn configured_fragment_limit_prompts_the_model_to_merge_related_material() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("context-compaction.json");
+    fs::write(&config, r#"{"maxFragments":1,"maxSummaryChars":40}"#).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let read = || {
+            let (socket, request) = recv_request(&listener);
+            let input: Value =
+                serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            (socket, input)
+        };
+        let (socket, input) = read();
+        assert_eq!(input["maxSummaryChars"], 40);
+        reply(
+            socket,
+            json!({"content":r#"{"fragments":[{"sourceIds":[1],"summary":"退款期限"},{"sourceIds":[2],"summary":"退款材料"}]}"#}),
+            "stop",
+        );
+        let (socket, input) = read();
+        assert_eq!(input["maxFragments"], 1);
+        assert_eq!(input["requireReduction"], true);
+        reply(socket, json!({"content":r#"{"groups":[[1,2]]}"#}), "stop");
+        let (socket, input) = read();
+        assert!(input["sources"].to_string().contains("签收后七天"));
+        assert!(input["sources"].to_string().contains("订单编号"));
+        reply(
+            socket,
+            json!({"content":r#"{"merges":[{"fragmentIds":[1,2],"summary":"退款规则含时限和材料"}]}"#}),
+            "stop",
+        );
+    });
+    let mut state = Session::default();
+    add_completed_turn(
+        &mut state,
+        &"签收后七天办理普通商品退款".repeat(8),
+        &"凭原始订单编号核验具体退款材料".repeat(8),
+    );
+    let mut job = state.begin_compaction(None).unwrap();
+    job.limits = super::super::compaction::Limits::load(&config).unwrap();
+    let summary = job.run(&client, Ok("sk-test".into())).await.unwrap();
+    state.finish_compaction(job.id, Ok(summary)).unwrap();
+    assert!(
+        matches!(state.history_messages().next(), Some(ChatMessage::Assistant(text)) if text.matches("fragmentId").count() == 1 && text.contains("退款规则含时限和材料"))
+    );
+    server.join().unwrap();
 }
 
 #[tokio::test]
@@ -868,7 +1193,7 @@ async fn an_unknown_window_provider_can_reject_and_restore_the_original_structur
 }
 
 #[tokio::test]
-async fn compaction_retries_a_rejected_batch_and_commits_one_summary() {
+async fn compaction_retries_a_rejected_batch_and_preserves_all_sources() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let client = ChatClient::for_compatible_test(format!(
@@ -892,11 +1217,13 @@ async fn compaction_retries_a_rejected_batch_and_commits_one_summary() {
                 assert!(input.contains("开头标记"));
             }
             if input.contains("结束标记") {
-                assert!(input.contains("保留开头的信息"));
-                reply(socket, json!({"content":"最终汇总"}), "stop");
+                reply_compaction_draft(socket, &body, "保留结束的信息");
+                let (socket, body) = recv_request(&listener);
+                assert!(body.to_string().contains("保留开头的信息"));
+                reply(socket, json!({"content":r#"{"groups":[]}"#}), "stop");
                 return;
             }
-            reply(socket, json!({"content":"保留开头的信息"}), "stop");
+            reply_compaction_draft(socket, &body, "保留开头的信息");
         }
         panic!("last part of the history was never sent");
     });
@@ -907,7 +1234,9 @@ async fn compaction_retries_a_rejected_batch_and_commits_one_summary() {
     state.finish_compaction(job.id, result).unwrap();
     let history = state.history_messages().cloned().collect::<Vec<_>>();
     assert_eq!(history.len(), 1);
-    assert!(matches!(&history[0], ChatMessage::Assistant(text) if text.ends_with("最终汇总")));
+    assert!(
+        matches!(&history[0], ChatMessage::Assistant(text) if text.contains("保留结束的信息") && text.contains("保留开头的信息"))
+    );
     server.join().unwrap();
 }
 
@@ -1016,7 +1345,7 @@ async fn archived_tool_history_can_be_found_after_compaction_and_expires_on_rese
         let summary_input = request["messages"][1]["content"].as_str().unwrap();
         assert!(summary_input.contains("tool_record_ref"));
         assert!(!summary_input.contains("archived-only"));
-        reply(socket, json!({"content":"已经读取材料。"}), "stop");
+        reply_compaction_draft(socket, &request, "已经读取材料。");
 
         let (socket, request) = recv_request(&listener);
         for name in ["find_tool_records", "read_tool_record"] {
@@ -1145,6 +1474,64 @@ async fn archived_tool_history_can_be_found_after_compaction_and_expires_on_rese
     .await
     .unwrap();
     server.join().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "sends synthetic compaction history to DeepSeek using the configured credential"]
+async fn real_deepseek_compacts_updates_and_recalls_a_fragment() {
+    let client = crate::model::ModelPreferences::default()
+        .chat_model()
+        .unwrap();
+    let key = client
+        .provider()
+        .key()
+        .unwrap()
+        .expect("DeepSeek credential is required");
+    let directory = tempfile::tempdir().unwrap();
+    let mut state = Session::open(false, directory.path()).unwrap();
+    add_completed_turn(
+        &mut state,
+        "我们已确认普通商品的退款截止时间是签收后 7 天。此处只讨论直营商店订单。退款申请应附上订单号，客服应核实签收日再处理。这个要求只在当前商店方案里使用。",
+        "已记录直营商店的退款期限、申请材料和核对步骤。",
+    );
+    add_completed_turn(
+        &mut state,
+        "另外，请记录与商店无关的科学展事项。海洋展在蓝厅，周五上午搭建。志愿者在入口领取识别证件，再检查投影连接及电源。备用 HDMI 线放在器材箱 B。",
+        "已记录科学展地点、搭建时间和器材位置。",
+    );
+    let job = state.begin_compaction(None).unwrap();
+    let summary = job.run(&client, Ok(key.clone())).await.unwrap();
+    state.finish_compaction(job.id, Ok(summary)).unwrap();
+    add_completed_turn(
+        &mut state,
+        "更正刚才直营商店普通商品的退款约定，签收后 7 天改成签收后 14 天，旧期限作废。订单号和核实签收日的要求继续有效。这个更正只涉及直营店普通商品。",
+        "已确认新期限为签收后 14 天，并保留原来的申请材料要求。",
+    );
+    let job = state.begin_compaction(None).unwrap();
+    let summary = job.run(&client, Ok(key.clone())).await.unwrap();
+    state.finish_compaction(job.id, Ok(summary)).unwrap();
+    drop(state);
+    let mut restored = Session::open(false, directory.path()).unwrap();
+    let next = restored.begin_reply(
+        "请调用 read_content_fragment 回读直营店退款规则对应的原文。核对更正后的时限后，只告诉我当前退款期限。".into(),
+        "按用户要求调用工具核对原文。".into(),
+    ).unwrap();
+    let read = std::sync::atomic::AtomicBool::new(false);
+    let result = turn::complete_turn(
+        &client,
+        &key,
+        next,
+        |_| {},
+        |call, _| {
+            assert!(tool_history::is_fragment_read(&call.name));
+            read.store(true, std::sync::atomic::Ordering::Relaxed);
+            std::future::ready(Ok(String::new()))
+        },
+    )
+    .await
+    .unwrap();
+    assert!(read.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(result.messages.iter().any(|message| matches!(message, ChatMessage::Assistant(text) if text.contains("14") || text.contains("十四"))));
 }
 
 #[tokio::test]
@@ -3084,14 +3471,7 @@ async fn compacted_summary_cannot_supply_memory_evidence() {
     let job = session.begin_compaction(None).unwrap();
     let rule = "以后 Deskmon 提交说明一律使用中文。";
     session
-        .finish_compaction(
-            job.id,
-            Ok(Summary {
-                id: job.id,
-                message: ChatMessage::Assistant(format!("摘要：{rule}")),
-                has_attachment_reference: false,
-            }),
-        )
+        .finish_compaction(job.id, Ok(job.fixture_summary(rule)))
         .unwrap();
     let mut review = direct_memory_review(0, "可以", "ongoing_matter");
     review["mode"] = json!("short_confirmation");
@@ -4930,6 +5310,22 @@ fn poll_request(listener: &TcpListener) -> std::io::Result<(BufReader<TcpStream>
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
     Ok((reader, serde_json::from_slice(&body).unwrap(), headers))
+}
+
+fn reply_compaction_draft(socket: BufReader<TcpStream>, request: &Value, summary: &str) {
+    let input: Value =
+        serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let source_ids: Vec<_> = input["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| &source["id"])
+        .collect();
+    reply(
+        socket,
+        json!({"content":json!({"fragments":[{"sourceIds":source_ids,"summary":summary}]}).to_string()}),
+        "stop",
+    );
 }
 
 fn reply(socket: BufReader<TcpStream>, delta: Value, finish: &str) {

@@ -446,7 +446,7 @@ pub(super) fn request_tools(
         tools.extend(tool_history::definitions());
     }
     if matches!(tool_history, tool_history::Availability::Compacted { .. }) {
-        tools.push(tool_history::turn_definition());
+        tools.push(tool_history::fragment_definition());
     }
     tools
 }
@@ -533,6 +533,7 @@ where
     let mut tool_rounds = 0;
     let mut memory_rounds = 0;
     let mut lookup_rounds = 0;
+    let mut fragment_pages = HashSet::new();
     let mut web_rounds_without_requests = 0;
     let mut search_stop: Option<web_search::Stop> = None;
     let mut answer_without_tools = false;
@@ -555,7 +556,10 @@ where
                     && (tool.name != memory_policy::TOOL_NAME || memory_open)
                     && (tool.name != web_search::NAME || web_search_open)
                     && (tool.name != coverage_tool || coverage_open)
-                    && (!tool_history::is_lookup(tool.name) || lookup_open)
+                    && (!tool_history::is_lookup(tool.name)
+                        || lookup_open
+                        || (tool_history::is_fragment_read(tool.name)
+                            && !fragment_pages.is_empty()))
             })
             .cloned()
             .collect();
@@ -692,8 +696,20 @@ where
                 let runs_web = web_search_open && has_web_calls;
                 let runs_coverage =
                     coverage_open && calls.iter().any(|call| call.name == coverage_tool);
-                let runs_lookup =
-                    lookup_open && calls.iter().any(|call| tool_history::is_lookup(&call.name));
+                // A page explicitly offered by an authorized read continues that read.
+                // Consume each cursor once, and keep the ordinary lookup round limit for new reads.
+                let continued_pages: HashSet<_> = calls
+                    .iter()
+                    .filter_map(|call| {
+                        let page = tool_history::fragment_page(call)?;
+                        fragment_pages.remove(&page).then(|| call.id.clone())
+                    })
+                    .collect();
+                let continues_fragment = !continued_pages.is_empty();
+                let runs_lookup = lookup_open
+                    && calls.iter().any(|call| {
+                        tool_history::is_lookup(&call.name) && !continued_pages.contains(&call.id)
+                    });
                 let runs_memory = memory_open
                     && calls
                         .iter()
@@ -708,7 +724,12 @@ where
                 let unsupported_web_call =
                     ordinary_open && has_web_calls && !client.supports_web_search();
                 if search_stop.is_some() && has_web_calls {
-                    if !runs_ordinary && !runs_coverage && !runs_lookup && !runs_memory {
+                    if !runs_ordinary
+                        && !runs_coverage
+                        && !runs_lookup
+                        && !continues_fragment
+                        && !runs_memory
+                    {
                         answer_without_tools = true;
                         add_system_guidance(
                             &mut messages[0],
@@ -723,6 +744,7 @@ where
                     || runs_ordinary
                     || runs_coverage
                     || runs_lookup
+                    || continues_fragment
                     || runs_memory
                     || unsupported_web_call)
                 {
@@ -752,7 +774,8 @@ where
                 }
                 let remaining_at_start =
                     context.web_search.as_ref().map(web_search::Turn::remaining);
-                let blocked = |name: &str| {
+                let blocked = |call: &ToolCall| {
+                    let name = call.name.as_str();
                     if name == web_search::NAME {
                         (!web_search_open).then_some("当前模型服务不支持网页搜索")
                     } else if name == memory_policy::TOOL_NAME {
@@ -763,7 +786,8 @@ where
                         if !history_availability.offers_lookup(name) {
                             Some("当前对话中没有可用的归档记录")
                         } else {
-                            (!lookup_open).then_some(tool_history::LOOKUP_ROUNDS_LIMIT)
+                            (!lookup_open && !continued_pages.contains(&call.id))
+                                .then_some(tool_history::LOOKUP_ROUNDS_LIMIT)
                         }
                     } else {
                         (!ordinary_open).then_some(TOOL_ROUNDS_LIMIT)
@@ -789,6 +813,11 @@ where
                         .min(window.tokens.saturating_sub(window.reply_tokens))
                         .saturating_sub(request_tokens + tool_call_tokens + 120)
                 });
+                let fragment_calls: HashSet<_> = calls
+                    .iter()
+                    .filter(|call| tool_history::is_fragment_read(&call.name))
+                    .map(|call| call.id.clone())
+                    .collect();
                 let batch = execute_tools(
                     calls,
                     context.cancel.clone(),
@@ -820,6 +849,16 @@ where
                     }
                 }
                 for (result, outcome) in batch {
+                    if let ChatMessage::ToolResult {
+                        call_id,
+                        content,
+                        failed: false,
+                    } = &result
+                    {
+                        if fragment_calls.contains(call_id) {
+                            fragment_pages.extend(tool_history::next_fragment_page(content));
+                        }
+                    }
                     tool_outcomes.extend(outcome);
                     messages.push(result);
                 }
@@ -898,7 +937,7 @@ async fn execute_tools<F, Fut>(
     tool_history: &Arc<tool_history::Archive>,
     mut evidence_room: usize,
     trace: &TraceContext,
-    blocked: impl Fn(&str) -> Option<&'static str>,
+    blocked: impl Fn(&ToolCall) -> Option<&'static str>,
     mut execute: F,
 ) -> Result<Vec<(ChatMessage, Option<ToolOutcome>)>, String>
 where
@@ -912,7 +951,7 @@ where
         }
         let call_id = call.id.clone();
         let name = call.name.clone();
-        let result = if let Some(reason) = blocked(&call.name) {
+        let result = if let Some(reason) = blocked(&call) {
             Err(reason.into())
         } else if call.name == memory_policy::TOOL_NAME {
             match memory
@@ -950,7 +989,7 @@ where
             skills.load(&call.arguments, &cancel).await
         } else if tool_history::is_lookup(&call.name) {
             async {
-                if tool_history::lookup_access(&call)?.is_some() {
+                if tool_history.lookup_access(&call)?.is_some() {
                     execute(call.clone(), cancel.clone()).await?;
                 }
                 if cancel.is_cancelled() {
