@@ -1,8 +1,10 @@
 use super::{
     approval::{ApprovalCard, ApprovalPreview, ApprovalPreviews},
+    archive,
     attachment_edit::{ConflictCard, ConflictDecision, Conflicts},
     attachments::{Attachment, DraftFailure, DraftPart, SavedShelf, ScreenshotAttachment, Shelf},
-    context::{self, Compaction, LimitReason, Summary},
+    compaction::{Compaction, Readback, Summary},
+    context::{self, LimitReason},
     document_collection::{self, Citation},
     execution,
     memory::turn::{Feedback as MemoryFeedback, Staged as StagedMemory},
@@ -10,7 +12,7 @@ use super::{
         ApprovalDecision, Authorization, FileAccess, PermissionRequest, Permissions, SessionGrant,
         ToolPermissions,
     },
-    persistence::{self, ArchiveEntry, Checkpoint, Store},
+    persistence::{self, Checkpoint, Store},
     tool_history,
     tools::web_search,
     trace::{TraceContext, TraceLog},
@@ -44,6 +46,7 @@ pub(super) struct Session {
     next_id: u64,
     key_status: Option<KeyStatus>,
     messages: Vec<Message>,
+    archive_references: Vec<archive::Reference>,
     history: Vec<HistoryTurn>,
     covered: usize,
     covered_messages: usize,
@@ -148,6 +151,7 @@ struct Reply {
     draft: Vec<DraftPart>,
     operations: Vec<RecordedOperation>,
     attached: bool,
+    added_archives: Vec<u64>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -182,6 +186,8 @@ struct HistoryTurn {
 #[derive(Default, Deserialize, Serialize)]
 struct SavedSession {
     messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    archive_references: Vec<archive::Reference>,
     citation_roots: Vec<Vec<Option<document_collection::CollectionRoot>>>,
     memory_contexts: Vec<Option<String>>,
     history: Vec<HistoryTurn>,
@@ -248,6 +254,7 @@ pub(crate) struct Snapshot {
     key_configured: bool,
     pub(super) provider_name: Option<String>,
     messages: Vec<Message>,
+    archive_references: Vec<archive::Reference>,
     reply_running: bool,
     error: Option<String>,
     pub(super) approval: Option<ApprovalCard>,
@@ -285,7 +292,9 @@ impl Session {
         store.restore(|current| {
             let mut saved: SavedSession = serde_json::from_slice(&current.payload)
                 .map_err(|error| format!("无法恢复对话：{error}"))?;
-            if saved.covered > saved.history.len() || saved.covered_messages > saved.messages.len()
+            if saved.covered > saved.history.len()
+                || saved.covered_messages > saved.messages.len()
+                || (saved.covered > 0) != saved.summary.is_some()
             {
                 return Err("归档轮次范围无效".into());
             }
@@ -300,6 +309,7 @@ impl Session {
             session.scope_id = current.id;
             session.started = current.started;
             session.messages = saved.messages;
+            session.archive_references = saved.archive_references;
             session.history = saved
                 .history
                 .into_iter()
@@ -307,16 +317,21 @@ impl Session {
                 .collect();
             session.covered = saved.covered;
             session.covered_messages = saved.covered_messages;
-            session.summary = saved.summary;
+            session.summary = saved.summary.map(|mut summary| {
+                summary.restore_message();
+                summary
+            });
             session.draft = saved.draft;
             session.attachments =
                 Shelf::restore(saved.attachments, |id| store.screenshot(current.id, id))?;
             session.tool_history = Arc::new(tool_history::Archive::restore(
                 store.tool_records(current.id)?,
             )?);
-            session
-                .tool_history
-                .add_turns(session.archive_text(0, session.covered)?);
+            if let Some(summary) = &session.summary {
+                session
+                    .tool_history
+                    .install_fragments(session.fragment_readback(summary, session.covered)?);
+            }
             session.next_id = saved.next_id;
             session.last_saved = Some(current.payload);
             session.document_collection_enabled = saved.document_collection_enabled;
@@ -339,6 +354,7 @@ impl Session {
     fn saved(&self) -> SavedSession {
         SavedSession {
             messages: self.messages.clone(),
+            archive_references: self.archive_references.clone(),
             citation_roots: self
                 .messages
                 .iter()
@@ -404,20 +420,183 @@ impl Session {
         self.storage_error.is_some()
     }
 
-    pub(super) fn archive_entries(&self, now: i64) -> Result<Vec<ArchiveEntry>, String> {
-        let store = self.store.as_ref().ok_or("对话归档存储不可用")?;
-        store.clean_expired(now)?;
-        store.archives()
+    pub(super) fn archive_entries(&self, now: i64) -> Result<Vec<archive::Entry>, String> {
+        self.store
+            .as_ref()
+            .ok_or("对话归档存储不可用")?
+            .archives(now)
+    }
+
+    pub(super) fn next_archive_job(
+        &self,
+        now: i64,
+    ) -> Result<Option<(u64, Result<Compaction, String>)>, String> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        Ok(store.pending_archive(now)?.map(|(id, payload)| {
+            let job = (|| {
+                let saved: SavedSession = serde_json::from_slice(&payload)
+                    .map_err(|error| format!("无法读取对话归档：{error}"))?;
+                if saved.covered > saved.history.len()
+                    || (saved.covered > 0) != saved.summary.is_some()
+                {
+                    return Err("归档轮次范围无效".into());
+                }
+                let history: Vec<_> = saved
+                    .history
+                    .into_iter()
+                    .map(|turn| turn.messages)
+                    .collect();
+                let before = history
+                    .iter()
+                    .flatten()
+                    .map(|message| context::message_tokens(message, 0))
+                    .sum();
+                Ok(Compaction {
+                    id: saved.next_id + 1,
+                    cancel: CancellationToken::new(),
+                    trace: self.trace.scope(id).compaction(saved.next_id + 1),
+                    history,
+                    covered: saved.covered,
+                    previous: saved.summary,
+                    limits: Default::default(),
+                    has_attachment_reference: false,
+                    reason: None,
+                    before,
+                    started: Instant::now(),
+                })
+            })();
+            (id, job)
+        }))
+    }
+
+    pub(super) fn finish_archive_job(
+        &self,
+        id: u64,
+        now: i64,
+        result: Result<archive::Prepared, String>,
+    ) -> Result<bool, String> {
+        self.store
+            .as_ref()
+            .ok_or("对话归档存储不可用")?
+            .finish_archive(id, now, result)
+    }
+
+    pub(super) fn retry_archive(&self, id: u64, now: i64) -> Result<(), String> {
+        self.store
+            .as_ref()
+            .ok_or("对话归档存储不可用")?
+            .retry_archive(id, now)
+    }
+
+    pub(super) fn reference_sources(
+        &self,
+        draft: &[DraftPart],
+        now: i64,
+    ) -> Result<archive::Sources, String> {
+        let mut sources = archive::Sources::default();
+        for (id, required) in self
+            .archive_references
+            .iter()
+            .map(|item| (item.id, false))
+            .chain(DraftPart::archive_ids(draft).map(|id| (id, true)))
+        {
+            if sources.contains(id) {
+                continue;
+            }
+            let saved = self
+                .store
+                .as_ref()
+                .map(|store| store.archive_summary(id, now))
+                .transpose()?
+                .flatten();
+            if let Some((title, bytes)) = saved {
+                let summary = serde_json::from_slice(&bytes)
+                    .map_err(|error| format!("无法读取归档摘要：{error}"))?;
+                sources.insert(archive::Reference { id, title }, summary);
+            } else if required {
+                return Err(archive::UNAVAILABLE.into());
+            }
+        }
+        Ok(sources)
+    }
+
+    pub(super) fn remove_archive_reference(&mut self, id: u64) -> Result<(), String> {
+        if let Some(index) = self
+            .archive_references
+            .iter()
+            .position(|reference| reference.id == id)
+        {
+            let reference = self.archive_references.remove(index);
+            if let Err(error) = self.persist() {
+                self.archive_references.insert(index, reference);
+                return Err(error);
+            }
+            self.context_revision += 1;
+            self.context_limit = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_archive_source(&self, id: u64, now: i64) -> Result<(), String> {
+        if self
+            .archive_references
+            .iter()
+            .any(|reference| reference.id == id)
+            && self
+                .store
+                .as_ref()
+                .ok_or(archive::UNAVAILABLE)?
+                .archive_available(id, now)?
+        {
+            Ok(())
+        } else {
+            Err(archive::UNAVAILABLE.into())
+        }
+    }
+
+    pub(super) fn archive_title(&self, id: u64) -> Option<String> {
+        self.archive_references
+            .iter()
+            .find(|reference| reference.id == id)
+            .map(|reference| reference.title.clone())
+    }
+
+    pub(super) fn require_archive_sources(&self, ids: &[u64], now: i64) -> Result<(), String> {
+        ids.iter()
+            .try_for_each(|&id| self.require_archive_source(id, now))
+    }
+
+    pub(super) fn read_archive(&self, id: u64, now: i64) -> Result<tool_history::Archive, String> {
+        self.require_archive_source(id, now)?;
+        let store = self.store.as_ref().ok_or(archive::UNAVAILABLE)?;
+        let (_, summary) = store
+            .archive_summary(id, now)?
+            .ok_or(archive::UNAVAILABLE)?;
+        let summary: Summary = serde_json::from_slice(&summary)
+            .map_err(|error| format!("无法读取归档摘要：{error}"))?;
+        let saved: SavedSession = serde_json::from_slice(&store.archive_payload(id, now)?)
+            .map_err(|error| format!("无法读取对话归档：{error}"))?;
+        let history: Vec<_> = saved
+            .history
+            .iter()
+            .map(|turn| turn.messages.as_slice())
+            .collect();
+        let readback = summary.fragments.readback(&history)?;
+        let archive = tool_history::Archive::restore(store.tool_records(id)?)?;
+        archive.install_fragments(readback);
+        Ok(archive)
     }
 
     pub(super) fn delete_archive(&self, id: u64) -> Result<(), String> {
         self.store.as_ref().ok_or("对话归档存储不可用")?.delete(id)
     }
 
-    pub(super) fn clean_archives(&self, now: i64) -> Result<(), String> {
+    pub(super) fn clean_archives(&self, now: i64) -> Result<bool, String> {
         self.store
             .as_ref()
-            .map_or(Ok(()), |store| store.clean_expired(now))
+            .map_or(Ok(false), |store| store.clean_expired(now))
     }
 
     pub(super) fn permission_snapshot(&self) -> PermissionSnapshot {
@@ -450,6 +629,7 @@ impl Session {
                 .as_ref()
                 .map(|status| status.provider_name.clone()),
             messages: self.messages.clone(),
+            archive_references: self.archive_references.clone(),
             reply_running: self.reply.is_some(),
             error: self.storage_error.clone().or_else(|| self.error.clone()),
             approval: self
@@ -750,7 +930,45 @@ impl Session {
         let next = if let Some(store) = &self.store {
             let mut ended = self.saved();
             ended.draft = SharedDraft::default();
+            ended.archive_references.clear();
             let unsent = ended.attachments.discard_unsent();
+            let mut final_tool_records = (0, Vec::new());
+            if ended.replying {
+                let saved_records = store.tool_records(self.scope_id)?;
+                let offset = saved_records.len();
+                let tool_history = tool_history::Archive::restore(saved_records)?;
+                let (turn, status) = interrupted_turn(
+                    &mut ended.messages,
+                    std::mem::take(&mut ended.operations),
+                    ended.reply_had_attachments,
+                    &tool_history,
+                );
+                ended.history.push(turn);
+                ended.messages.push(interrupted_status(status));
+                ended.replying = false;
+                final_tool_records = (
+                    offset,
+                    tool_history
+                        .encoded_from(offset)
+                        .map_err(|error| error.to_string())?,
+                );
+            } else if ended.history.is_empty() && !ended.messages.is_empty() {
+                // A rejected or cancelled initial request can leave a sent message but no model turn.
+                let messages = ended
+                    .messages
+                    .iter()
+                    .map(|message| match message.role.as_str() {
+                        "user" => ChatMessage::User(
+                            message
+                                .memory_context
+                                .clone()
+                                .unwrap_or_else(|| message.text.clone()),
+                        ),
+                        _ => ChatMessage::Assistant(message.text.clone()),
+                    })
+                    .collect();
+                ended.history.push(HistoryTurn::new(messages, false));
+            }
             let payload = ended.encode()?;
             let next = Self::new(document_collection_enabled).saved().encode()?;
             let old = Checkpoint {
@@ -759,7 +977,7 @@ impl Session {
                 payload: &payload,
                 previous: self.last_saved.as_deref(),
             };
-            store.end(old, &next, now, unsent.into_iter())?;
+            store.end(old, &next, now, unsent.into_iter(), final_tool_records)?;
             Some(next)
         } else {
             None
@@ -778,6 +996,7 @@ impl Session {
         self.scope_id += 1;
         self.document_collection_enabled = document_collection_enabled;
         self.messages.clear();
+        self.archive_references.clear();
         self.history.clear();
         self.covered = 0;
         self.covered_messages = 0;
@@ -823,6 +1042,22 @@ impl Session {
             return Err("请压缩上下文、新建对话或缩短草稿后再发送".into());
         }
 
+        let sources = self.reference_sources(&draft, persistence::now())?;
+        let mut added_archives = Vec::new();
+        for reference in sources.references() {
+            if !self
+                .archive_references
+                .iter()
+                .any(|existing| existing.id == reference.id)
+            {
+                self.archive_references.push(reference.clone());
+                added_archives.push(reference.id);
+            }
+        }
+        if !added_archives.is_empty() {
+            self.context_revision += 1;
+        }
+
         self.next_id += 1;
         let id = self.next_id;
         self.started.get_or_insert_with(persistence::now);
@@ -855,6 +1090,7 @@ impl Session {
             draft,
             operations: Vec::new(),
             attached: false,
+            added_archives,
         });
         Ok(TurnContext {
             id,
@@ -866,6 +1102,7 @@ impl Session {
             text,
             system_prompt,
             history: self.history_messages().cloned().collect(),
+            archive_context: sources.turn(),
             has_history_summary: self.summary.is_some(),
             tool_history: Arc::clone(&self.tool_history),
             cancel,
@@ -914,14 +1151,12 @@ impl Session {
         self.started
     }
 
-    fn archive_text(&self, from: usize, to: usize) -> Result<Vec<String>, String> {
-        self.history[from..to]
+    fn fragment_readback(&self, summary: &Summary, covered: usize) -> Result<Readback, String> {
+        let history: Vec<_> = self.history[..covered]
             .iter()
-            .map(|turn| {
-                serde_json::to_string(&turn.messages)
-                    .map_err(|error| format!("无法整理归档原文：{error}"))
-            })
-            .collect()
+            .map(|turn| turn.messages.as_slice())
+            .collect();
+        summary.fragments.readback(&history)
     }
 
     fn history_messages(&self) -> impl Iterator<Item = &ChatMessage> {
@@ -944,6 +1179,13 @@ impl Session {
 
     pub(super) fn tool_history_availability(&self) -> tool_history::Availability {
         self.tool_history.availability(self.history_messages())
+    }
+
+    pub(super) fn archive_lookup_access(
+        &self,
+        call: &ToolCall,
+    ) -> Result<Option<tool_history::LookupAccess>, String> {
+        self.tool_history.lookup_access(call)
     }
 
     pub(super) fn context_revision(&self) -> u64 {
@@ -978,7 +1220,14 @@ impl Session {
             id,
             cancel,
             trace: self.trace_scope().compaction(id),
-            history: self.history_messages().cloned().collect(),
+            history: self
+                .history
+                .iter()
+                .map(|turn| turn.messages.clone())
+                .collect(),
+            covered: self.covered,
+            previous: self.summary.clone(),
+            limits: Default::default(),
             has_attachment_reference: self.has_attachment_history(),
             reason: self.context_limit.or(reason),
             before: self.history_tokens(),
@@ -1001,10 +1250,10 @@ impl Session {
         self.compaction = None;
         let trace = self.trace_scope().compaction(id);
         match result.and_then(|summary| {
-            self.archive_text(self.covered, self.history.len())
-                .map(|turns| (summary, turns))
+            self.fragment_readback(&summary, self.history.len())
+                .map(|readback| (summary, readback))
         }) {
-            Ok((summary, turns)) => {
+            Ok((summary, readback)) => {
                 let previous_summary = self.summary.replace(summary);
                 let previous_covered = std::mem::replace(&mut self.covered, self.history.len());
                 let previous_messages =
@@ -1017,7 +1266,7 @@ impl Session {
                     trace.record("context_compaction_finished", || json!({"status":"failed"}));
                     return Ok(());
                 }
-                self.tool_history.add_turns(turns);
+                self.tool_history.install_fragments(readback);
                 self.context_revision += 1;
                 self.context_limit = None;
                 trace.record(
@@ -1411,8 +1660,10 @@ impl Session {
                         tool_history::project(turn.messages, &self.tool_history),
                         turn.has_attachment_reference,
                     ));
-                    self.append_interrupted_status(turn.operations);
+                    self.messages.push(interrupted_status(turn.operations));
                 } else if display_index.is_none() {
+                    self.archive_references
+                        .retain(|reference| !reply.added_archives.contains(&reference.id));
                     self.messages.pop();
                     if self.messages.is_empty() {
                         self.started = None;
@@ -1432,67 +1683,77 @@ impl Session {
         Ok(())
     }
 
-    fn append_interrupted_status(&mut self, text: String) {
-        self.messages.push(Message {
-            role: "assistant".into(),
-            text,
-            reply_id: None,
-            total_tokens: None,
-            used_skills: Vec::new(),
-            web_searches: Vec::new(),
-            document_citations: Vec::new(),
-            completed: true,
-            memory_feedback: None,
-            memory_context: None,
-        });
-    }
-
     fn restore_interrupted(&mut self, operations: Vec<RecordedOperation>, attached: bool) {
-        let mut history = Vec::new();
-        if let Some(user) = self.messages.iter().rfind(|message| message.role == "user") {
-            history.push(ChatMessage::User(
-                user.memory_context
-                    .clone()
-                    .unwrap_or_else(|| user.text.clone()),
-            ));
-        }
-        if let Some(last) = self
-            .messages
-            .last_mut()
-            .filter(|message| message.role == "assistant")
-        {
-            last.completed = true;
-            history.push(ChatMessage::Assistant(last.text.clone()));
-        }
-        let mut status = String::from("回复已中断。");
-        for operation in operations {
-            let state = match &operation.outcome {
-                Some(outcome) if outcome.failed => "失败",
-                Some(_) => "已完成",
-                None => "结果未确认",
-            };
-            status.push_str(&format!("\n{} {state}", operation.name));
-            if let (Some(call), Some(outcome)) = (operation.call, operation.outcome) {
-                if let Some(content) = outcome.result {
-                    history.push(ChatMessage::AssistantToolCalls {
-                        content: String::new(),
-                        calls: vec![call],
-                    });
-                    history.push(ChatMessage::ToolResult {
-                        call_id: operation.id,
-                        content,
-                        failed: outcome.failed,
-                    });
-                }
+        let (turn, status) =
+            interrupted_turn(&mut self.messages, operations, attached, &self.tool_history);
+        self.history.push(turn);
+        self.messages.push(interrupted_status(status));
+    }
+}
+
+fn interrupted_status(text: String) -> Message {
+    Message {
+        role: "assistant".into(),
+        text,
+        reply_id: None,
+        total_tokens: None,
+        used_skills: Vec::new(),
+        web_searches: Vec::new(),
+        document_citations: Vec::new(),
+        completed: true,
+        memory_feedback: None,
+        memory_context: None,
+    }
+}
+
+fn interrupted_turn(
+    messages: &mut [Message],
+    operations: Vec<RecordedOperation>,
+    attached: bool,
+    archive: &tool_history::Archive,
+) -> (HistoryTurn, String) {
+    let mut history = Vec::new();
+    if let Some(user) = messages.iter().rfind(|message| message.role == "user") {
+        history.push(ChatMessage::User(
+            user.memory_context
+                .clone()
+                .unwrap_or_else(|| user.text.clone()),
+        ));
+    }
+    if let Some(last) = messages
+        .last_mut()
+        .filter(|message| message.role == "assistant")
+    {
+        last.completed = true;
+        history.push(ChatMessage::Assistant(last.text.clone()));
+    }
+    let mut status = String::from("回复已中断。");
+    for operation in operations {
+        let state = match &operation.outcome {
+            Some(outcome) if outcome.failed => "失败",
+            Some(_) => "已完成",
+            None => "结果未确认",
+        };
+        status.push_str(&format!("\n{} {state}", operation.name));
+        if let (Some(call), Some(outcome)) = (operation.call, operation.outcome) {
+            if let Some(content) = outcome.result {
+                history.push(ChatMessage::AssistantToolCalls {
+                    content: String::new(),
+                    calls: vec![call],
+                });
+                history.push(ChatMessage::ToolResult {
+                    call_id: operation.id,
+                    content,
+                    failed: outcome.failed,
+                });
             }
         }
-        history.push(ChatMessage::Assistant(status.clone()));
-        self.history.push(HistoryTurn::new(
-            tool_history::project(history, &self.tool_history),
-            attached,
-        ));
-        self.append_interrupted_status(status);
     }
+    history.push(ChatMessage::Assistant(status.clone()));
+    (
+        HistoryTurn::new(tool_history::project(history, archive), attached),
+        status,
+    )
 }
 
 fn draft_part_length(part: &DraftPart) -> usize {

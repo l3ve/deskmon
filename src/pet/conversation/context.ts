@@ -44,7 +44,7 @@ export class PetConversationContext {
   ) {
     for (const [button, label, icon] of [
       [this.addFile, "添加附件", Paperclip],
-      [this.reference, "引用附件或 Skill", AtSign],
+      [this.reference, "插入引用", AtSign],
       [this.collectionShortcut, "使用资料集", BookOpen],
     ] as const) {
       button.type = "button";

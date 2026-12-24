@@ -5,6 +5,7 @@
 - **覆盖关系** 本文替代 [DeepSeek 对话初始设计](../superpowers/specs/2026-11-30-deepseek-assistant-design.md) 与 [PRD 015](015-ai-conversation-attachments.md) 中最多保留 12 个完整轮次的规则。
 - **后续需求** [PRD 026](026-ai-tool-history-references.md)定义工具历史合并、长工具消息的归档与按需回读。
 - **后续覆盖** 压缩原文完整存档后才提交摘要，后续按需回读需取得用户授权。 [PRD 028](028-ai-conversation-persistence-and-archive.md)
+- **后续覆盖** [PRD 032](032-ai-context-compaction-fragments.md) 将单份对话摘要改为按内容片段生成摘要。
 
 ## 发送门槛
 

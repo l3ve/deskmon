@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { DocumentCitation } from "../documentCollectionClient";
 import type { Attachment, AttachmentConflict } from "./attachments";
+import type { ArchiveReference } from "./archives";
 import type { DraftComposer } from "./composer";
 import { sameDraft, type DraftPart, type DraftSelection } from "./draft";
 import type { MemoryFeedback } from "./memory-state";
@@ -58,6 +59,7 @@ export interface ConversationSnapshot {
   approval?: ApprovalCard | null;
   sessionGrants?: SessionPermissionGrant[];
   attachments: Attachment[];
+  archiveReferences?: ArchiveReference[];
   documentCollectionEnabled: boolean;
   attachmentConflict: AttachmentConflict | null;
   contextRevision: number;
@@ -90,7 +92,7 @@ export interface ApprovalCard {
   directories: string[];
   bash?: BashApproval;
   webSearch?: { query: string; provider: string };
-  archive?: { startedAt: number | null; description: string };
+  archive?: { startedAt: number | null; sourceTitle?: string; description: string };
 }
 
 export interface BashApproval {

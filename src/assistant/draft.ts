@@ -1,4 +1,4 @@
-export type DraftReference = { type: "attachment"; id: number } | { type: "skill"; id: string };
+export type DraftReference = { type: "attachment"; id: number } | { type: "skill"; id: string } | { type: "archive"; id: number };
 export type DraftPart = { type: "text"; text: string } | DraftReference;
 
 export interface DraftSelection {

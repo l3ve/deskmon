@@ -9,6 +9,34 @@ import { mountAssistant } from "./index";
 
 afterEach(clearMocks);
 
+test("searches ready archives, restores the mention in the other composer and marks it expired", () => {
+  const source = new DraftComposer(() => {}, () => {});
+  const popup = document.createElement("div");
+  const destination = new DraftComposer(() => {}, () => {}, undefined, popup);
+  const archives = [
+    { id: 7, title: "退款方案", startedAt: 1, endedAt: 1735732800000, status: "ready" as const, error: null },
+    { id: 8, title: null, startedAt: 1, endedAt: 2, status: "pending" as const, error: null },
+  ];
+  document.body.replaceChildren(source.root, destination.root, popup);
+  source.setArchives(archives);
+  destination.setArchives(archives);
+  source.root.querySelector<HTMLElement>('[role="textbox"]')!.tabIndex = 0;
+  source.focus();
+  source.restoreDraft([{ type: "text", text: "继续 @退款" }]);
+  const options = source.root.querySelectorAll<HTMLButtonElement>('[role="option"]');
+  expect(options).toHaveLength(1);
+  expect(options[0].textContent).toContain("退款方案");
+  expect(options[0].textContent).toContain("2025");
+  options[0].click();
+
+  destination.restoreDraft([...source.draft]);
+  expect(destination.draft).toEqual([{ type: "text", text: "继续 " }, { type: "archive", id: 7 }]);
+  expect(destination.root.querySelector("[data-archive-id]")?.textContent).toContain("退款方案");
+  destination.setArchives([]);
+  expect(destination.root.querySelector("[data-archive-id]")?.classList.contains("is-unavailable")).toBe(true);
+  expect(destination.draft[destination.draft.length - 1]).toEqual({ type: "archive", id: 7 });
+});
+
 test("handoff waits for the committed composition and restores its range", async () => {
   const changed = vi.fn();
   const submit = vi.fn();

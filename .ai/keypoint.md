@@ -25,7 +25,7 @@
 - `src-tauri/src/settings/`: 私有偏好状态和事务提交；`storage.rs` 管设置文件及迁移，`window.rs` 管设置窗口。`app_preferences.rs` 编排跨功能设置保存和设置页快照。
 - `src-tauri/src/screenshot/shortcut.rs`: 截图热键绑定事务、录入暂停/恢复和原生回调。
 - `src-tauri/src/platform/`: 通用主线程调度、快捷键注册标识、窗口前置、对话框、剪贴板基础操作和应用数据原子替换。
-- `src-tauri/src/assistant/`: `session.rs` 管会话、聊天记录和模型历史，`context.rs` 管 token 估算、85% 门槛和历史压缩，`turn.rs` 管模型与工具编排，`desktop.rs` 管窗口、命令和事件发布，`preferences.rs` 定义助手配置。
+- `src-tauri/src/assistant/`: `session.rs` 管会话、聊天记录和模型历史，`context.rs` 管 token 估算和 85% 发送门槛，`compaction/` 管 LLM 分片、合并和原文位置，`turn.rs` 管模型与工具编排，`desktop.rs` 管窗口、命令和事件发布，`preferences.rs` 定义助手配置。
 - `src-tauri/src/assistant/persistence.rs` 管当前对话事务、截图副本、工具记录及结束后期限，`tool_history.rs` 管模型可用的归档索引与分页回读。
 - `src-tauri/src/assistant/skills/` 管本地 Skill 登记、目录验证、按轮加载和管理命令。
 - `src-tauri/src/assistant/memory/` 管个性记忆。`writing/` 定义自动提取与复核，`store/writing.rs` 管四类正文和片段写入，`store/mod.rs` 负责本机事务，`desktop.rs` 编排模型与桌面命令。`src/assistant/memory.ts` 呈现四栏编辑。
@@ -82,6 +82,8 @@
 - `docs/prds/024-agent-local-time-and-countdown-reminders.md`：Agent 本地时钟、并行倒计时、菜单管理与过期提示的规格。
 - `docs/prds/025-global-notifications.md`：全局通知的路由、独立置顶浮窗、主显示器五个位置、队列与投递确认的规格。
 - `docs/prds/028-ai-conversation-persistence-and-archive.md`：对话恢复、压缩原文归档、回读授权与结束后清理的需求入口。
+- `docs/prds/032-ai-context-compaction-fragments.md`：对话分片压缩需求，涵盖原文覆盖、按原位置回读工具流、摘要上限和升级时清理旧对话。架构决定见 `docs/adr/0001-fragment-based-context-compaction.md`。
+- `docs/prds/033-ai-conversation-archive-references.md`：归档后台压缩、跨对话引用和回读授权。来源归档持有摘要和原文的决策见 `docs/adr/0002-reference-context-by-conversation-archive.md`。
 - `docs/prds/031-content-comparison.md`：内容对比首版规格，定义菜单栏独立窗口、单侧文本导入、本地按行比较与空白图例。
 - `src-tauri/src/content_comparison/` 定义文本边界、行对齐、Finder 导入和字符级差异；`src/contentComparison/` 管编辑、确认、差异选中和原文复制。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
@@ -186,7 +188,8 @@
 - 模型服务接入通过 `ModelAdapter` 实现对话和截图转写，在模型配置入口注册。对话历史使用 `ChatMessage`，具体协议的消息编解码由适配器处理。
 - 普通工具沿用完整定义。网页搜索只在支持的官方模型配置下提供，拒绝或用完本轮额度后收回工具。工具调用和结果按调用 ID 成对回传。
 - 已知模型的发送门槛为预计输入达到上下文上限的 85%。容量由适配器内置。工具续发按完整容量扣除输出额度后校验。
-- 手动压缩先持久化本次覆盖的历史再切换摘要，保留界面消息和草稿。再次压缩只覆盖新增轮次。原文与长工具记录按当前对话和指定范围授权回读。
+- 再次压缩先为新增原文分片，按摘要找候选后才读取候选原文。片段按原位置回读，所有有效摘要和 ID 一起进入后续对话。压缩结果随会话事务提交。旧版 SQLite 对话存储升级到版本 2 时一次性清理旧对话及级联数据。
+- PRD 033 将待压缩状态与旧对话的结束事务一并保存。消息发送后当前会话只保存使用中的归档标识和显示名称，模型请求按来源注入摘要，原文回读按来源归档、片段或工具记录、权限和分页游标限定。
 - PRD 026 在本轮结束后将工具调用和结果合成一条 JSON。合并后至多 1,024 个估算 token 时直接发送，超出后把参数和结果存入会话临时文件并发送引用。分页查找和回读使用独立工具轮次额度。
 - System Prompt 在 AI 偏好设置编辑并保存到 settings.json，保存后下一轮生效。本轮发送时固定提示词供全部工具往返使用。缺失字段及恢复默认使用 `model/mod.rs` 的默认提示词。
 - 个性记忆在显式附件与 Skill 分配容量后，按存储顺序将预算内的可用分类片段逐条加入提示词，供模型结合适用条件判断。自动提案在本轮成功后写入，记忆工具载荷退出后续历史。日志 `memoryContextBytes` 同时包含自动采集指令，验证具体词条是否注入要检查组装后的提示词，并用空历史隔离会话内回忆。

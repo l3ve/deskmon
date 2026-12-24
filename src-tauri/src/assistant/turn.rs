@@ -79,6 +79,7 @@ pub(super) struct TurnContext {
     pub(super) text: String,
     pub(super) system_prompt: String,
     pub(super) history: Vec<ChatMessage>,
+    pub(super) archive_context: Option<super::archive::TurnContext>,
     pub(super) has_history_summary: bool,
     pub(super) tool_history: Arc<tool_history::Archive>,
     pub(super) cancel: CancellationToken,
@@ -354,7 +355,7 @@ pub(super) async fn run<F, Fut, C>(
 ) -> Result<TurnResult, TurnFailure>
 where
     C: Borrow<ChatClient>,
-    F: FnMut(ToolCall, CancellationToken) -> Fut,
+    F: FnMut(ToolCall, CancellationToken, usize) -> Fut,
     Fut: Future<Output = Result<String, String>>,
 {
     let connection = connection.await;
@@ -394,6 +395,7 @@ pub(super) fn system_message(
     supports_web_search: bool,
     document_collection_ready: bool,
     tool_history: tool_history::Availability,
+    referenced_archives: bool,
 ) -> ChatMessage {
     system_prompt.push_str(REPLY_CHART_PROMPT);
     system_prompt.push_str(tools::reminders::GUIDANCE);
@@ -417,6 +419,9 @@ pub(super) fn system_message(
         system_prompt.push_str(document_collection::GUIDANCE);
     }
     tool_history.append_guidance(&mut system_prompt);
+    if referenced_archives {
+        system_prompt.push_str(super::archive::GUIDANCE);
+    }
     if let Some(memory) = memory {
         system_prompt.push_str(memory.prompt());
     }
@@ -429,6 +434,7 @@ pub(super) fn request_tools(
     memory: Option<&memory::Capture>,
     document_collection_ready: bool,
     tool_history: tool_history::Availability,
+    referenced_archives: bool,
 ) -> Vec<ToolDefinition> {
     let mut tools = tools::definitions();
     tools.extend(skills.definition());
@@ -442,11 +448,17 @@ pub(super) fn request_tools(
     if memory.is_some_and(memory::Capture::proposing) {
         tools.push(memory::definition());
     }
-    if tool_history.has_tool_records() {
-        tools.extend(tool_history::definitions());
+    if tool_history.has_tool_records() || referenced_archives {
+        tools.extend(
+            tool_history::definitions()
+                .map(|tool| tool_history::with_archive_source(tool, referenced_archives)),
+        );
     }
-    if matches!(tool_history, tool_history::Availability::Compacted { .. }) {
-        tools.push(tool_history::turn_definition());
+    if matches!(tool_history, tool_history::Availability::Compacted { .. }) || referenced_archives {
+        tools.push(tool_history::with_archive_source(
+            tool_history::fragment_definition(),
+            referenced_archives,
+        ));
     }
     tools
 }
@@ -459,7 +471,7 @@ pub(super) async fn complete_turn<F, Fut>(
     mut execute_tool: F,
 ) -> Result<TurnResult, TurnFailure>
 where
-    F: FnMut(ToolCall, CancellationToken) -> Fut,
+    F: FnMut(ToolCall, CancellationToken, usize) -> Fut,
     Fut: Future<Output = Result<String, String>>,
 {
     let mut skills = context.skills;
@@ -474,6 +486,7 @@ where
     let has_attachment_reference = context.user_reference.is_some();
     let uses_attachments = context.user_content.is_some();
     let history_availability = context.tool_history.availability(&context.history);
+    let referenced_archives = context.archive_context.is_some();
     let mut messages = vec![system_message(
         context.system_prompt,
         context.clock,
@@ -484,10 +497,18 @@ where
         client.supports_web_search(),
         documents.is_some(),
         history_availability,
+        referenced_archives,
     )];
+    messages.extend(
+        context
+            .archive_context
+            .iter()
+            .map(|archive| archive.message.clone()),
+    );
     messages.extend(context.history);
     let turn_start = messages.len();
-    let original_history_start = 1 + usize::from(context.has_history_summary);
+    let original_history_start =
+        1 + usize::from(referenced_archives) + usize::from(context.has_history_summary);
     let question = context.text;
     let display = ChatMessage::User(context.user_reference.unwrap_or_else(|| question.clone()));
     messages.push(context.user_content.unwrap_or_else(|| display.clone()));
@@ -500,6 +521,7 @@ where
         memory.as_ref(),
         documents.is_some(),
         history_availability,
+        referenced_archives,
     );
     let window = client.context_window();
     let image_tokens = window.map_or(0, |window| window.image_tokens);
@@ -533,6 +555,7 @@ where
     let mut tool_rounds = 0;
     let mut memory_rounds = 0;
     let mut lookup_rounds = 0;
+    let mut fragment_pages = HashSet::new();
     let mut web_rounds_without_requests = 0;
     let mut search_stop: Option<web_search::Stop> = None;
     let mut answer_without_tools = false;
@@ -555,7 +578,10 @@ where
                     && (tool.name != memory_policy::TOOL_NAME || memory_open)
                     && (tool.name != web_search::NAME || web_search_open)
                     && (tool.name != coverage_tool || coverage_open)
-                    && (!tool_history::is_lookup(tool.name) || lookup_open)
+                    && (!tool_history::is_lookup(tool.name)
+                        || lookup_open
+                        || (tool_history::is_fragment_read(tool.name)
+                            && !fragment_pages.is_empty()))
             })
             .cloned()
             .collect();
@@ -582,6 +608,9 @@ where
                 .sum::<usize>();
         if context::input_exceeds_window(window, request_tokens) {
             return Err(over_limit(LimitReason::FollowUp));
+        }
+        if let Some(archives) = &context.archive_context {
+            archives.require_sources()?;
         }
         let completion = context
             .requests
@@ -692,8 +721,20 @@ where
                 let runs_web = web_search_open && has_web_calls;
                 let runs_coverage =
                     coverage_open && calls.iter().any(|call| call.name == coverage_tool);
-                let runs_lookup =
-                    lookup_open && calls.iter().any(|call| tool_history::is_lookup(&call.name));
+                // A page explicitly offered by an authorized read continues that read.
+                // Consume each cursor once, and keep the ordinary lookup round limit for new reads.
+                let continued_pages: HashSet<_> = calls
+                    .iter()
+                    .filter_map(|call| {
+                        let page = tool_history::fragment_page(call)?;
+                        fragment_pages.remove(&page).then(|| call.id.clone())
+                    })
+                    .collect();
+                let continues_fragment = !continued_pages.is_empty();
+                let runs_lookup = lookup_open
+                    && calls.iter().any(|call| {
+                        tool_history::is_lookup(&call.name) && !continued_pages.contains(&call.id)
+                    });
                 let runs_memory = memory_open
                     && calls
                         .iter()
@@ -708,7 +749,12 @@ where
                 let unsupported_web_call =
                     ordinary_open && has_web_calls && !client.supports_web_search();
                 if search_stop.is_some() && has_web_calls {
-                    if !runs_ordinary && !runs_coverage && !runs_lookup && !runs_memory {
+                    if !runs_ordinary
+                        && !runs_coverage
+                        && !runs_lookup
+                        && !continues_fragment
+                        && !runs_memory
+                    {
                         answer_without_tools = true;
                         add_system_guidance(
                             &mut messages[0],
@@ -723,6 +769,7 @@ where
                     || runs_ordinary
                     || runs_coverage
                     || runs_lookup
+                    || continues_fragment
                     || runs_memory
                     || unsupported_web_call)
                 {
@@ -752,7 +799,8 @@ where
                 }
                 let remaining_at_start =
                     context.web_search.as_ref().map(web_search::Turn::remaining);
-                let blocked = |name: &str| {
+                let blocked = |call: &ToolCall| {
+                    let name = call.name.as_str();
                     if name == web_search::NAME {
                         (!web_search_open).then_some("当前模型服务不支持网页搜索")
                     } else if name == memory_policy::TOOL_NAME {
@@ -760,10 +808,16 @@ where
                     } else if name == coverage_tool {
                         (!coverage_open).then_some("本轮资料核对不可继续，请依据已有结果回答")
                     } else if tool_history::is_lookup(name) {
-                        if !history_availability.offers_lookup(name) {
+                        let source = super::archive::Lookup::parse(call);
+                        let available = match source {
+                            Ok(None) => history_availability.offers_lookup(name),
+                            _ => referenced_archives,
+                        };
+                        if !available {
                             Some("当前对话中没有可用的归档记录")
                         } else {
-                            (!lookup_open).then_some(tool_history::LOOKUP_ROUNDS_LIMIT)
+                            (!lookup_open && !continued_pages.contains(&call.id))
+                                .then_some(tool_history::LOOKUP_ROUNDS_LIMIT)
                         }
                     } else {
                         (!ordinary_open).then_some(TOOL_ROUNDS_LIMIT)
@@ -789,6 +843,19 @@ where
                         .min(window.tokens.saturating_sub(window.reply_tokens))
                         .saturating_sub(request_tokens + tool_call_tokens + 120)
                 });
+                let fragment_calls: std::collections::HashMap<_, _> = calls
+                    .iter()
+                    .filter(|call| tool_history::is_fragment_read(&call.name))
+                    .map(|call| {
+                        (
+                            call.id.clone(),
+                            super::archive::Lookup::parse(call)
+                                .ok()
+                                .flatten()
+                                .map(|source| source.id),
+                        )
+                    })
+                    .collect();
                 let batch = execute_tools(
                     calls,
                     context.cancel.clone(),
@@ -820,6 +887,17 @@ where
                     }
                 }
                 for (result, outcome) in batch {
+                    if let ChatMessage::ToolResult {
+                        call_id,
+                        content,
+                        failed: false,
+                    } = &result
+                    {
+                        if let Some(archive_id) = fragment_calls.get(call_id) {
+                            fragment_pages
+                                .extend(tool_history::next_fragment_page(*archive_id, content));
+                        }
+                    }
                     tool_outcomes.extend(outcome);
                     messages.push(result);
                 }
@@ -898,11 +976,11 @@ async fn execute_tools<F, Fut>(
     tool_history: &Arc<tool_history::Archive>,
     mut evidence_room: usize,
     trace: &TraceContext,
-    blocked: impl Fn(&str) -> Option<&'static str>,
+    blocked: impl Fn(&ToolCall) -> Option<&'static str>,
     mut execute: F,
 ) -> Result<Vec<(ChatMessage, Option<ToolOutcome>)>, String>
 where
-    F: FnMut(ToolCall, CancellationToken) -> Fut,
+    F: FnMut(ToolCall, CancellationToken, usize) -> Fut,
     Fut: Future<Output = Result<String, String>>,
 {
     let mut messages = Vec::new();
@@ -912,7 +990,7 @@ where
         }
         let call_id = call.id.clone();
         let name = call.name.clone();
-        let result = if let Some(reason) = blocked(&call.name) {
+        let result = if let Some(reason) = blocked(&call) {
             Err(reason.into())
         } else if call.name == memory_policy::TOOL_NAME {
             match memory
@@ -950,8 +1028,11 @@ where
             skills.load(&call.arguments, &cancel).await
         } else if tool_history::is_lookup(&call.name) {
             async {
-                if tool_history::lookup_access(&call)?.is_some() {
-                    execute(call.clone(), cancel.clone()).await?;
+                if super::archive::Lookup::parse(&call)?.is_some() {
+                    return execute(call, cancel.clone(), evidence_room).await;
+                }
+                if tool_history.lookup_access(&call)?.is_some() {
+                    execute(call.clone(), cancel.clone(), evidence_room).await?;
                 }
                 if cancel.is_cancelled() {
                     return Err(tools::CANCELLED.into());
@@ -963,7 +1044,7 @@ where
             }
             .await
         } else {
-            execute(call, cancel.clone()).await
+            execute(call, cancel.clone(), evidence_room).await
         };
         if cancel.is_cancelled() {
             return Err(tools::CANCELLED.into());

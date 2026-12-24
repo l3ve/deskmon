@@ -7,7 +7,7 @@ import {
   type DocumentCollectionChatState,
 } from "../documentCollectionClient";
 import { ApprovalView, type ApprovalResponse } from "./approval";
-import { ConversationArchives } from "./archives";
+import { ArchiveReferences, ConversationArchives } from "./archives";
 import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
 import { DraftComposer } from "./composer";
 import {
@@ -96,6 +96,15 @@ class AssistantController {
     () => void this.submit(),
     () => this.sharedDraft.selectionChanged(),
   );
+  private readonly archiveReferences = new ArchiveReferences(entries => {
+    this.editor.setArchives(entries);
+    this.archives.update(entries);
+    this.exactUsage = null;
+    this.scheduleDraftCheck();
+  }, error => {
+    this.feedback = error;
+    this.renderError();
+  });
   private readonly sharedDraft = new ConversationDraft("full", this.editor, error => {
     this.feedback = error;
     this.renderError();
@@ -109,6 +118,7 @@ class AssistantController {
   private readonly inputHint = element("small", "assistant-hint");
   private readonly attachmentStatus = element("small", "assistant-hint assistant-attachment-status");
   private readonly contextStatus = element("small", "assistant-hint assistant-context-status");
+  private readonly compactDisclosure = element("small", "assistant-hint");
   private readonly send = action("发送", "assistant-primary");
   private readonly compact = action("压缩上下文");
   private readonly restore = action("恢复上次草稿");
@@ -151,17 +161,20 @@ class AssistantController {
     this.send.type = "submit";
 
     const composerBar = element("div", "assistant-composer-bar");
-    this.inputHint.textContent = "Enter 发送 · Shift + Enter 换行 · @ 选择 Skill 或附件";
+    this.inputHint.textContent = "Enter 发送 · Shift + Enter 换行 · @ 选择引用";
     this.inputHint.id = "assistant-input-hint";
     this.attachmentStatus.setAttribute("role", "status");
     this.attachmentStatus.hidden = true;
     this.contextStatus.setAttribute("role", "status");
+    this.compactDisclosure.id = "assistant-compact-disclosure";
+    this.compactDisclosure.textContent = "压缩时，需合并或更新的旧片段原文会发送给当前模型核对。";
+    this.compact.setAttribute("aria-describedby", this.compactDisclosure.id);
     const composerActions = element("div", "assistant-actions");
     composerActions.append(this.restore, this.stopReply, this.compact, this.send);
     const composerHints = element("div", "assistant-composer-hints");
-    composerHints.append(this.contextStatus, this.inputHint, this.attachmentStatus);
+    composerHints.append(this.contextStatus, this.compactDisclosure, this.inputHint, this.attachmentStatus);
     composerBar.append(composerHints, composerActions);
-    this.composer.append(this.error, this.editor.root, composerBar);
+    this.composer.append(this.error, this.archiveReferences.root, this.editor.root, composerBar);
     shell.append(headerGroup, workspace, this.composer);
     root.append(shell, this.memory.dialog, this.archives.dialog);
 
@@ -188,6 +201,7 @@ class AssistantController {
   async start(): Promise<void> {
     try {
       await Promise.all([
+        this.archiveReferences.start(),
         listen<ConversationSnapshot>(CONVERSATION_STATE_EVENT, ({ payload }) => this.accept(payload)),
         listen<PresentationHandoff>(PRESENTATION_HANDOFF_EVENT, ({ payload }) => void this.handoff(payload)),
         listen<number>(PRESENTATION_RESUME_EVENT, ({ payload }) => {
@@ -213,6 +227,7 @@ class AssistantController {
       void this.refresh().then(() => this.scheduleDraftCheck());
       void this.refreshSkills();
       void this.refreshDocumentCollection();
+      void this.archiveReferences.refresh();
     });
   }
 
@@ -311,6 +326,7 @@ class AssistantController {
     const followingReply = this.isFollowingReply();
     const scopeChanged = previous && previous.scopeId !== snapshot.scopeId;
     this.snapshot = snapshot;
+    this.archiveReferences.update(snapshot.scopeId, snapshot.archiveReferences ?? []);
     if (scopeChanged) {
       this.memorySelection.reset();
       this.markdown.clear();
@@ -517,6 +533,7 @@ class AssistantController {
     setText(this.emptyState, snapshot ? "输入消息开始对话。" : "正在读取对话…");
     const reply = snapshot?.attachmentConflict ? "等待处理附件修改冲突…"
       : snapshot?.approval?.kind === "webSearch" ? "等待网页搜索授权…"
+      : snapshot?.approval?.kind === "conversationArchive" ? "等待对话归档回读授权…"
       : snapshot?.approval ? "等待文件授权…" : "正在回复…";
     setText(this.replyStatus, snapshot?.replyRunning ? reply : "");
     this.replyStatus.classList.toggle("is-responding", Boolean(snapshot?.replyRunning));
@@ -708,14 +725,17 @@ class AssistantController {
     const usage = this.exactUsage ?? this.estimatedUsage;
     const rejected = snapshot?.rejectedDraft;
     const modelBlocked = Boolean(snapshot?.contextLimit && (!rejected || sameDraft(draft, rejected.parts)));
+    const usesArchives = Boolean(snapshot?.archiveReferences?.length || draft.some(part => part.type === "archive"));
     this.send.disabled = snapshot?.presentation !== "full" || !snapshot.keyConfigured || snapshot.replyRunning || snapshot.compacting || busy || this.pendingDrops > 0
       || Boolean(usage?.blocked) || modelBlocked
       || !draft.length || draft.some(part => part.type === "attachment" && this.removingAttachments.has(part.id));
     this.compact.hidden = !snapshot?.canCompact && !this.hasContextLimit();
     this.compact.disabled = !snapshot?.keyConfigured || !snapshot.canCompact || snapshot.replyRunning || snapshot.compacting || busy;
+    this.compactDisclosure.hidden = this.compact.hidden || this.compact.disabled;
     this.restore.hidden = !rejected || rejected.id === this.restoredDraftId;
     this.restore.disabled = busy;
     const contextMessage = snapshot?.compacting ? "正在压缩上下文…"
+      : usesArchives && (usage?.blocked || modelBlocked) ? "上下文容量不足，请缩短草稿、移除归档引用或压缩上下文。"
       : usage?.draftTooLarge ? "本轮输入超过发送门槛，请缩短草稿或移除附件。"
       : modelBlocked && !snapshot?.canCompact ? "本轮请求超过模型容量，请缩短草稿或移除附件。"
       : modelBlocked ? "本轮请求超过模型上下文容量，请压缩上下文或新建对话。"

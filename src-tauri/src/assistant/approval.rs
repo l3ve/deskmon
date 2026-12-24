@@ -47,6 +47,8 @@ pub(super) struct ApprovalCard {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ArchiveApproval {
     pub(super) started_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) source_title: Option<String>,
     pub(super) description: String,
 }
 
