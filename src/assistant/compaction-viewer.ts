@@ -91,6 +91,7 @@ export class CompactionViewer {
   private selectedEntry: Entry | null = null;
   private request = 0;
   private currentState = "";
+  private expiresAt: number | null = null;
   private expiryTimer: number | undefined;
 
   constructor() {
@@ -142,7 +143,7 @@ export class CompactionViewer {
 
   async refresh(): Promise<void> {
     const source = this.source;
-    if (!source || !this.dialog.open) return;
+    if (!source || !this.dialog.open || this.expireArchiveIfDue()) return;
     const request = ++this.request;
     try {
       const view = await invoke<View | null>("assistant_compaction_view", { source });
@@ -157,16 +158,24 @@ export class CompactionViewer {
       this.showNotice(view.notice);
       if (view.result?.id !== this.result?.id) this.renderResult(view.result);
     } catch (error) {
-      if (request === this.request && this.dialog.open) this.showNotice(String(error));
+      if (request === this.request && this.dialog.open && !this.expireArchiveIfDue()) {
+        this.showNotice(String(error));
+      }
     }
+  }
+
+  private expireArchiveIfDue(): boolean {
+    if (this.expiresAt === null || this.expiresAt > Date.now()) return false;
+    this.invalidate("归档已失效");
+    return true;
   }
 
   private watchExpiry(deadline: number | null): void {
     window.clearTimeout(this.expiryTimer);
+    this.expiresAt = deadline;
     if (deadline === null) return;
     this.expiryTimer = window.setTimeout(() => {
-      if (deadline <= Date.now()) this.invalidate("归档已失效");
-      else this.watchExpiry(deadline);
+      if (!this.expireArchiveIfDue()) this.watchExpiry(deadline);
     }, Math.min(deadline - Date.now(), 2_147_483_647));
   }
 
@@ -177,6 +186,7 @@ export class CompactionViewer {
 
   private reset(): void {
     window.clearTimeout(this.expiryTimer);
+    this.expiresAt = null;
     this.request += 1;
     this.source = null;
     this.renderResult(null);
@@ -257,6 +267,7 @@ export class CompactionViewer {
       let reading = false;
       let loaded = false;
       toggle.addEventListener("click", async () => {
+        if (this.expireArchiveIfDue()) return;
         const expanded = details.hidden;
         details.hidden = !expanded;
         toggle.setAttribute("aria-expanded", String(expanded));
@@ -270,7 +281,7 @@ export class CompactionViewer {
         details.textContent = "正在读取工具记录…";
         try {
           const data = await invoke<ToolDetails>("assistant_compaction_view_tool", { source, position });
-          if (this.result !== result || !this.dialog.open) return;
+          if (this.result !== result || !this.dialog.open || this.expireArchiveIfDue()) return;
           loaded = true;
           const fields: [string, string | null][] = [["参数", data.arguments], ["结果", data.result]];
           details.replaceChildren(...fields.flatMap(([name, value]) => value === null ? [] : [
@@ -278,7 +289,9 @@ export class CompactionViewer {
           ]));
           if (!details.childElementCount) details.textContent = "这条记录没有已保存的详情";
         } catch (error) {
-          if (this.result === result && this.dialog.open) details.textContent = String(error);
+          if (this.result === result && this.dialog.open && !this.expireArchiveIfDue()) {
+            details.textContent = String(error);
+          }
         } finally {
           reading = false;
         }
@@ -306,7 +319,7 @@ export class CompactionViewer {
   }
 
   private select(entry: Entry | undefined, from: "summary" | "fragment" | "original"): void {
-    if (!entry) return;
+    if (!entry || this.expireArchiveIfDue()) return;
     const previous = this.selectedFragment;
     const { fragmentId } = entry;
     this.selectedEntry?.location.setAttribute("aria-pressed", "false");

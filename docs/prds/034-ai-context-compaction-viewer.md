@@ -1,7 +1,7 @@
 # PRD 034 · AI 对话压缩结果查看器
 
 - **创建日期** 2026-12-24。
-- **状态（更新于 2026-12-25）** 已实现。会话集成、完整对话界面测试和隔离 macOS WebKit 自动化通过。原生系统复制快捷键待人工复核。
+- **状态（更新于 2026-12-25）** 已实现。会话集成及完整对话界面测试通过。隔离 macOS 界面自动化通过两处入口、双向定位、原文滚动及高亮、工具展开、系统复制粘贴和归档到期清空验收。
 - **实施规格（新增于 2026-12-25）** [Deskmon #78](https://github.com/l3ve/deskmon/issues/78)。
 - **关联需求** [PRD 032](032-ai-context-compaction-fragments.md) 定义片段摘要、内容片段与原文位置。[PRD 033](033-ai-conversation-archive-references.md) 定义对话归档的压缩结果及其生命周期。
 - **确认的界面稿（新增于 2026-12-25）** [摘要、内容片段、对话原文三栏稿](../designs/deskmon-context-compaction-viewer-v2.png)。
