@@ -110,7 +110,7 @@ export class ConversationArchives {
   private busy = false;
   private catalogRevision = 0;
 
-  constructor() {
+  constructor(private readonly showCompaction: (id: number) => void) {
     const heading = element("h2", "", "对话归档");
     heading.id = "assistant-archive-heading";
     this.dialog.setAttribute("aria-labelledby", heading.id);
@@ -184,6 +184,11 @@ export class ConversationArchives {
       if (row.status === "pending") info.append(element("small", "", "正在压缩…"));
       if (row.status === "failed") info.append(element("small", "", row.error ?? "归档压缩失败"));
       const actions = element("div", "assistant-actions");
+      const view = action("查看");
+      view.setAttribute("aria-label", `查看压缩结果 ${name}`);
+      view.disabled = this.busy;
+      view.addEventListener("click", () => this.showCompaction(row.id));
+      actions.append(view);
       if (row.status === "failed") {
         const retry = action("重试");
         retry.disabled = this.busy;

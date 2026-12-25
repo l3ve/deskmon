@@ -84,6 +84,7 @@
 - `docs/prds/028-ai-conversation-persistence-and-archive.md`：对话恢复、压缩原文归档、回读授权与结束后清理的需求入口。
 - `docs/prds/032-ai-context-compaction-fragments.md`：对话分片压缩需求，涵盖原文覆盖、按原位置回读工具流、摘要上限和升级时清理旧对话。架构决定见 `docs/adr/0001-fragment-based-context-compaction.md`。
 - `docs/prds/033-ai-conversation-archive-references.md`：归档后台压缩、跨对话引用和回读授权。来源归档持有摘要和原文的决策见 `docs/adr/0002-reference-context-by-conversation-archive.md`。
+- `docs/prds/034-ai-context-compaction-viewer.md`：当前对话及归档的压缩结果查看、片段摘要与原文范围的双向定位，以及只读和失效规则。
 - `docs/prds/031-content-comparison.md`：内容对比首版规格，定义菜单栏独立窗口、单侧文本导入、本地按行比较与空白图例。
 - `src-tauri/src/content_comparison/` 定义文本边界、行对齐、Finder 导入和字符级差异；`src/contentComparison/` 管编辑、确认、差异选中和原文复制。
 - `docs/README.md`: 文档总入口，区分当前事实、需求、设计、QA、想法和工程记录。
@@ -190,6 +191,7 @@
 - 已知模型的发送门槛为预计输入达到上下文上限的 85%。容量由适配器内置。工具续发按完整容量扣除输出额度后校验。
 - 再次压缩先为新增原文分片，按摘要找候选后才读取候选原文。片段按原位置回读，所有有效摘要和 ID 一起进入后续对话。压缩结果随会话事务提交。旧版 SQLite 对话存储升级到版本 2 时一次性清理旧对话及级联数据。
 - PRD 033 将待压缩状态与旧对话的结束事务一并保存。消息发送后当前会话只保存使用中的归档标识和显示名称，模型请求按来源注入摘要，原文回读按来源归档、片段或工具记录、权限和分页游标限定。
+- PRD 034 的查看器复用已提交的摘要与分片范围。本地定位使用轮次、消息和原文字节位置，工具详情在展开时按来源和结果身份读保存的记录。
 - PRD 026 在本轮结束后将工具调用和结果合成一条 JSON。合并后至多 1,024 个估算 token 时直接发送，超出后把参数和结果存入会话临时文件并发送引用。分页查找和回读使用独立工具轮次额度。
 - System Prompt 在 AI 偏好设置编辑并保存到 settings.json，保存后下一轮生效。本轮发送时固定提示词供全部工具往返使用。缺失字段及恢复默认使用 `model/mod.rs` 的默认提示词。
 - 个性记忆在显式附件与 Skill 分配容量后，按存储顺序将预算内的可用分类片段逐条加入提示词，供模型结合适用条件判断。自动提案在本轮成功后写入，记忆工具载荷退出后续历史。日志 `memoryContextBytes` 同时包含自动采集指令，验证具体词条是否注入要检查组装后的提示词，并用空历史隔离会话内回忆。

@@ -5,6 +5,15 @@ use std::{fs, path::Path};
 
 pub(super) struct Store(Connection);
 
+pub(super) struct ArchivedCompaction {
+    pub(super) title: Option<String>,
+    pub(super) expires_at: i64,
+    pub(super) pending: bool,
+    pub(super) error: Option<String>,
+    pub(super) summary: Option<Vec<u8>>,
+    pub(super) payload: Vec<u8>,
+}
+
 pub(super) struct Current {
     pub(super) id: u64,
     pub(super) started: Option<i64>,
@@ -206,6 +215,18 @@ impl Store {
         rows.collect::<Result<_, _>>().map_err(storage_error)
     }
 
+    pub(super) fn tool_record(&self, id: u64, position: usize) -> Result<Vec<u8>, String> {
+        self.0
+            .query_row(
+                "SELECT payload FROM tool_record WHERE conversation = ?1 AND position = ?2",
+                params![id as i64, position as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?
+            .ok_or_else(|| "归档中没有这条工具记录".into())
+    }
+
     pub(super) fn end(
         &self,
         old: Checkpoint<'_>,
@@ -345,6 +366,24 @@ impl Store {
             "SELECT a.title, a.summary FROM archive_compaction a JOIN conversation c ON c.id = a.conversation
              WHERE c.id = ?1 AND c.expires > ?2 AND a.title IS NOT NULL",
             params![id as i64, now], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(storage_error)
+    }
+
+    pub(super) fn archived_compaction(
+        &self,
+        id: u64,
+        now: i64,
+    ) -> Result<Option<ArchivedCompaction>, String> {
+        self.0.query_row(
+            "SELECT a.title, c.expires, a.conversation IS NOT NULL AND a.title IS NULL AND a.error IS NULL,
+                    a.error, a.summary, c.payload
+             FROM conversation c LEFT JOIN archive_compaction a ON a.conversation = c.id
+             WHERE c.id = ?1 AND c.ended IS NOT NULL AND c.expires > ?2",
+            params![id as i64, now],
+            |row| Ok(ArchivedCompaction {
+                title: row.get(0)?, expires_at: row.get(1)?, pending: row.get(2)?,
+                error: row.get(3)?, summary: row.get(4)?, payload: row.get(5)?,
+            }),
         ).optional().map_err(storage_error)
     }
 

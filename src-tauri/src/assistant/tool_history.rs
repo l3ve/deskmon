@@ -71,6 +71,82 @@ pub(super) fn is_lookup(name: &str) -> bool {
     matches!(name, FIND | READ | READ_FRAGMENT)
 }
 
+pub(super) fn inspection_name(message: &ChatMessage) -> String {
+    match message {
+        ChatMessage::ToolHistory { content, .. } => {
+            let value: serde_json::Value = serde_json::from_str(content).unwrap_or_default();
+            value["toolName"]
+                .as_str()
+                .or_else(|| value["function"]["name"].as_str())
+                .unwrap_or("工具记录")
+                .into()
+        }
+        ChatMessage::AssistantToolCalls { calls, .. } => calls
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect::<Vec<_>>()
+            .join("、"),
+        _ => "工具结果".into(),
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct InspectionDetails {
+    arguments: Option<String>,
+    result: Option<String>,
+}
+
+pub(super) fn inspect_tool(
+    message: &ChatMessage,
+    archived: impl FnOnce(&str) -> Result<InspectionDetails, String>,
+) -> Result<InspectionDetails, String> {
+    let field = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+    match message {
+        ChatMessage::ToolHistory { content, .. } => {
+            let value: serde_json::Value =
+                serde_json::from_str(content).map_err(|_| ARCHIVE_UNAVAILABLE)?;
+            if value["type"] == "tool_record_ref" {
+                let id = value["recordId"].as_str().ok_or(RECORD_NOT_FOUND)?;
+                return archived(id);
+            }
+            Ok(InspectionDetails {
+                arguments: field(&value["function"]["arguments"]),
+                result: field(&value["result"]),
+            })
+        }
+        ChatMessage::AssistantToolCalls { calls, .. } => {
+            let arguments = match calls.as_slice() {
+                [call] => call.arguments.clone(),
+                _ => serde_json::to_string(calls).map_err(|_| ARCHIVE_UNAVAILABLE)?,
+            };
+            Ok(InspectionDetails {
+                arguments: Some(arguments),
+                result: None,
+            })
+        }
+        ChatMessage::ToolResult { content, .. } => Ok(InspectionDetails {
+            arguments: None,
+            result: Some(content.clone()),
+        }),
+        _ => Err("所选原文不是工具记录".into()),
+    }
+}
+
+pub(super) fn inspect_saved_tool(
+    id: &str,
+    load: impl FnOnce(usize) -> Result<Vec<u8>, String>,
+) -> Result<InspectionDetails, String> {
+    // Record IDs include their insertion position. Confirm the entire ID after reading the row.
+    let (_, position) = id.rsplit_once('_').ok_or(RECORD_NOT_FOUND)?;
+    let position = position.parse().map_err(|_| RECORD_NOT_FOUND)?;
+    let record: Record =
+        serde_json::from_slice(&load(position)?).map_err(|_| ARCHIVE_UNAVAILABLE)?;
+    if record.version != 1 || record.reference.record_id != id {
+        return Err(RECORD_NOT_FOUND.into());
+    }
+    Ok(record.into_inspection())
+}
+
 pub(super) fn is_fragment_read(name: &str) -> bool {
     name == READ_FRAGMENT
 }
@@ -210,6 +286,15 @@ struct Record {
     result: String,
 }
 
+impl Record {
+    fn into_inspection(self) -> InspectionDetails {
+        InspectionDetails {
+            arguments: Some(self.arguments),
+            result: Some(self.result),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FindRequest {
@@ -343,6 +428,13 @@ impl Cursor {
 }
 
 impl Archive {
+    pub(super) fn inspect_record(&self, id: &str) -> Result<InspectionDetails, String> {
+        let mut store = self.store.lock().map_err(|_| ARCHIVE_UNAVAILABLE)?;
+        let store = store.as_mut().ok_or(RECORD_NOT_FOUND)?;
+        let record: Record = store.field(store.record_index(id)?)?;
+        Ok(record.into_inspection())
+    }
+
     pub(super) fn restore(records: Vec<Vec<u8>>) -> Result<Self, String> {
         if records.is_empty() {
             return Ok(Self::default());
@@ -544,6 +636,13 @@ impl Archive {
 }
 
 impl Store {
+    fn record_index(&self, id: &str) -> Result<usize, String> {
+        self.records
+            .iter()
+            .position(|entry| entry.reference.record_id == id)
+            .ok_or_else(|| RECORD_NOT_FOUND.into())
+    }
+
     fn field<T: DeserializeOwned>(&mut self, index: usize) -> Result<T, String> {
         let entry = &self.records[index];
         self.file
@@ -598,11 +697,7 @@ impl Store {
     }
 
     fn read(&mut self, request: ReadRequest, budget: usize) -> Result<String, String> {
-        let index = self
-            .records
-            .iter()
-            .position(|entry| entry.reference.record_id == request.record_id)
-            .ok_or(RECORD_NOT_FOUND)?;
+        let index = self.record_index(&request.record_id)?;
         let cursor = Cursor::new(
             self.namespace,
             json!([READ, request.record_id, request.part]),

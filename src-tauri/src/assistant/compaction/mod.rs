@@ -1,4 +1,5 @@
 mod fragments;
+pub(crate) mod viewer;
 
 pub(super) use fragments::Readback;
 

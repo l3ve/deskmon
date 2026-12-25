@@ -6,9 +6,9 @@ const INVALID_SOURCE: &str = "压缩原文范围不完整或重复";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(in crate::assistant) struct Source {
-    turn: usize,
-    message: usize,
-    span: Option<(usize, usize)>,
+    pub(super) turn: usize,
+    pub(super) message: usize,
+    pub(super) span: Option<(usize, usize)>,
 }
 
 #[derive(Serialize)]
@@ -62,7 +62,7 @@ impl Source {
     }
 }
 
-fn text_source(message: &ChatMessage) -> Option<&str> {
+pub(super) fn text_source(message: &ChatMessage) -> Option<&str> {
     match message {
         ChatMessage::System(text)
         | ChatMessage::User(text)
@@ -194,50 +194,7 @@ impl Fragments {
         &self,
         history: &[impl AsRef<[ChatMessage]>],
     ) -> Result<Readback, String> {
-        let mut all: Vec<_> = self
-            .entries
-            .values()
-            .flat_map(|fragment| fragment.sources.iter().copied())
-            .collect();
-        all.sort_unstable();
-        let mut assigned = all.into_iter().peekable();
-        for (turn, messages) in history.iter().enumerate() {
-            for (message, item) in messages.as_ref().iter().enumerate() {
-                let belongs = |source: &Source| (source.turn, source.message) == (turn, message);
-                if !assigned.peek().is_some_and(belongs) {
-                    return Err(INVALID_SOURCE.into());
-                }
-                if let Some(text) = text_source(item) {
-                    let mut cursor = 0;
-                    while let Some(source) = assigned.next_if(belongs) {
-                        let (start, end) = source.span.ok_or(INVALID_SOURCE)?;
-                        if start != cursor
-                            || start > end
-                            || (!text.is_empty() && start == end)
-                            || text.get(start..end).is_none()
-                            || (text.is_empty() && assigned.peek().is_some_and(belongs))
-                        {
-                            return Err(INVALID_SOURCE.into());
-                        }
-                        cursor = end;
-                    }
-                    if cursor != text.len() {
-                        return Err(INVALID_SOURCE.into());
-                    }
-                } else if assigned.next().and_then(|source| source.span).is_some()
-                    || assigned.peek().is_some_and(belongs)
-                {
-                    return Err(INVALID_SOURCE.into());
-                }
-            }
-        }
-        if assigned.next().is_some()
-            || self.redirects.iter().any(|(old, target)| {
-                self.entries.contains_key(old) || !self.entries.contains_key(target)
-            })
-        {
-            return Err(INVALID_SOURCE.into());
-        }
+        self.ordered_sources(history)?;
         let mut originals = BTreeMap::new();
         for (&id, fragment) in &self.entries {
             let mut original = String::new();
@@ -256,6 +213,61 @@ impl Fragments {
             originals,
             redirects: self.redirects.clone(),
         })
+    }
+
+    pub(super) fn ordered_sources(
+        &self,
+        history: &[impl AsRef<[ChatMessage]>],
+    ) -> Result<Vec<(Source, u64)>, String> {
+        let mut all: Vec<_> = self
+            .entries
+            .iter()
+            .flat_map(|(&id, fragment)| fragment.sources.iter().map(move |&source| (source, id)))
+            .collect();
+        all.sort_unstable();
+        let mut assigned = all.iter().copied().peekable();
+        for (turn, messages) in history.iter().enumerate() {
+            for (message, item) in messages.as_ref().iter().enumerate() {
+                let belongs =
+                    |(source, _): &(Source, u64)| (source.turn, source.message) == (turn, message);
+                if !assigned.peek().is_some_and(belongs) {
+                    return Err(INVALID_SOURCE.into());
+                }
+                if let Some(text) = text_source(item) {
+                    let mut cursor = 0;
+                    while let Some((source, _)) = assigned.next_if(belongs) {
+                        let (start, end) = source.span.ok_or(INVALID_SOURCE)?;
+                        if start != cursor
+                            || start > end
+                            || (!text.is_empty() && start == end)
+                            || text.get(start..end).is_none()
+                            || (text.is_empty() && assigned.peek().is_some_and(belongs))
+                        {
+                            return Err(INVALID_SOURCE.into());
+                        }
+                        cursor = end;
+                    }
+                    if cursor != text.len() {
+                        return Err(INVALID_SOURCE.into());
+                    }
+                } else if assigned
+                    .next()
+                    .and_then(|(source, _)| source.span)
+                    .is_some()
+                    || assigned.peek().is_some_and(belongs)
+                {
+                    return Err(INVALID_SOURCE.into());
+                }
+            }
+        }
+        if assigned.next().is_some()
+            || self.redirects.iter().any(|(old, target)| {
+                self.entries.contains_key(old) || !self.entries.contains_key(target)
+            })
+        {
+            return Err(INVALID_SOURCE.into());
+        }
+        Ok(all)
     }
 }
 

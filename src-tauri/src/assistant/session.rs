@@ -3,7 +3,7 @@ use super::{
     archive,
     attachment_edit::{ConflictCard, ConflictDecision, Conflicts},
     attachments::{Attachment, DraftFailure, DraftPart, SavedShelf, ScreenshotAttachment, Shelf},
-    compaction::{Compaction, Readback, Summary},
+    compaction::{viewer, Compaction, Readback, Summary},
     context::{self, LimitReason},
     document_collection::{self, Citation},
     execution,
@@ -265,6 +265,7 @@ pub(crate) struct Snapshot {
     context_revision: u64,
     can_compact: bool,
     compacting: bool,
+    compaction_result_id: Option<u64>,
     context_limit: Option<LimitReason>,
     rejected_draft: Option<RejectedDraft>,
 }
@@ -425,6 +426,137 @@ impl Session {
             .as_ref()
             .ok_or("对话归档存储不可用")?
             .archives(now)
+    }
+
+    pub(super) fn compaction_view(
+        &self,
+        source: viewer::Source,
+        now: i64,
+    ) -> Result<Option<viewer::View>, String> {
+        self.with_compaction_view(source, now, |mut view, result| {
+            view.result = result
+                .map(|(summary, history)| {
+                    let messages: Vec<_> = history
+                        .iter()
+                        .map(|turn| turn.messages.as_slice())
+                        .collect();
+                    viewer::Projection::new(summary, &messages)
+                })
+                .transpose()?;
+            Ok(view)
+        })
+    }
+
+    pub(super) fn compaction_view_tool(
+        &self,
+        source: viewer::Source,
+        position: viewer::ToolPosition,
+        now: i64,
+    ) -> Result<tool_history::InspectionDetails, String> {
+        self.with_compaction_view(source, now, |_, result| {
+            let (_, history) = result
+                .filter(|(summary, _)| summary.id == position.result_id)
+                .ok_or("压缩结果已更新，请重新查看")?;
+            let message = position
+                .turn
+                .checked_sub(1)
+                .and_then(|turn| history.get(turn))
+                .and_then(|turn| {
+                    position
+                        .message
+                        .checked_sub(1)
+                        .and_then(|message| turn.messages.get(message))
+                })
+                .ok_or("工具记录位置无效")?;
+            tool_history::inspect_tool(message, |record| match source {
+                viewer::Source::Current { .. } => self.tool_history.inspect_record(record),
+                viewer::Source::Archive { id } => {
+                    let store = self.store.as_ref().ok_or("对话归档存储不可用")?;
+                    tool_history::inspect_saved_tool(record, |position| {
+                        store.tool_record(id, position)
+                    })
+                }
+            })
+        })?
+        .ok_or_else(|| "压缩结果的来源已失效".into())
+    }
+
+    fn with_compaction_view<T>(
+        &self,
+        source: viewer::Source,
+        now: i64,
+        project: impl FnOnce(viewer::View, Option<(&Summary, &[HistoryTurn])>) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        match source {
+            viewer::Source::Current { id } if id == self.scope_id => {
+                let result = self
+                    .summary
+                    .as_ref()
+                    .map(|summary| (summary, &self.history[..self.covered]));
+                let notice = if self.compaction.is_some() {
+                    Some("正在压缩上下文…".into())
+                } else if self.summary.is_none() {
+                    Some("尚无压缩结果".into())
+                } else {
+                    None
+                };
+                project(
+                    viewer::View {
+                        notice,
+                        ..Default::default()
+                    },
+                    result,
+                )
+                .map(Some)
+            }
+            viewer::Source::Current { .. } => Ok(None),
+            viewer::Source::Archive { id } => {
+                let store = self.store.as_ref().ok_or("对话归档存储不可用")?;
+                let Some(archived) = store.archived_compaction(id, now)? else {
+                    return Ok(None);
+                };
+                let saved: SavedSession = serde_json::from_slice(&archived.payload)
+                    .map_err(|error| format!("无法读取对话归档：{error}"))?;
+                let final_summary: Option<Summary> = archived
+                    .summary
+                    .as_deref()
+                    .map(serde_json::from_slice)
+                    .transpose()
+                    .map_err(|error| format!("无法读取归档摘要：{error}"))?;
+                let result = if let Some(summary) = final_summary.as_ref() {
+                    Some((summary, saved.history.as_slice()))
+                } else if let Some(summary) = saved.summary.as_ref() {
+                    Some((
+                        summary,
+                        saved
+                            .history
+                            .get(..saved.covered)
+                            .ok_or("归档轮次范围无效")?,
+                    ))
+                } else {
+                    None
+                };
+                let notice = if archived.pending {
+                    Some("归档正在压缩…".into())
+                } else if let Some(error) = archived.error {
+                    Some(format!("归档压缩失败：{error}"))
+                } else if result.is_none() {
+                    Some("尚无压缩结果".into())
+                } else {
+                    None
+                };
+                project(
+                    viewer::View {
+                        title: archived.title,
+                        expires_at: Some(archived.expires_at),
+                        notice,
+                        ..Default::default()
+                    },
+                    result,
+                )
+                .map(Some)
+            }
+        }
     }
 
     pub(super) fn next_archive_job(
@@ -643,6 +775,7 @@ impl Session {
             context_revision: self.context_revision,
             can_compact: self.summary.is_some() || self.covered < self.history.len(),
             compacting: self.compaction.is_some(),
+            compaction_result_id: self.summary.as_ref().map(|summary| summary.id),
             context_limit: self.context_limit,
             rejected_draft: self.rejected_draft.clone(),
         }

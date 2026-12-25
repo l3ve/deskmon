@@ -5,6 +5,7 @@
 - **实施规格** [Deskmon #76](https://github.com/l3ve/deskmon/issues/76)。
 - **覆盖关系** 在 [PRD 028](028-ai-conversation-persistence-and-archive.md) 的对话归档上增加后台压缩、主题名和跨对话引用。沿用 [PRD 032](032-ai-context-compaction-fragments.md) 的内容片段和原文回读规则，以及 [PRD 018](018-ai-context-compaction.md) 的上下文预算。
 - **设计决策** [跨对话按来源引用归档](../adr/0002-reference-context-by-conversation-archive.md)。
+- **关联需求（新增于 2026-12-24）** [PRD 034](034-ai-context-compaction-viewer.md) 定义从归档列表查看压缩结果的入口。
 
 ## 用户目标
 
