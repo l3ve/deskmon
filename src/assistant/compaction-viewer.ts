@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ArchiveEntry } from "./archives";
+import type { ArchiveCompression, ArchiveEntry } from "./archives";
 import { action, element } from "./dom";
 import "./compaction-viewer.css";
 
@@ -17,6 +17,7 @@ interface View {
   title: string | null;
   expiresAt: number | null;
   notice: string | null;
+  compression: ArchiveCompression | null;
   result: Result | null;
 }
 
@@ -40,6 +41,7 @@ interface Entry {
 }
 
 const roles: Record<Role, string> = { user: "你", assistant: "Agent", system: "系统" };
+const tokenCount = new Intl.NumberFormat("zh-CN");
 
 function fragmentLabel(id: number): string {
   return `#${String(id).padStart(2, "0")}`;
@@ -77,6 +79,7 @@ function selectable(node: HTMLElement, select: () => void): void {
 export class CompactionViewer {
   readonly dialog = element("dialog", "compaction-viewer");
   private readonly subtitle = element("p", "compaction-viewer-subtitle");
+  private readonly compression = element("p", "compaction-viewer-subtitle");
   private readonly notice = element("p", "compaction-viewer-notice");
   private readonly columns = element("div", "compaction-viewer-columns");
   private readonly summaries = makePane("片段摘要", "summaries");
@@ -99,7 +102,8 @@ export class CompactionViewer {
     title.id = "compaction-viewer-title";
     this.dialog.setAttribute("aria-labelledby", title.id);
     const label = element("div", "");
-    label.append(title, this.subtitle);
+    this.compression.hidden = true;
+    label.append(title, this.subtitle, this.compression);
     const close = action("关闭");
     close.addEventListener("click", () => this.dialog.close());
     const actions = element("div", "compaction-viewer-actions");
@@ -154,6 +158,11 @@ export class CompactionViewer {
       }
       this.subtitle.textContent = view.title ? `${view.title} · 对话归档`
         : source.kind === "current" ? "当前对话" : "对话归档";
+      const compression = view.compression;
+      this.compression.textContent = compression
+        ? `${tokenCount.format(compression.beforeTokens)} → ${tokenCount.format(compression.afterTokens)} 估算 token`
+        : "";
+      this.compression.hidden = !compression;
       this.watchExpiry(view.expiresAt);
       this.showNotice(view.notice);
       if (view.result?.id !== this.result?.id) this.renderResult(view.result);
@@ -189,6 +198,8 @@ export class CompactionViewer {
     this.expiresAt = null;
     this.request += 1;
     this.source = null;
+    this.compression.textContent = "";
+    this.compression.hidden = true;
     this.renderResult(null);
   }
 

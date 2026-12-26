@@ -1,5 +1,8 @@
 use super::{fragments::text_source, Summary};
-use crate::{assistant::tool_history, model::ChatMessage};
+use crate::{
+    assistant::{archive, tool_history},
+    model::ChatMessage,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Deserialize)]
@@ -23,6 +26,7 @@ pub(crate) struct View {
     pub(in crate::assistant) title: Option<String>,
     pub(in crate::assistant) expires_at: Option<i64>,
     pub(in crate::assistant) notice: Option<String>,
+    pub(in crate::assistant) compression: Option<archive::Compression>,
     pub(in crate::assistant) result: Option<Projection>,
 }
 

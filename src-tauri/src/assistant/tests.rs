@@ -271,10 +271,7 @@ fn compaction_viewer_reads_saved_tool_details_for_the_selected_source_and_result
         .finish_archive_job(
             id,
             now,
-            Ok(archive::Prepared {
-                title: "退款规则".into(),
-                summary: archive_job.fixture_summary("归档规则"),
-            }),
+            Ok(archive_job.prepare_archive("退款规则".into(), archive_job.fixture_summary("归档规则"))),
         )
         .unwrap();
     assert!(session
@@ -339,6 +336,7 @@ fn upgrading_legacy_conversations_clears_the_current_chat_and_archives_once() {
     drop(legacy);
     let fixture =
         rusqlite::Connection::open(directory.path().join("conversations.sqlite3")).unwrap();
+    fixture.execute_batch("DROP TABLE archive_compaction;").unwrap();
     fixture.pragma_update(None, "user_version", 1).unwrap();
     for id in [old_archive, old_current] {
         fixture
@@ -420,14 +418,12 @@ async fn a_sent_archive_reference_reaches_follow_up_requests_until_the_source_is
     add_completed_turn(&mut session, "PRIVATE_ORIGINAL", "已确定方案。");
     session.start_new_chat(false, now).unwrap();
     let (id, job) = session.next_archive_job(now).unwrap().unwrap();
+    let job = job.unwrap();
     session
         .finish_archive_job(
             id,
             now,
-            Ok(super::super::archive::Prepared {
-                title: "旧方案".into(),
-                summary: job.unwrap().fixture_summary("ARCHIVE_SUMMARY"),
-            }),
+            Ok(job.prepare_archive("旧方案".into(), job.fixture_summary("ARCHIVE_SUMMARY"))),
         )
         .unwrap();
 
@@ -544,14 +540,12 @@ async fn removing_an_archive_stops_model_continuation_even_during_the_same_turn(
     add_completed_turn(&mut session, "需要引用的对话", "原答复");
     session.start_new_chat(false, now).unwrap();
     let (id, job) = session.next_archive_job(now).unwrap().unwrap();
+    let job = job.unwrap();
     session
         .finish_archive_job(
             id,
             now,
-            Ok(super::super::archive::Prepared {
-                title: "旧对话".into(),
-                summary: job.unwrap().fixture_summary("REMOVABLE_SUMMARY"),
-            }),
+            Ok(job.prepare_archive("旧对话".into(), job.fixture_summary("REMOVABLE_SUMMARY"))),
         )
         .unwrap();
     let mut context = session
@@ -627,16 +621,14 @@ fn an_archive_failure_waits_for_retry_and_a_deleted_archive_cannot_be_published(
     assert!(session.next_archive_job(now).unwrap().is_none());
     session.retry_archive(id, now).unwrap();
     let (retried, job) = session.next_archive_job(now).unwrap().unwrap();
+    let job = job.unwrap();
     assert_eq!(retried, id);
     session.delete_archive(id).unwrap();
     assert!(!session
         .finish_archive_job(
             id,
             now,
-            Ok(super::super::archive::Prepared {
-                title: "晚到的归档".into(),
-                summary: job.unwrap().fixture_summary("迟到摘要"),
-            })
+            Ok(job.prepare_archive("晚到的归档".into(), job.fixture_summary("迟到摘要")))
         )
         .unwrap());
     assert!(session.archive_entries(now).unwrap().is_empty());
@@ -652,14 +644,12 @@ async fn archive_readback_distinguishes_equal_fragment_ids_and_respects_scoped_a
         add_completed_turn(&mut state, original, "归档历史");
         state.start_new_chat(false, now).unwrap();
         let (id, job) = state.next_archive_job(now).unwrap().unwrap();
+        let job = job.unwrap();
         state
             .finish_archive_job(
                 id,
                 now,
-                Ok(super::super::archive::Prepared {
-                    title: "同名归档".into(),
-                    summary: job.unwrap().fixture_summary("可引用摘要"),
-                }),
+                Ok(job.prepare_archive("同名归档".into(), job.fixture_summary("可引用摘要"))),
             )
             .unwrap();
         ids.push(id);

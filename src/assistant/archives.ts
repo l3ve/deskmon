@@ -2,6 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { action, element } from "./dom";
 
+export interface ArchiveCompression {
+  beforeTokens: number;
+  afterTokens: number;
+}
+
 export interface ArchiveEntry {
   id: number;
   startedAt: number;
@@ -9,12 +14,15 @@ export interface ArchiveEntry {
   title: string | null;
   error: string | null;
   status: "unavailable" | "pending" | "failed" | "ready";
+  compression?: ArchiveCompression | null;
 }
 
 export interface ArchiveReference {
   id: number;
   title: string;
 }
+
+const compressionPercent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
 
 export function localDateTime(timestamp: number): string {
   const date = new Date(timestamp);
@@ -181,6 +189,12 @@ export class ConversationArchives {
       const info = element("div", "assistant-archive-info");
       info.append(element("span", "", name));
       if (row.title) info.append(element("small", "", time));
+      if (row.status === "ready" && row.compression && row.compression.beforeTokens > 0) {
+        const { beforeTokens, afterTokens } = row.compression;
+        const savings = (beforeTokens - afterTokens) / beforeTokens;
+        const label = savings >= 0 ? "压缩率" : "上下文增加";
+        info.append(element("small", "", `${label} ${compressionPercent.format(Math.abs(savings))}`));
+      }
       if (row.status === "pending") info.append(element("small", "", "正在压缩…"));
       if (row.status === "failed") info.append(element("small", "", row.error ?? "归档压缩失败"));
       const actions = element("div", "assistant-actions");

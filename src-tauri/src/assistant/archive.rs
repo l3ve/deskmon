@@ -15,6 +15,7 @@ pub(crate) struct Entry {
     pub(super) title: Option<String>,
     pub(super) error: Option<String>,
     pub(super) status: Status,
+    pub(super) compression: Option<Compression>,
 }
 
 #[derive(Clone, Serialize)]
@@ -29,6 +30,23 @@ pub(super) enum Status {
 pub(super) struct Prepared {
     pub(super) title: String,
     pub(super) summary: Summary,
+    pub(super) compression: Compression,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Compression {
+    pub(super) before_tokens: usize,
+    pub(super) after_tokens: usize,
+}
+
+impl Compression {
+    pub(super) fn new(before_tokens: usize, summary: &Summary) -> Self {
+        Self {
+            before_tokens,
+            after_tokens: summary.estimated_tokens(),
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]

@@ -945,13 +945,16 @@ pub(crate) async fn assistant_reset(
 }
 
 #[tauri::command]
-pub(crate) fn assistant_archives(
+pub(crate) async fn assistant_archives(
     window: WebviewWindow,
 ) -> Result<Vec<super::archive::Entry>, String> {
     window_presentation(window.label())?;
-    with_state(window.app_handle(), |state| {
-        state.archive_entries(super::persistence::now())
-    })?
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_state(&app, |state| state.archive_entries(super::persistence::now()))?
+    })
+    .await
+    .map_err(|_| "暂时无法读取对话归档")?
 }
 
 #[tauri::command]

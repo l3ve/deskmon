@@ -208,6 +208,14 @@ impl SavedSession {
     fn encode(&self) -> Result<Vec<u8>, String> {
         serde_json::to_vec(self).map_err(|error| format!("无法保存对话：{error}"))
     }
+
+    fn history_tokens(&self) -> usize {
+        self.history
+            .iter()
+            .flat_map(|turn| &turn.messages)
+            .map(|message| context::message_tokens(message, 0))
+            .sum()
+    }
 }
 
 impl HistoryTurn {
@@ -422,10 +430,33 @@ impl Session {
     }
 
     pub(super) fn archive_entries(&self, now: i64) -> Result<Vec<archive::Entry>, String> {
-        self.store
-            .as_ref()
-            .ok_or("对话归档存储不可用")?
-            .archives(now)
+        let store = self.store.as_ref().ok_or("对话归档存储不可用")?;
+        let mut entries = store.archives(now)?;
+        for entry in entries
+            .iter_mut()
+            .filter(|entry| entry.title.is_some() && entry.compression.is_none())
+        {
+            let Some(archived) = store.archived_compaction(entry.id, now)? else {
+                continue;
+            };
+            if let Some(compression) = archived.compression {
+                entry.compression = Some(compression);
+                continue;
+            }
+            let Some(summary) = archived
+                .summary
+                .as_deref()
+                .and_then(|data| serde_json::from_slice::<Summary>(data).ok())
+            else {
+                continue;
+            };
+            if let Ok(saved) = serde_json::from_slice::<SavedSession>(&archived.payload) {
+                let compression = archive::Compression::new(saved.history_tokens(), &summary);
+                store.save_archive_compression(entry.id, now, compression)?;
+                entry.compression = Some(compression);
+            }
+        }
+        Ok(entries)
     }
 
     pub(super) fn compaction_view(
@@ -523,6 +554,11 @@ impl Session {
                     .map(serde_json::from_slice)
                     .transpose()
                     .map_err(|error| format!("无法读取归档摘要：{error}"))?;
+                let compression = final_summary.as_ref().map(|summary| {
+                    archived.compression.unwrap_or_else(|| {
+                        archive::Compression::new(saved.history_tokens(), summary)
+                    })
+                });
                 let result = if let Some(summary) = final_summary.as_ref() {
                     Some((summary, saved.history.as_slice()))
                 } else if let Some(summary) = saved.summary.as_ref() {
@@ -550,6 +586,7 @@ impl Session {
                         title: archived.title,
                         expires_at: Some(archived.expires_at),
                         notice,
+                        compression,
                         ..Default::default()
                     },
                     result,
@@ -575,16 +612,12 @@ impl Session {
                 {
                     return Err("归档轮次范围无效".into());
                 }
+                let before = saved.history_tokens();
                 let history: Vec<_> = saved
                     .history
                     .into_iter()
                     .map(|turn| turn.messages)
                     .collect();
-                let before = history
-                    .iter()
-                    .flatten()
-                    .map(|message| context::message_tokens(message, 0))
-                    .sum();
                 Ok(Compaction {
                     id: saved.next_id + 1,
                     cancel: CancellationToken::new(),

@@ -121,6 +121,7 @@ class AssistantController {
   private readonly inputHint = element("small", "assistant-hint");
   private readonly attachmentStatus = element("small", "assistant-hint assistant-attachment-status");
   private readonly contextStatus = element("small", "assistant-hint assistant-context-status");
+  private readonly contextPercent = element("small", "assistant-hint");
   private readonly compactDisclosure = element("small", "assistant-hint");
   private readonly send = action("发送", "assistant-primary");
   private readonly compact = action("压缩上下文");
@@ -170,13 +171,14 @@ class AssistantController {
     this.attachmentStatus.setAttribute("role", "status");
     this.attachmentStatus.hidden = true;
     this.contextStatus.setAttribute("role", "status");
+    this.contextPercent.hidden = true;
     this.compactDisclosure.id = "assistant-compact-disclosure";
     this.compactDisclosure.textContent = "压缩时，需合并或更新的旧片段原文会发送给当前模型核对。";
     this.compact.setAttribute("aria-describedby", this.compactDisclosure.id);
     const composerActions = element("div", "assistant-actions");
     composerActions.append(this.restore, this.stopReply, this.compact, this.viewCompaction, this.send);
     const composerHints = element("div", "assistant-composer-hints");
-    composerHints.append(this.contextStatus, this.compactDisclosure, this.inputHint, this.attachmentStatus);
+    composerHints.append(this.contextPercent, this.contextStatus, this.compactDisclosure, this.inputHint, this.attachmentStatus);
     composerBar.append(composerHints, composerActions);
     this.composer.append(this.error, this.archiveReferences.root, this.editor.root, composerBar);
     shell.append(headerGroup, workspace, this.composer);
@@ -362,6 +364,7 @@ class AssistantController {
       || snapshot.providerName !== previous?.providerName || snapshot.keyConfigured !== previous?.keyConfigured
       || snapshot.documentCollectionEnabled !== previous?.documentCollectionEnabled) {
       this.exactUsage = null;
+      if (scopeChanged || snapshot.providerName !== previous?.providerName) this.estimatedUsage = null;
       this.scheduleDraftCheck();
     }
 
@@ -744,6 +747,11 @@ class AssistantController {
     this.compactDisclosure.hidden = this.compact.hidden || this.compact.disabled;
     this.restore.hidden = !rejected || rejected.id === this.restoredDraftId;
     this.restore.disabled = busy;
+    const contextPercent = usage?.limit && usage.limit > 0
+      ? Math.floor(usage.estimatedTokens * 1000 / usage.limit) / 10
+      : null;
+    this.contextPercent.hidden = contextPercent === null;
+    setText(this.contextPercent, contextPercent === null ? "" : `上下文占用 ${contextPercent}%`);
     const contextMessage = snapshot?.compacting ? "正在压缩上下文…"
       : usesArchives && (usage?.blocked || modelBlocked) ? "上下文容量不足，请缩短草稿、移除归档引用或压缩上下文。"
       : usage?.draftTooLarge ? "本轮输入超过发送门槛，请缩短草稿或移除附件。"
