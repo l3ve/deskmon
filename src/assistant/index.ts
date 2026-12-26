@@ -10,6 +10,7 @@ import { ApprovalView, type ApprovalResponse } from "./approval";
 import { ArchiveReferences, ConversationArchives } from "./archives";
 import { AttachmentShelf, type AddAttachmentsResult, type Attachment, type AttachmentConflict } from "./attachments";
 import { DraftComposer } from "./composer";
+import { CompactionViewer } from "./compaction-viewer";
 import {
   CONVERSATION_STATE_EVENT, PRESENTATION_HANDOFF_EVENT, PRESENTATION_RESUME_EVENT,
   ConversationDraft, completePresentationHandoff,
@@ -85,7 +86,8 @@ class AssistantController {
     () => this.snapshot,
     (node, feedback) => this.memory.renderFeedback(node, feedback),
   );
-  private readonly archives = new ConversationArchives();
+  private readonly compactionViewer = new CompactionViewer();
+  private readonly archives = new ConversationArchives(id => this.compactionViewer.open({ kind: "archive", id }));
   private readonly approval = new ApprovalView(response => this.resolveApproval(response));
   private readonly conflict = element("section", "assistant-approval");
   private readonly emptyState = element("p", "assistant-empty");
@@ -99,6 +101,7 @@ class AssistantController {
   private readonly archiveReferences = new ArchiveReferences(entries => {
     this.editor.setArchives(entries);
     this.archives.update(entries);
+    this.compactionViewer.archivesChanged(entries);
     this.exactUsage = null;
     this.scheduleDraftCheck();
   }, error => {
@@ -118,9 +121,11 @@ class AssistantController {
   private readonly inputHint = element("small", "assistant-hint");
   private readonly attachmentStatus = element("small", "assistant-hint assistant-attachment-status");
   private readonly contextStatus = element("small", "assistant-hint assistant-context-status");
+  private readonly contextPercent = element("small", "assistant-hint");
   private readonly compactDisclosure = element("small", "assistant-hint");
   private readonly send = action("发送", "assistant-primary");
   private readonly compact = action("压缩上下文");
+  private readonly viewCompaction = action("查看压缩结果");
   private readonly restore = action("恢复上次草稿");
   private readonly stopReply = action("停止回复");
   private readonly reset = action("新建对话");
@@ -166,17 +171,18 @@ class AssistantController {
     this.attachmentStatus.setAttribute("role", "status");
     this.attachmentStatus.hidden = true;
     this.contextStatus.setAttribute("role", "status");
+    this.contextPercent.hidden = true;
     this.compactDisclosure.id = "assistant-compact-disclosure";
     this.compactDisclosure.textContent = "压缩时，需合并或更新的旧片段原文会发送给当前模型核对。";
     this.compact.setAttribute("aria-describedby", this.compactDisclosure.id);
     const composerActions = element("div", "assistant-actions");
-    composerActions.append(this.restore, this.stopReply, this.compact, this.send);
+    composerActions.append(this.restore, this.stopReply, this.compact, this.viewCompaction, this.send);
     const composerHints = element("div", "assistant-composer-hints");
-    composerHints.append(this.contextStatus, this.compactDisclosure, this.inputHint, this.attachmentStatus);
+    composerHints.append(this.contextPercent, this.contextStatus, this.compactDisclosure, this.inputHint, this.attachmentStatus);
     composerBar.append(composerHints, composerActions);
     this.composer.append(this.error, this.archiveReferences.root, this.editor.root, composerBar);
     shell.append(headerGroup, workspace, this.composer);
-    root.append(shell, this.memory.dialog, this.archives.dialog);
+    root.append(shell, this.memory.dialog, this.archives.dialog, this.compactionViewer.dialog);
 
     this.composer.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -187,6 +193,9 @@ class AssistantController {
     this.compact.addEventListener("click", () => void this.run("assistant_compact", {
       estimatedLimit: Boolean((this.exactUsage ?? this.estimatedUsage)?.blocked),
     }));
+    this.viewCompaction.addEventListener("click", () => {
+      if (this.snapshot?.compactionResultId != null) this.compactionViewer.open({ kind: "current", id: this.snapshot.scopeId });
+    });
     this.restore.addEventListener("click", () => this.restoreRejectedDraft());
     this.collectionToggle.addEventListener("click", () => {
       const snapshot = this.snapshot;
@@ -228,6 +237,7 @@ class AssistantController {
       void this.refreshSkills();
       void this.refreshDocumentCollection();
       void this.archiveReferences.refresh();
+      void this.compactionViewer.refresh();
     });
   }
 
@@ -326,6 +336,7 @@ class AssistantController {
     const followingReply = this.isFollowingReply();
     const scopeChanged = previous && previous.scopeId !== snapshot.scopeId;
     this.snapshot = snapshot;
+    this.compactionViewer.currentChanged(snapshot.scopeId, snapshot.compactionResultId ?? null, snapshot.compacting);
     this.archiveReferences.update(snapshot.scopeId, snapshot.archiveReferences ?? []);
     if (scopeChanged) {
       this.memorySelection.reset();
@@ -353,6 +364,7 @@ class AssistantController {
       || snapshot.providerName !== previous?.providerName || snapshot.keyConfigured !== previous?.keyConfigured
       || snapshot.documentCollectionEnabled !== previous?.documentCollectionEnabled) {
       this.exactUsage = null;
+      if (scopeChanged || snapshot.providerName !== previous?.providerName) this.estimatedUsage = null;
       this.scheduleDraftCheck();
     }
 
@@ -731,9 +743,15 @@ class AssistantController {
       || !draft.length || draft.some(part => part.type === "attachment" && this.removingAttachments.has(part.id));
     this.compact.hidden = !snapshot?.canCompact && !this.hasContextLimit();
     this.compact.disabled = !snapshot?.keyConfigured || !snapshot.canCompact || snapshot.replyRunning || snapshot.compacting || busy;
+    this.viewCompaction.hidden = snapshot?.compactionResultId == null;
     this.compactDisclosure.hidden = this.compact.hidden || this.compact.disabled;
     this.restore.hidden = !rejected || rejected.id === this.restoredDraftId;
     this.restore.disabled = busy;
+    const contextPercent = usage?.limit && usage.limit > 0
+      ? Math.floor(usage.estimatedTokens * 1000 / usage.limit) / 10
+      : null;
+    this.contextPercent.hidden = contextPercent === null;
+    setText(this.contextPercent, contextPercent === null ? "" : `上下文占用 ${contextPercent}%`);
     const contextMessage = snapshot?.compacting ? "正在压缩上下文…"
       : usesArchives && (usage?.blocked || modelBlocked) ? "上下文容量不足，请缩短草稿、移除归档引用或压缩上下文。"
       : usage?.draftTooLarge ? "本轮输入超过发送门槛，请缩短草稿或移除附件。"

@@ -945,13 +945,16 @@ pub(crate) async fn assistant_reset(
 }
 
 #[tauri::command]
-pub(crate) fn assistant_archives(
+pub(crate) async fn assistant_archives(
     window: WebviewWindow,
 ) -> Result<Vec<super::archive::Entry>, String> {
     window_presentation(window.label())?;
-    with_state(window.app_handle(), |state| {
-        state.archive_entries(super::persistence::now())
-    })?
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_state(&app, |state| state.archive_entries(super::persistence::now()))?
+    })
+    .await
+    .map_err(|_| "暂时无法读取对话归档")?
 }
 
 #[tauri::command]
@@ -1007,6 +1010,39 @@ pub(crate) fn assistant_stop_reply(window: WebviewWindow) -> Result<(), String> 
         state.cancel_reply();
         Ok(())
     })
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_compaction_view(
+    window: WebviewWindow,
+    source: super::compaction::viewer::Source,
+) -> Result<Option<super::compaction::viewer::View>, String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_state(&app, |state| {
+            state.compaction_view(source, super::persistence::now())
+        })?
+    })
+    .await
+    .map_err(|_| "暂时无法查看压缩结果")?
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_compaction_view_tool(
+    window: WebviewWindow,
+    source: super::compaction::viewer::Source,
+    position: super::compaction::viewer::ToolPosition,
+) -> Result<tool_history::InspectionDetails, String> {
+    require_window(&window, WINDOW)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_state(&app, |state| {
+            state.compaction_view_tool(source, position, super::persistence::now())
+        })?
+    })
+    .await
+    .map_err(|_| "暂时无法查看工具记录")?
 }
 
 #[tauri::command]

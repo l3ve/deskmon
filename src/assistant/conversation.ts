@@ -65,6 +65,7 @@ export interface ConversationSnapshot {
   contextRevision: number;
   canCompact: boolean;
   compacting: boolean;
+  compactionResultId?: number | null;
   contextLimit: "estimated" | "model" | "followUp" | null;
   rejectedDraft: { id: number; parts: DraftPart[] } | null;
 }

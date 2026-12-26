@@ -2,6 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { action, element } from "./dom";
 
+export interface ArchiveCompression {
+  beforeTokens: number;
+  afterTokens: number;
+}
+
 export interface ArchiveEntry {
   id: number;
   startedAt: number;
@@ -9,12 +14,15 @@ export interface ArchiveEntry {
   title: string | null;
   error: string | null;
   status: "unavailable" | "pending" | "failed" | "ready";
+  compression?: ArchiveCompression | null;
 }
 
 export interface ArchiveReference {
   id: number;
   title: string;
 }
+
+const compressionPercent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
 
 export function localDateTime(timestamp: number): string {
   const date = new Date(timestamp);
@@ -110,7 +118,7 @@ export class ConversationArchives {
   private busy = false;
   private catalogRevision = 0;
 
-  constructor() {
+  constructor(private readonly showCompaction: (id: number) => void) {
     const heading = element("h2", "", "对话归档");
     heading.id = "assistant-archive-heading";
     this.dialog.setAttribute("aria-labelledby", heading.id);
@@ -181,9 +189,20 @@ export class ConversationArchives {
       const info = element("div", "assistant-archive-info");
       info.append(element("span", "", name));
       if (row.title) info.append(element("small", "", time));
+      if (row.status === "ready" && row.compression && row.compression.beforeTokens > 0) {
+        const { beforeTokens, afterTokens } = row.compression;
+        const savings = (beforeTokens - afterTokens) / beforeTokens;
+        const label = savings >= 0 ? "压缩率" : "上下文增加";
+        info.append(element("small", "", `${label} ${compressionPercent.format(Math.abs(savings))}`));
+      }
       if (row.status === "pending") info.append(element("small", "", "正在压缩…"));
       if (row.status === "failed") info.append(element("small", "", row.error ?? "归档压缩失败"));
       const actions = element("div", "assistant-actions");
+      const view = action("查看");
+      view.setAttribute("aria-label", `查看压缩结果 ${name}`);
+      view.disabled = this.busy;
+      view.addEventListener("click", () => this.showCompaction(row.id));
+      actions.append(view);
       if (row.status === "failed") {
         const retry = action("重试");
         retry.disabled = this.busy;

@@ -111,6 +111,8 @@ pub fn run() {
             assistant::desktop::assistant_remove_attachment,
             assistant::desktop::assistant_check_draft,
             assistant::desktop::assistant_compact,
+            assistant::desktop::assistant_compaction_view,
+            assistant::desktop::assistant_compaction_view_tool,
             assistant::desktop::assistant_send,
             assistant::desktop::assistant_resolve_attachment_conflict,
             assistant::desktop::assistant_stop_reply,

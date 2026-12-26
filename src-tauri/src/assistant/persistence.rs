@@ -5,6 +5,16 @@ use std::{fs, path::Path};
 
 pub(super) struct Store(Connection);
 
+pub(super) struct ArchivedCompaction {
+    pub(super) title: Option<String>,
+    pub(super) expires_at: i64,
+    pub(super) pending: bool,
+    pub(super) error: Option<String>,
+    pub(super) summary: Option<Vec<u8>>,
+    pub(super) payload: Vec<u8>,
+    pub(super) compression: Option<archive::Compression>,
+}
+
 pub(super) struct Current {
     pub(super) id: u64,
     pub(super) started: Option<i64>,
@@ -47,7 +57,7 @@ impl Store {
         let version: i64 = transaction
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(storage_error)?;
-        if !(0..=3).contains(&version) {
+        if !(0..=4).contains(&version) {
             return Err("对话存储由更新版本创建，当前版本无法读取".into());
         }
         if version == 0 {
@@ -81,8 +91,16 @@ impl Store {
                  );",
                 )
                 .map_err(storage_error)?;
+        }
+        if version < 4 {
             transaction
-                .pragma_update(None, "user_version", 3)
+                .execute_batch(
+                    "ALTER TABLE archive_compaction ADD COLUMN before_tokens INTEGER;
+                     ALTER TABLE archive_compaction ADD COLUMN after_tokens INTEGER;",
+                )
+                .map_err(storage_error)?;
+            transaction
+                .pragma_update(None, "user_version", 4)
                 .map_err(storage_error)?;
         }
         transaction.commit().map_err(storage_error)?;
@@ -206,6 +224,18 @@ impl Store {
         rows.collect::<Result<_, _>>().map_err(storage_error)
     }
 
+    pub(super) fn tool_record(&self, id: u64, position: usize) -> Result<Vec<u8>, String> {
+        self.0
+            .query_row(
+                "SELECT payload FROM tool_record WHERE conversation = ?1 AND position = ?2",
+                params![id as i64, position as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?
+            .ok_or_else(|| "归档中没有这条工具记录".into())
+    }
+
     pub(super) fn end(
         &self,
         old: Checkpoint<'_>,
@@ -260,7 +290,8 @@ impl Store {
         let mut statement = self
             .0
             .prepare(
-                "SELECT c.id, c.started, c.ended, a.conversation IS NOT NULL, a.title, a.error
+                "SELECT c.id, c.started, c.ended, a.conversation IS NOT NULL, a.title, a.error,
+                        a.before_tokens, a.after_tokens
              FROM conversation c LEFT JOIN archive_compaction a ON a.conversation = c.id
              WHERE c.expires > ?1 ORDER BY c.ended DESC, c.id DESC",
             )
@@ -286,6 +317,7 @@ impl Store {
                     title,
                     error,
                     status,
+                    compression: Self::archive_compression(row, 6, 7)?,
                 })
             })
             .map_err(storage_error)?;
@@ -306,20 +338,30 @@ impl Store {
         now: i64,
         result: Result<archive::Prepared, String>,
     ) -> Result<bool, String> {
-        let (title, summary, error) = match result {
+        let (title, summary, error, compression) = match result {
             Ok(prepared) => (
                 Some(prepared.title),
                 Some(serde_json::to_vec(&prepared.summary).map_err(storage_error)?),
                 None,
+                Some(prepared.compression),
             ),
-            Err(error) => (None, None, Some(error)),
+            Err(error) => (None, None, Some(error), None),
         };
         self.0
             .execute(
-                "UPDATE archive_compaction SET title = ?3, summary = ?4, error = ?5
+                "UPDATE archive_compaction
+                 SET title = ?3, summary = ?4, error = ?5, before_tokens = ?6, after_tokens = ?7
              WHERE conversation = ?1 AND title IS NULL AND error IS NULL
                AND EXISTS (SELECT 1 FROM conversation WHERE id = ?1 AND expires > ?2)",
-                params![id as i64, now, title, summary, error],
+                params![
+                    id as i64,
+                    now,
+                    title,
+                    summary,
+                    error,
+                    compression.map(|value| value.before_tokens as i64),
+                    compression.map(|value| value.after_tokens as i64),
+                ],
             )
             .map(|changed| changed != 0)
             .map_err(storage_error)
@@ -346,6 +388,63 @@ impl Store {
              WHERE c.id = ?1 AND c.expires > ?2 AND a.title IS NOT NULL",
             params![id as i64, now], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map_err(storage_error)
+    }
+
+    pub(super) fn archived_compaction(
+        &self,
+        id: u64,
+        now: i64,
+    ) -> Result<Option<ArchivedCompaction>, String> {
+        self.0.query_row(
+            "SELECT a.title, c.expires, a.conversation IS NOT NULL AND a.title IS NULL AND a.error IS NULL,
+                    a.error, a.summary, c.payload, a.before_tokens, a.after_tokens
+             FROM conversation c LEFT JOIN archive_compaction a ON a.conversation = c.id
+             WHERE c.id = ?1 AND c.ended IS NOT NULL AND c.expires > ?2",
+            params![id as i64, now],
+            |row| Ok(ArchivedCompaction {
+                title: row.get(0)?, expires_at: row.get(1)?, pending: row.get(2)?,
+                error: row.get(3)?, summary: row.get(4)?, payload: row.get(5)?,
+                compression: Self::archive_compression(row, 6, 7)?,
+            }),
+        ).optional().map_err(storage_error)
+    }
+
+    pub(super) fn save_archive_compression(
+        &self,
+        id: u64,
+        now: i64,
+        compression: archive::Compression,
+    ) -> Result<(), String> {
+        self.0
+            .execute(
+                "UPDATE archive_compaction SET before_tokens = ?3, after_tokens = ?4
+                 WHERE conversation = ?1 AND title IS NOT NULL
+                   AND (before_tokens IS NULL OR after_tokens IS NULL)
+                   AND EXISTS (SELECT 1 FROM conversation WHERE id = ?1 AND expires > ?2)",
+                params![
+                    id as i64,
+                    now,
+                    compression.before_tokens as i64,
+                    compression.after_tokens as i64,
+                ],
+            )
+            .map_err(storage_error)?;
+        Ok(())
+    }
+
+    fn archive_compression(
+        row: &rusqlite::Row<'_>,
+        before: usize,
+        after: usize,
+    ) -> rusqlite::Result<Option<archive::Compression>> {
+        let before_tokens: Option<i64> = row.get(before)?;
+        let after_tokens: Option<i64> = row.get(after)?;
+        Ok(before_tokens.zip(after_tokens).and_then(|(before, after)| {
+            Some(archive::Compression {
+                before_tokens: usize::try_from(before).ok()?,
+                after_tokens: usize::try_from(after).ok()?,
+            })
+        }))
     }
 
     pub(super) fn archive_payload(&self, id: u64, now: i64) -> Result<Vec<u8>, String> {

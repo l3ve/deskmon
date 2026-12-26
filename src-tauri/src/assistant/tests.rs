@@ -14,6 +14,91 @@ use std::{
 };
 use tools::CANCELLED;
 
+#[tokio::test]
+async fn compaction_viewer_follows_original_ranges_and_only_committed_results() {
+    use crate::assistant::compaction::viewer::Source;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::open(false, directory.path()).unwrap();
+    let id = session.scope_id();
+    let now = persistence::now();
+    let source = Source::Current { id };
+    add_completed_turn(&mut session, "重复🙂。重复🙂。", &"甲".repeat(480));
+    add_completed_turn(&mut session, "另一轮的原话。", &"乙".repeat(480));
+    let job = session.begin_compaction(None).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        let input: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let sources = input["sources"].as_array().unwrap();
+        let first = &sources[0];
+        let second = &sources[1];
+        assert_eq!(first["position"]["text"], "重复🙂。");
+        assert_eq!(second["position"]["text"], "重复🙂。");
+        let rest: Vec<_> = sources.iter().skip(1).map(|source| &source["id"]).collect();
+        reply(
+            socket,
+            json!({"content":json!({"fragments":[
+            {"sourceIds":[first["id"]],"summary":"第一次出现"},
+            {"sourceIds":rest,"summary":"其余历史"}
+        ]}).to_string()}),
+            "stop",
+        );
+        let (socket, request) = recv_request(&listener);
+        let summaries = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .find_map(|text| text.strip_prefix("已压缩的对话片段摘要：\n"))
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(summaries).unwrap(), json!([
+            {"fragmentId":1,"summary":"第一次出现"}, {"fragmentId":2,"summary":"其余历史"}
+        ]));
+        reply(socket, json!({"content":"仍未压缩"}), "stop");
+    });
+    let summary = job.run(&client, Ok("test-key".into())).await;
+    assert!(summary.is_ok(), "{:?}", summary.as_ref().err());
+    session.finish_compaction(job.id, summary).unwrap();
+
+    let view = serde_json::to_value(session.compaction_view(source, now).unwrap()).unwrap();
+    assert_eq!(view["result"]["id"], job.id);
+    assert_eq!(
+        view["result"]["summaries"],
+        json!([
+            {"fragmentId":1,"summary":"第一次出现"}, {"fragmentId":2,"summary":"其余历史"}
+        ])
+    );
+    assert_eq!(
+        view["result"]["messages"][0]["ranges"],
+        json!([
+            {"fragmentId":1,"byteOffset":0,"text":"重复🙂。"},
+            {"fragmentId":2,"byteOffset":13,"text":"重复🙂。"}
+        ])
+    );
+    assert_eq!(view["result"]["messages"][2]["turn"], 2);
+    let followup = session.begin_reply("压缩后新增的正文".into(), "提示".into()).unwrap();
+    let followup_id = followup.id;
+    let finished = complete_turn(&client, "test-key", followup, |_| {}).await.unwrap();
+    session.finish_reply(followup_id, Ok(finished)).unwrap();
+    server.join().unwrap();
+    let retry = session.begin_compaction(None).unwrap();
+    let during = serde_json::to_value(session.compaction_view(source, now).unwrap()).unwrap();
+    assert_eq!(during["result"], view["result"]);
+    session
+        .finish_compaction(retry.id, Err("模拟失败".into()))
+        .unwrap();
+    let after = serde_json::to_value(session.compaction_view(source, now).unwrap()).unwrap();
+    assert_eq!(after["result"], view["result"]);
+}
+
 #[test]
 fn reopening_a_conversation_recovers_the_draft_and_marks_a_reply_interrupted() {
     let directory = tempfile::tempdir().unwrap();
@@ -78,6 +163,147 @@ fn reopening_a_conversation_recovers_the_draft_and_marks_a_reply_interrupted() {
 }
 
 #[test]
+fn compaction_viewer_reads_saved_tool_details_for_the_selected_source_and_result() {
+    use crate::assistant::compaction::viewer::{Source, ToolPosition};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::open(false, directory.path()).unwrap();
+    let id = session.scope_id();
+    let now = persistence::now();
+    let short = "已确认退款规则";
+    let long = format!("{}\n完毕🙂", "合成规则".repeat(800));
+    let reply = session
+        .begin_reply("请核对规则".into(), "提示".into())
+        .unwrap();
+    session
+        .finish_reply(
+            reply.id,
+            Ok(TurnResult {
+                messages: vec![
+                    ChatMessage::User("请核对规则".into()),
+                    ChatMessage::AssistantToolCalls {
+                        content: String::new(),
+                        calls: vec![
+                            ToolCall {
+                                id: "short".into(),
+                                name: "read_file".into(),
+                                arguments: "{\"path\":\"short.txt\"}".into(),
+                            },
+                            ToolCall {
+                                id: "long".into(),
+                                name: "read_file".into(),
+                                arguments: "{\"path\":\"long.txt\"}".into(),
+                            },
+                        ],
+                    },
+                    ChatMessage::ToolResult {
+                        call_id: "short".into(),
+                        content: short.into(),
+                        failed: false,
+                    },
+                    ChatMessage::ToolResult {
+                        call_id: "long".into(),
+                        content: long.clone(),
+                        failed: false,
+                    },
+                    ChatMessage::Assistant("规则已核对。".into()),
+                ],
+                total_tokens: None,
+                used_skills: vec![],
+                document_citations: None,
+                document_coverage: None,
+                has_attachment_reference: false,
+                memory: None,
+                explicit_memory: false,
+            }),
+        )
+        .unwrap();
+    let job = session.begin_compaction(None).unwrap();
+    session
+        .finish_compaction(job.id, Ok(job.fixture_summary("已核对规则")))
+        .unwrap();
+    let summary = session
+        .compaction_view(Source::Current { id }, now)
+        .unwrap()
+        .unwrap();
+    let view = serde_json::to_value(summary).unwrap();
+    assert_eq!(view["result"]["messages"][1]["name"], "read_file");
+    assert_eq!(view["result"]["messages"][2]["kind"], "tool");
+    assert!(!view.to_string().contains(short));
+    let inline = ToolPosition {
+        result_id: job.id,
+        turn: 1,
+        message: 2,
+    };
+    let archived = ToolPosition {
+        result_id: job.id,
+        turn: 1,
+        message: 3,
+    };
+    let details = serde_json::to_value(
+        session
+            .compaction_view_tool(Source::Current { id }, inline, now)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(details["result"], short);
+    assert_eq!(details["arguments"], "{\"path\":\"short.txt\"}");
+    let details = serde_json::to_value(
+        session
+            .compaction_view_tool(Source::Current { id }, archived, now)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(details["result"], long);
+
+    session.start_new_chat(false, now).unwrap();
+    let archive = Source::Archive { id };
+    assert!(session
+        .compaction_view(Source::Current { id }, now)
+        .unwrap()
+        .is_none());
+    let pending = serde_json::to_value(session.compaction_view(archive, now).unwrap()).unwrap();
+    assert_eq!(pending["result"], view["result"]);
+    assert_eq!(pending["notice"], "归档正在压缩…");
+    let (_, archive_job) = session.next_archive_job(now).unwrap().unwrap();
+    let archive_job = archive_job.unwrap();
+    session
+        .finish_archive_job(
+            id,
+            now,
+            Ok(archive_job.prepare_archive("退款规则".into(), archive_job.fixture_summary("归档规则"))),
+        )
+        .unwrap();
+    assert!(session
+        .compaction_view_tool(archive, archived, now)
+        .is_err());
+    let position = ToolPosition {
+        result_id: archive_job.id,
+        ..archived
+    };
+    drop(session);
+    let session = Session::open(false, directory.path()).unwrap();
+    let details = serde_json::to_value(
+        session
+            .compaction_view_tool(archive, position, now)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(details["arguments"], "{\"path\":\"long.txt\"}");
+    assert_eq!(details["result"], long);
+    let expiry = serde_json::to_value(session.compaction_view(archive, now).unwrap()).unwrap()
+        ["expiresAt"]
+        .as_i64()
+        .unwrap();
+    assert!(session.compaction_view(archive, expiry).unwrap().is_none());
+    assert!(session
+        .compaction_view_tool(archive, position, expiry)
+        .is_err());
+    session.delete_archive(id).unwrap();
+    assert!(session.compaction_view(archive, now).unwrap().is_none());
+}
+
+#[test]
 fn only_ended_conversations_expire_three_calendar_months_after_switching() {
     let directory = tempfile::tempdir().unwrap();
     let mut session = Session::open(false, directory.path()).unwrap();
@@ -110,6 +336,7 @@ fn upgrading_legacy_conversations_clears_the_current_chat_and_archives_once() {
     drop(legacy);
     let fixture =
         rusqlite::Connection::open(directory.path().join("conversations.sqlite3")).unwrap();
+    fixture.execute_batch("DROP TABLE archive_compaction;").unwrap();
     fixture.pragma_update(None, "user_version", 1).unwrap();
     for id in [old_archive, old_current] {
         fixture
@@ -191,14 +418,12 @@ async fn a_sent_archive_reference_reaches_follow_up_requests_until_the_source_is
     add_completed_turn(&mut session, "PRIVATE_ORIGINAL", "已确定方案。");
     session.start_new_chat(false, now).unwrap();
     let (id, job) = session.next_archive_job(now).unwrap().unwrap();
+    let job = job.unwrap();
     session
         .finish_archive_job(
             id,
             now,
-            Ok(super::super::archive::Prepared {
-                title: "旧方案".into(),
-                summary: job.unwrap().fixture_summary("ARCHIVE_SUMMARY"),
-            }),
+            Ok(job.prepare_archive("旧方案".into(), job.fixture_summary("ARCHIVE_SUMMARY"))),
         )
         .unwrap();
 
@@ -315,14 +540,12 @@ async fn removing_an_archive_stops_model_continuation_even_during_the_same_turn(
     add_completed_turn(&mut session, "需要引用的对话", "原答复");
     session.start_new_chat(false, now).unwrap();
     let (id, job) = session.next_archive_job(now).unwrap().unwrap();
+    let job = job.unwrap();
     session
         .finish_archive_job(
             id,
             now,
-            Ok(super::super::archive::Prepared {
-                title: "旧对话".into(),
-                summary: job.unwrap().fixture_summary("REMOVABLE_SUMMARY"),
-            }),
+            Ok(job.prepare_archive("旧对话".into(), job.fixture_summary("REMOVABLE_SUMMARY"))),
         )
         .unwrap();
     let mut context = session
@@ -398,16 +621,14 @@ fn an_archive_failure_waits_for_retry_and_a_deleted_archive_cannot_be_published(
     assert!(session.next_archive_job(now).unwrap().is_none());
     session.retry_archive(id, now).unwrap();
     let (retried, job) = session.next_archive_job(now).unwrap().unwrap();
+    let job = job.unwrap();
     assert_eq!(retried, id);
     session.delete_archive(id).unwrap();
     assert!(!session
         .finish_archive_job(
             id,
             now,
-            Ok(super::super::archive::Prepared {
-                title: "晚到的归档".into(),
-                summary: job.unwrap().fixture_summary("迟到摘要"),
-            })
+            Ok(job.prepare_archive("晚到的归档".into(), job.fixture_summary("迟到摘要")))
         )
         .unwrap());
     assert!(session.archive_entries(now).unwrap().is_empty());
@@ -423,14 +644,12 @@ async fn archive_readback_distinguishes_equal_fragment_ids_and_respects_scoped_a
         add_completed_turn(&mut state, original, "归档历史");
         state.start_new_chat(false, now).unwrap();
         let (id, job) = state.next_archive_job(now).unwrap().unwrap();
+        let job = job.unwrap();
         state
             .finish_archive_job(
                 id,
                 now,
-                Ok(super::super::archive::Prepared {
-                    title: "同名归档".into(),
-                    summary: job.unwrap().fixture_summary("可引用摘要"),
-                }),
+                Ok(job.prepare_archive("同名归档".into(), job.fixture_summary("可引用摘要"))),
             )
             .unwrap();
         ids.push(id);
