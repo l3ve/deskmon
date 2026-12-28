@@ -516,32 +516,46 @@ async fn check_candidate(
     if candidate.attempted.as_deref() == Some(attempt) {
         return Ok(());
     }
-    let review = validation::validate(client, key, candidate, inputs).await;
-    let passed = matches!(review, Review::Passed);
-    let attempted = if matches!(review, Review::MissingCapability(_)) {
-        validation::CAPABILITIES.to_owned()
-    } else {
-        signature
-    };
+    let mut used_samples = Vec::new();
+    let review = validation::validate(client, key, candidate, &inputs, &mut used_samples).await;
     let version = candidate.version.id.clone();
-    let saved = store.update(|state| {
-        let Some(item) = state
-            .skills
-            .get_mut(id)
-            .filter(|skill| skill.automatic)
-            .and_then(|skill| skill.candidate.as_mut())
-            .filter(|item| item.version.id == version)
-        else {
-            return Ok(false);
+    let saved = with_state(app, |session| -> Result<bool, String> {
+        let review = if matches!(review, Review::Passed)
+            && !used_samples.iter().all(|sample| {
+                inputs.get(sample).is_some_and(|(task, input)| {
+                    session.skill_sample_available(task.session, task.turn, input.answer.is_some())
+                })
+            }) {
+            Review::MissingData("试跑期间，验证样本的来源对话已失效".into())
+        } else {
+            review
         };
-        item.attempted = Some(attempted);
-        item.review = review;
-        Ok(true)
-    })?;
-    if saved && passed {
-        let registry = skills::registry(app)?;
-        store.publish(id, &registry.active(id)?.path, &version, true)?;
-    }
+        let passed = matches!(review, Review::Passed);
+        let attempted = if matches!(review, Review::MissingCapability(_)) {
+            validation::CAPABILITIES.to_owned()
+        } else {
+            signature
+        };
+        let saved = store.update(|state| {
+            let Some(item) = state
+                .skills
+                .get_mut(id)
+                .filter(|skill| skill.automatic)
+                .and_then(|skill| skill.candidate.as_mut())
+                .filter(|item| item.version.id == version)
+            else {
+                return Ok(false);
+            };
+            item.attempted = Some(attempted);
+            item.review = review;
+            Ok(true)
+        })?;
+        if saved && passed {
+            let registry = skills::registry(app)?;
+            store.publish(id, &registry.active(id)?.path, &version, true)?;
+        }
+        Ok(saved)
+    })??;
     if saved {
         skills::notify_changed(app);
     }

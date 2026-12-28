@@ -219,7 +219,7 @@ impl Workspace {
                 .ok_or_else(|| Failure::Capability("验证路径无效".into()))?
                 .to_owned(),
         );
-        tools::execute_sample_file(&call.name, &arguments.to_string(), cancel)
+        tools::execute_sample_file(&self._directory, &call.name, &arguments.to_string(), cancel)
             .map_err(|reason| Failure::Execution(reason.to_owned()))
     }
 }

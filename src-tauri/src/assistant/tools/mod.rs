@@ -121,10 +121,22 @@ fn builtin_registry(web_search: Option<&web_search::Turn>) -> Registry<Permissio
     Registry::new(tools).expect("built-in tool names must be unique")
 }
 pub(super) fn execute_sample_file(
+    workspace: &tempfile::TempDir,
     name: &str,
     arguments: &str,
     cancel: &CancellationToken,
 ) -> Result<String, &'static str> {
+    let root = workspace
+        .path()
+        .canonicalize()
+        .map_err(|_| "验证工作区不可用")?;
+    let value: serde_json::Value =
+        serde_json::from_str(arguments).map_err(|_| "验证参数无法读取")?;
+    let path = std::path::Path::new(value["path"].as_str().ok_or("缺少验证文件路径")?);
+    let path = path.canonicalize().map_err(|_| "验证文件不可用")?;
+    if path.parent() != Some(root.as_path()) {
+        return Err("验证文件超出样本工作区");
+    }
     files::execute_sample(name, arguments, cancel)
 }
 

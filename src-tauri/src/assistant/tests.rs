@@ -7124,6 +7124,37 @@ async fn background_skill_replay_edits_only_the_document_sample() {
     );
 }
 
+#[test]
+fn skill_replay_rechecks_that_a_sample_source_is_still_available() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::open(false, directory.path()).unwrap();
+    add_completed_turn(&mut session, "更新会议纪要", "已更新待办");
+    let source = session.scope_id();
+    let turn = session
+        .messages
+        .last()
+        .and_then(|message| message.reply_id)
+        .unwrap();
+    assert!(session.skill_sample_available(source, turn, true));
+    let now = persistence::now();
+    session.start_new_chat(false, now).unwrap();
+    assert!(!session.skill_sample_available(source, turn, false));
+    let (id, job) = session.next_archive_job(now).unwrap().unwrap();
+    let job = job.unwrap();
+    assert_eq!(id, source);
+    session
+        .finish_archive_job(
+            id,
+            now,
+            Ok(job.prepare_archive("会议纪要".into(), job.fixture_summary("纪要待办已更新"))),
+        )
+        .unwrap();
+    assert!(session.skill_sample_available(source, turn, false));
+    assert!(!session.skill_sample_available(source, turn, true));
+    session.delete_archive(source).unwrap();
+    assert!(!session.skill_sample_available(source, turn, false));
+}
+
 #[tokio::test]
 async fn changing_views_keeps_one_submitted_turn_and_the_next_structured_draft() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

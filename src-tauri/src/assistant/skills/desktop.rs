@@ -63,10 +63,17 @@ pub(crate) async fn assistant_list_skills(
     if !matches!(window.label(), SETTINGS_WINDOW | WINDOW) {
         require_active_conversation_window(&window)?;
     }
+    let settings = window.label() == SETTINGS_WINDOW;
     let app = window.app_handle().clone();
-    tauri::async_runtime::spawn_blocking(move || list(&app))
-        .await
-        .map_err(|_| "暂时无法读取 Skill 列表".to_owned())?
+    tauri::async_runtime::spawn_blocking(move || {
+        if settings {
+            list(&app)
+        } else {
+            Ok(registry(&app)?.list())
+        }
+    })
+    .await
+    .map_err(|_| "暂时无法读取 Skill 列表".to_owned())?
 }
 
 #[tauri::command]

@@ -783,25 +783,27 @@ impl Session {
     ) -> Option<super::skills::evolution::replay::Input> {
         use super::skills::evolution::{replay::Input, RecordedTool};
         if scope != self.scope_id {
-            let saved: SavedSession = serde_json::from_slice(
-                &self
-                    .store
-                    .as_ref()?
-                    .archive_payload(scope, persistence::now())
-                    .ok()?,
-            )
-            .ok()?;
+            let store = self.store.as_ref()?;
+            let now = persistence::now();
+            if !store.archive_available(scope, now).ok()? {
+                return None;
+            }
+            let saved: SavedSession =
+                serde_json::from_slice(&store.archive_payload(scope, now).ok()?).ok()?;
             let reply = saved
                 .messages
                 .iter()
                 .find(|message| message.reply_id == Some(turn))?;
             // Reuse public search hit metadata. Private archived messages and tool bodies
             // remain behind the existing scoped archive readback interface.
-            let searches = reply
+            let searches: Vec<_> = reply
                 .web_searches
                 .iter()
                 .map(web_search::Display::replay_public_hits)
                 .collect();
+            if searches.is_empty() {
+                return None;
+            }
             return Some(Input {
                 request: goal.into(),
                 answer: None,
@@ -860,6 +862,21 @@ impl Session {
             tools,
             searches,
         })
+    }
+
+    pub(super) fn skill_sample_available(&self, scope: u64, turn: u64, session_only: bool) -> bool {
+        if scope == self.scope_id {
+            return self
+                .messages
+                .iter()
+                .any(|message| message.reply_id == Some(turn) && message.completed);
+        }
+        !session_only
+            && self.store.as_ref().is_some_and(|store| {
+                store
+                    .archive_available(scope, persistence::now())
+                    .unwrap_or(false)
+            })
     }
 
     pub(super) fn permission_snapshot(&self) -> PermissionSnapshot {

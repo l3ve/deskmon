@@ -62,7 +62,8 @@ pub(super) async fn validate(
     client: &ChatClient,
     key: &str,
     candidate: &Candidate,
-    inputs: BTreeMap<String, (&Task, Input)>,
+    inputs: &BTreeMap<String, (&Task, Input)>,
+    used_samples: &mut Vec<String>,
 ) -> Review {
     if inputs.len() < 2 {
         return Review::MissingData("需要一份能复现问题的样本和一份可核对的相近任务".into());
@@ -190,6 +191,7 @@ pub(super) async fn validate(
                 .into(),
             );
         }
+        used_samples.push(case.task_id.clone());
     }
     if model_tokens > 0 {
         // Aggregate counts are useful for development without persisting prompts or samples.
