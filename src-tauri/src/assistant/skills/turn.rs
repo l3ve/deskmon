@@ -2,7 +2,7 @@ use super::SkillRegistry;
 use crate::model::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use tokio_util::sync::CancellationToken;
 
 pub(in crate::assistant) const LOAD_SKILL: &str = "load_skill";
@@ -19,6 +19,7 @@ pub(in crate::assistant) struct TurnSkills {
     descriptors: Vec<(String, String)>,
     available: HashSet<String>,
     loaded: HashSet<String>,
+    revisions: BTreeMap<String, String>,
     source: Option<ReadRegistry>,
     budget: usize,
 }
@@ -59,6 +60,7 @@ impl TurnSkills {
             }
             turn.prompt.push_str(&addition);
             turn.descriptors.push((id.clone(), skill.name));
+            turn.revisions.insert(id.clone(), skill.revision);
             turn.loaded.insert(id.clone());
         }
 
@@ -136,8 +138,11 @@ impl TurnSkills {
         !self.loaded.is_empty()
     }
 
-    pub(in crate::assistant) fn into_used_names(self) -> Vec<String> {
-        self.descriptors.into_iter().map(|(_, name)| name).collect()
+    pub(in crate::assistant) fn into_usage(self) -> (Vec<String>, BTreeMap<String, String>) {
+        (
+            self.descriptors.into_iter().map(|(_, name)| name).collect(),
+            self.revisions,
+        )
     }
 
     pub(in crate::assistant) fn explicit_enabled(
@@ -215,6 +220,7 @@ impl TurnSkills {
             ));
         }
         self.descriptors.push((args.id.clone(), skill.name));
+        self.revisions.insert(args.id.clone(), skill.revision);
         self.loaded.insert(args.id);
         Ok(result)
     }

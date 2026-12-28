@@ -1,7 +1,7 @@
 import "./assistantSkillsPanel.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { listSkills, SKILLS_CHANGED_EVENT, type SkillEntry } from "../assistant/skills";
+import { listSkills, SKILLS_CHANGED_EVENT, type SkillEntry, type SkillReview } from "../assistant/skills";
 import { element } from "./dom";
 
 export class AssistantSkillsPanel {
@@ -15,6 +15,7 @@ export class AssistantSkillsPanel {
   private request = 0;
   private refreshError = "";
   private actionError = "";
+  private review: { id: string; version: string; value: SkillReview } | null = null;
 
   constructor() {
     const heading = element("h3", "field-label", "Skill");
@@ -105,7 +106,103 @@ export class AssistantSkillsPanel {
       this.action("移除", item.name, () => invoke<SkillEntry[]>("assistant_remove_skill", { id: item.id })),
     );
     row.append(actions);
+    this.renderEvolution(row, item);
     return row;
+  }
+
+  private renderEvolution(row: HTMLElement, item: SkillEntry): void {
+    const evolution = item.evolution;
+    if (!evolution) return;
+    const controls = element("div", "settings-skill-header");
+    const label = element("label", "settings-skill-optimization", " 自动优化");
+    const toggle = element("input", "");
+    toggle.type = "checkbox";
+    toggle.checked = evolution.automatic;
+    toggle.disabled = this.busy;
+    toggle.setAttribute("aria-label", `自动优化 ${item.name}`);
+    toggle.addEventListener("change", () => {
+      void this.perform(() => this.updateVersion(item.id, { action: "setAutomatic", enabled: toggle.checked }));
+    });
+    label.prepend(toggle);
+    controls.append(label);
+    if (evolution.current) {
+      controls.append(element("span", "cli-tool-description", `当前版本 · ${this.versionDate(evolution.current.at)}`));
+    }
+    row.append(controls);
+
+    const candidate = evolution.candidate;
+    if (candidate) {
+      const pending = element("div", "settings-skill-header");
+      pending.append(
+        element("span", "cli-tool-state", "待判断"),
+        element("span", "cli-tool-description", candidate.review.reason ?? candidate.reason),
+        this.action("查看改动", item.name, () => this.loadReview(item.id, candidate.id)),
+      );
+      row.append(pending);
+    }
+    if (evolution.history.length > 0) {
+      const history = element("details", "settings-skill-versions");
+      history.open = evolution.history.some(version => this.review?.id === item.id && this.review.version === version.id);
+      history.append(element("summary", "", "版本记录"));
+      for (const version of evolution.history) {
+        const entry = element("div", "settings-skill-header");
+        entry.append(
+          element("span", "cli-tool-description", `${this.versionDate(version.at)} · ${version.reason}`),
+          this.action("查看差异", item.name, () => this.loadReview(item.id, version.id)),
+          this.action("恢复", item.name, () => this.updateVersion(item.id, { action: "rollback", version: version.id })),
+        );
+        history.append(entry);
+      }
+      row.append(history);
+    }
+    const selected = this.review;
+    if (selected?.id === item.id && (candidate?.id === selected.version
+        || evolution.history.some(version => version.id === selected.version))) {
+      row.append(this.renderReview(item, selected.version, selected.value, candidate?.id === selected.version));
+    }
+  }
+
+  private renderReview(item: SkillEntry, version: string, review: SkillReview, isCandidate: boolean): HTMLElement {
+    const panel = element("section", "settings-skill-review");
+    panel.append(element("strong", "", review.reason));
+    if (review.review.reason) {
+      const reason = review.review.status === "missingData" ? "缺少验证数据" : "验证手段不足";
+      panel.append(element("p", "cli-tool-description", `${reason} · ${review.review.reason}`));
+    }
+    for (const file of review.changes) {
+      const pair = element("div", "settings-skill-diff");
+      for (const [title, value] of [["当前版", file.before], [isCandidate ? "候选版" : "历史版", file.after]]) {
+        const side = element("div", "");
+        side.append(element("span", "cli-tool-description", title ?? ""), element("pre", "", value ?? "无此文件"));
+        pair.append(side);
+      }
+      panel.append(element("p", "settings-skill-path", file.path), pair);
+    }
+    const actions = element("div", "screenshot-directory-actions");
+    if (isCandidate) {
+      actions.append(
+        this.action("升级", item.name, () => this.updateVersion(item.id, { action: "upgrade", version })),
+        this.action("跳过", item.name, () => this.updateVersion(item.id, { action: "skip", version })),
+      );
+    }
+    actions.append(this.action("关闭", item.name, async () => { this.review = null; }));
+    panel.append(actions);
+    return panel;
+  }
+
+  private async loadReview(id: string, version: string): Promise<void> {
+    const value = await invoke<SkillReview>("assistant_skill_review", { id, version });
+    this.review = { id, version, value };
+  }
+
+  private async updateVersion(id: string, action: Record<string, string | boolean>): Promise<SkillEntry[]> {
+    const entries = await invoke<SkillEntry[]>("assistant_update_skill_version", { id, action });
+    this.review = null;
+    return entries;
+  }
+
+  private versionDate(seconds: number): string {
+    return new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" }).format(seconds * 1000);
   }
 
   private action(label: string, name: string, action: () => Promise<SkillEntry[] | void>): HTMLButtonElement {

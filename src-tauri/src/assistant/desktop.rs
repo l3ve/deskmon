@@ -13,7 +13,7 @@ use super::{
         ConversationTarget, DraftSelection, KeyStatus, PermissionSnapshot, Presentation, Session,
         SharedDraft, Snapshot, Submission, TargetKind,
     },
-    skills::{desktop as skill_desktop, SkillRegistry, TurnSkills},
+    skills::{desktop as skill_desktop, evolution, SkillRegistry, TurnSkills},
     tool_history, tools,
     trace::TraceStatus,
     turn::{self, TurnContext},
@@ -951,7 +951,9 @@ pub(crate) async fn assistant_archives(
     window_presentation(window.label())?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        with_state(&app, |state| state.archive_entries(super::persistence::now()))?
+        with_state(&app, |state| {
+            state.archive_entries(super::persistence::now())
+        })?
     })
     .await
     .map_err(|_| "暂时无法读取对话归档")?
@@ -1514,6 +1516,20 @@ async fn run_reply(
 ) {
     let id = context.id;
     let app = &app;
+    let scope = with_state(app, Session::scope_id).ok();
+    let clock = context.clock.local;
+    let evolution_client = Arc::clone(&client);
+    let evolution_request = context.text.clone();
+    let mut evolution_history = context
+        .history
+        .iter()
+        .rev()
+        .take(16)
+        .cloned()
+        .collect::<Vec<_>>();
+    if context.has_history_summary && context.history.len() > 16 {
+        evolution_history.extend(context.history.first().cloned());
+    }
     let connection = read_required_key(app, client.provider()).await;
     let attachment_edits = TurnEdits {
         intent: context.text.clone(),
@@ -1613,9 +1629,32 @@ async fn run_reply(
         },
     )
     .await;
-    let _ = update(app, |state| {
+    let observation = scope
+        .zip(result.as_ref().ok())
+        .map(|(scope, turn)| evolution::Observation {
+            session: scope,
+            turn: id,
+            clock,
+            request: evolution_request,
+            answer: turn
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    ChatMessage::Assistant(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            context: evolution_history.into_iter().rev().collect(),
+            tools: turn.tool_observations.clone(),
+            skills: turn.skill_revisions.clone(),
+        });
+    let committed = update(app, |state| {
         state.finish_reply_with_memory(id, result, |staged| memory::commit_turn(app, id, staged))
     });
+    if let (Ok(()), Some(observation), Some(key)) = (committed, observation, tool_key) {
+        evolution::schedule(app.clone(), evolution_client, key.to_owned(), observation);
+    }
 }
 
 fn with_archive_reader<T>(

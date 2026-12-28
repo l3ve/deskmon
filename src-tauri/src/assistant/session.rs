@@ -179,6 +179,8 @@ struct RejectedDraft {
 struct HistoryTurn {
     messages: Vec<ChatMessage>,
     has_attachment_reference: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_id: Option<u64>,
     #[serde(skip)]
     estimated_tokens: usize,
 }
@@ -227,8 +229,14 @@ impl HistoryTurn {
         Self {
             messages,
             has_attachment_reference,
+            turn_id: None,
             estimated_tokens,
         }
+    }
+
+    fn with_turn_id(mut self, turn_id: Option<u64>) -> Self {
+        self.turn_id = turn_id;
+        self
     }
 }
 
@@ -322,7 +330,10 @@ impl Session {
             session.history = saved
                 .history
                 .into_iter()
-                .map(|turn| HistoryTurn::new(turn.messages, turn.has_attachment_reference))
+                .map(|turn| {
+                    HistoryTurn::new(turn.messages, turn.has_attachment_reference)
+                        .with_turn_id(turn.turn_id)
+                })
                 .collect();
             session.covered = saved.covered;
             session.covered_messages = saved.covered_messages;
@@ -762,6 +773,93 @@ impl Session {
         self.store
             .as_ref()
             .map_or(Ok(false), |store| store.clean_expired(now))
+    }
+
+    pub(super) fn skill_sample(
+        &self,
+        scope: u64,
+        turn: u64,
+        goal: &str,
+    ) -> Option<super::skills::evolution::replay::Input> {
+        use super::skills::evolution::{replay::Input, RecordedTool};
+        if scope != self.scope_id {
+            let saved: SavedSession = serde_json::from_slice(
+                &self
+                    .store
+                    .as_ref()?
+                    .archive_payload(scope, persistence::now())
+                    .ok()?,
+            )
+            .ok()?;
+            let reply = saved
+                .messages
+                .iter()
+                .find(|message| message.reply_id == Some(turn))?;
+            // Reuse public search hit metadata. Private archived messages and tool bodies
+            // remain behind the existing scoped archive readback interface.
+            let searches = reply
+                .web_searches
+                .iter()
+                .map(web_search::Display::replay_public_hits)
+                .collect();
+            return Some(Input {
+                request: goal.into(),
+                answer: None,
+                tools: Vec::new(),
+                searches,
+            });
+        }
+        let index = self
+            .messages
+            .iter()
+            .position(|message| message.reply_id == Some(turn) && message.completed)?;
+        let reply = &self.messages[index];
+        let request = self.messages[..index]
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")?
+            .text
+            .clone();
+        let searches = reply
+            .web_searches
+            .iter()
+            .map(web_search::Display::replay_result)
+            .map(|(_, result)| result)
+            .collect();
+        let tools = self
+            .history
+            .iter()
+            .skip(self.covered)
+            .find(|entry| entry.turn_id == Some(turn) && !entry.has_attachment_reference)
+            .into_iter()
+            .flat_map(|entry| &entry.messages)
+            .filter_map(|message| {
+                let ChatMessage::ToolHistory {
+                    content,
+                    private: false,
+                } = message
+                else {
+                    return None;
+                };
+                let value: serde_json::Value = serde_json::from_str(content).ok()?;
+                let name = value["function"]["name"].as_str()?;
+                if !matches!(name, "read_file" | "edit_file" | "search_file") {
+                    return None;
+                }
+                Some(RecordedTool {
+                    name: name.into(),
+                    arguments: value["function"]["arguments"].as_str()?.into(),
+                    result: value["result"].as_str()?.into(),
+                    succeeded: value["status"] == "succeeded",
+                })
+            })
+            .collect();
+        Some(Input {
+            request,
+            answer: Some(reply.text.clone()),
+            tools,
+            searches,
+        })
     }
 
     pub(super) fn permission_snapshot(&self) -> PermissionSnapshot {
@@ -1264,6 +1362,7 @@ impl Session {
             requests: Arc::new(ModelRequests::new(trace.clone())),
             web_search: None,
             document_collection: None,
+            replay_tools: None,
             trace,
             text,
             system_prompt,
@@ -1811,10 +1910,13 @@ impl Session {
                         text.push_str(&report.summary);
                     }
                 }
-                self.history.push(HistoryTurn::new(
-                    tool_history::project(turn.messages, &self.tool_history),
-                    turn.has_attachment_reference,
-                ));
+                self.history.push(
+                    HistoryTurn::new(
+                        tool_history::project(turn.messages, &self.tool_history),
+                        turn.has_attachment_reference,
+                    )
+                    .with_turn_id(Some(id)),
+                );
                 self.context_revision += 1;
                 trace.record("turn_completed", || json!({}));
             }

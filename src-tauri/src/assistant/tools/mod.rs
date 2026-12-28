@@ -120,6 +120,14 @@ fn builtin_registry(web_search: Option<&web_search::Turn>) -> Registry<Permissio
     }
     Registry::new(tools).expect("built-in tool names must be unique")
 }
+pub(super) fn execute_sample_file(
+    name: &str,
+    arguments: &str,
+    cancel: &CancellationToken,
+) -> Result<String, &'static str> {
+    files::execute_sample(name, arguments, cancel)
+}
+
 pub(super) fn definitions() -> Vec<ToolDefinition> {
     let mut definitions = builtin_registry(None).definitions();
     definitions.extend(reminders::definitions());

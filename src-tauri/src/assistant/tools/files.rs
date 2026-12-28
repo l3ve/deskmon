@@ -461,12 +461,20 @@ pub(super) fn execute(
 
 #[cfg(test)]
 pub(super) fn execute_default(name: &str, arguments: &str) -> Result<String, &'static str> {
+    let cancel = CancellationToken::new();
+    execute_sample(name, arguments, &cancel)
+}
+
+pub(super) fn execute_sample(
+    name: &str,
+    arguments: &str,
+    cancel: &CancellationToken,
+) -> Result<String, &'static str> {
     let tool = file_tools()
         .into_iter()
         .find(|tool| tool.definition.name == name)
         .ok_or("此工具未注册")?;
-    let cancel = CancellationToken::new();
-    tool.prepare_file(arguments)?.execute_file(&cancel, &cancel)
+    tool.prepare_file(arguments)?.execute_file(cancel, cancel)
 }
 
 impl FileTool {

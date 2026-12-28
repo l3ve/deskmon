@@ -170,7 +170,7 @@ async fn approved_web_search_sends_only_the_exact_query_and_returns_hits() {
     assert_eq!(
         snapshot["messages"][1]["webSearches"],
         json!([{"query":query,"results":[
-            {"title":"Tauri release","url":"https://example.com/tauri"},
+            {"title":"Tauri release","url":"https://example.com/tauri","date":"2026-12-04T00:00:00Z"},
             {"title":"Other hit","url":"https://example.com/other"},
         ]}])
     );
