@@ -45,6 +45,7 @@ pub fn run() {
                     )
                 })?;
             app.manage(preferences);
+            assistant::skills::desktop::initialize(app.handle());
             app.manage(assistant::Assistant::new(
                 app.handle(),
                 document_collection_enabled,
@@ -105,6 +106,8 @@ pub fn run() {
             assistant::skills::desktop::assistant_import_skill,
             assistant::skills::desktop::assistant_set_skill_enabled,
             assistant::skills::desktop::assistant_remove_skill,
+            assistant::skills::desktop::assistant_skill_review,
+            assistant::skills::desktop::assistant_update_skill_version,
             assistant::skills::desktop::assistant_open_skill_folder,
             assistant::desktop::assistant_choose_attachments,
             assistant::desktop::assistant_add_attachments,

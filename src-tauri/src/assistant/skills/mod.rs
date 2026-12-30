@@ -1,4 +1,5 @@
 pub(crate) mod desktop;
+pub(super) mod evolution;
 #[cfg(test)]
 mod tests;
 mod turn;
@@ -66,6 +67,7 @@ pub(crate) struct SkillEntry {
     path: PathBuf,
     enabled: bool,
     unavailable: Option<String>,
+    evolution: evolution::SkillEvolution,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -80,6 +82,8 @@ struct LoadedSkill {
     path: PathBuf,
     name: String,
     instructions: String,
+    #[serde(skip)]
+    revision: String,
 }
 
 impl SkillRegistry {
@@ -96,9 +100,9 @@ impl SkillRegistry {
         })
     }
 
-    fn register(&mut self, import: SkillImport) {
-        if self.0.iter().any(|entry| entry.path == import.path) {
-            return;
+    fn register(&mut self, import: SkillImport) -> String {
+        if let Some(entry) = self.0.iter().find(|entry| entry.path == import.path) {
+            return entry.id.clone();
         }
         let id = loop {
             let id = format!("{:032x}", rand::random::<u128>());
@@ -107,11 +111,12 @@ impl SkillRegistry {
             }
         };
         self.0.push(Registration {
-            id,
+            id: id.clone(),
             path: import.path,
             enabled: true,
             validation: Arc::new(Mutex::new(Some(import.validation))),
         });
+        id
     }
 
     fn list(&self) -> Vec<SkillEntry> {
@@ -129,6 +134,7 @@ impl SkillRegistry {
                     unavailable,
                     path: entry.path.clone(),
                     enabled: entry.enabled,
+                    evolution: Default::default(),
                 }
             })
             .collect()
@@ -171,14 +177,16 @@ impl SkillRegistry {
 
     fn load(&self, id: &str) -> Result<LoadedSkill, String> {
         let entry = self.active(id)?;
-        let (metadata, instructions) = entry
-            .read_document()
+        let bytes = open_manifest(&entry.path)?.read_bytes()?;
+        let revision = evolution::manifest_revision(&bytes);
+        let (metadata, instructions) = parse_document(bytes)
             .map_err(|error| format!("Skill「{}」：{error}", entry.folder_name()))?;
         Ok(LoadedSkill {
             id: entry.id.clone(),
             path: entry.path.clone(),
             name: metadata.name,
             instructions,
+            revision,
         })
     }
 }
@@ -203,10 +211,6 @@ impl Registration {
             result: result.clone(),
         });
         result
-    }
-
-    fn read_document(&self) -> Result<(Metadata, String), String> {
-        parse_document(open_manifest(&self.path)?.read_bytes()?)
     }
 
     fn folder_name(&self) -> String {
@@ -372,6 +376,52 @@ fn parse_document(bytes: Vec<u8>) -> Result<(Metadata, String), String> {
         return Err("SKILL.md 的正文必须是文本".into());
     }
     Ok((metadata, contents))
+}
+
+fn render_document(
+    original: Option<&str>,
+    name: Option<String>,
+    description: Option<String>,
+    instructions: Option<String>,
+) -> Result<String, String> {
+    let (header, original_body) = match original {
+        Some(text) => {
+            let (_, end) = parse_metadata(&mut text.as_bytes())?;
+            text.split_at(end)
+        }
+        None => ("", ""),
+    };
+    let body = instructions.as_deref().unwrap_or(original_body);
+    let document = if original.is_some() && name.is_none() && description.is_none() {
+        format!("{header}{body}")
+    } else {
+        let mut values = if original.is_some() {
+            let lines: Vec<_> = header
+                .lines()
+                .skip(1)
+                .take_while(|line| *line != "---")
+                .collect();
+            serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(&lines.join("\n"))
+                .map_err(|_| "无法读取 Skill 现有元数据")?
+        } else {
+            serde_yaml_ng::Mapping::new()
+        };
+        for (key, value) in [("name", name), ("description", description)] {
+            if let Some(value) = value {
+                values.insert(
+                    serde_yaml_ng::Value::String(key.into()),
+                    serde_yaml_ng::Value::String(value),
+                );
+            }
+        }
+        let yaml = serde_yaml_ng::to_string(&values).map_err(|_| "无法保存 Skill 元数据")?;
+        format!("---\n{yaml}---\n{body}")
+    };
+    if document.len() > MAX_SKILL_BYTES || body.trim().is_empty() {
+        return Err("生成的 Skill 正文为空或超出容量限制".into());
+    }
+    parse_document(document.as_bytes().to_vec())?;
+    Ok(document)
 }
 
 pub(super) fn parse_instructions(bytes: Vec<u8>) -> Result<String, String> {

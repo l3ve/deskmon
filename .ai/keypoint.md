@@ -28,6 +28,7 @@
 - `src-tauri/src/assistant/`: `session.rs` 管会话、聊天记录和模型历史，`context.rs` 管 token 估算和 85% 发送门槛，`compaction/` 管 LLM 分片、合并和原文位置，`turn.rs` 管模型与工具编排，`desktop.rs` 管窗口、命令和事件发布，`preferences.rs` 定义助手配置。
 - `src-tauri/src/assistant/persistence.rs` 管当前对话事务、截图副本、工具记录及结束后期限，`tool_history.rs` 管模型可用的归档索引与分页回读。
 - `src-tauri/src/assistant/skills/` 管本地 Skill 登记、目录验证、按轮加载和管理命令。
+- `src-tauri/src/assistant/skills/evolution/` 管流程归类、反馈计数、Skill 候选与版本、回放验证及发布恢复。
 - `src-tauri/src/assistant/memory/` 管个性记忆。`writing/` 定义自动提取与复核，`store/writing.rs` 管四类正文和片段写入，`store/mod.rs` 负责本机事务，`desktop.rs` 编排模型与桌面命令。`src/assistant/memory.ts` 呈现四栏编辑。
 - `src-tauri/src/assistant/tools/bash.rs` 管 Bash 工具参数与授权声明，`platform/bash/` 管 macOS 沙箱和进程生命周期。
 - `src-tauri/src/assistant/document_collection/` 管资料集授权根、文件提取、本地 SQLite/FTS5、后台更新、按轮索引版本和资料引用。
@@ -68,6 +69,7 @@
 - `docs/prds/014-screenshot-ai-text-extraction.md`: 截图文字识别、无损上传、完整原文复制、通知预览和取消规则。
 - `docs/prds/015-ai-conversation-attachments.md`: 对话附件的最终需求，包含光标引用、附件栏、发送时读取、单次授权、跨轮来源和写回冲突，补充 013。
 - `docs/prds/016-ai-skills-and-bash.md`: 本地 Skill 登记、自动匹配与 `@` 调用、通用 Bash 和全局 3 级权限需求。
+- `docs/prds/035-self-improving-skills.md`：功能 Skill 的自动提取、优化反馈、后台验证及版本回滚规格。
 - `docs/prds/017-ai-assistant-memory.md`: 个性记忆的证据判定、作用域、候选计分、提示词组装和管理需求。
 - `docs/prds/029-ai-assistant-memory-writing.md`：个性记忆的独立词条、跨轮证据、新增、修改、合并与冲突规则，以及已验证的提取和复核 Prompt。
 - `src-tauri/src/assistant/memory/writing/`：自动写入的提取与复核 Prompt、提案结构和证据准入。
@@ -232,7 +234,11 @@
 - 附件正文随当前用户消息完整发送。read_file 的 attachment 编号仅返回本轮已加载的文本，无需再次访问磁盘或审批；其他文件通过 path 走原有读取权限。提示词须明确正文已提供，防止模型误称缺少内容或路径。
 - 附件写回把本轮文本快照绑定到原文件和现有写入授权。强行写入仅替换最新版中仍唯一匹配的原文；重新读取复用本次授权；取消后本轮对该路径的写入被拒绝。
 - Skill 登记源目录路径，正文按轮加载。回复完成后在 token 用量后显示本轮成功加载的 Skill 名称。Bash 受限模式按命令批准多目录及联网范围。全局 3 级才使用「完全访问」，持久化确认标记避免旧无效值在升级后生效。
-- PRD 030 按加载方式定义两类 Skill。Memory 等 Inner Skill 由功能流程直接注入规则。功能 Skill 按需加载，Deskmon 官方基础 Skill 与用户导入是两种来源。
+- PRD 030 按加载方式定义两类 Skill。Memory 等 Inner Skill 由功能流程直接注入规则。功能 Skill 按需加载，官方基础 Skill 与用户导入沿用现有入口，PRD 035 增加 Deskmon 从已完成任务提取的来源。
+- PRD 035 在单轮结束后独立判断任务和归类。Deskmon 按流程 ID 和独立完成的任务 ID 跨对话去重计数，第三次以对应三份记录生成 Skill。归类待确认时保留执行记录，归属明确后计数。
+- PRD 035 的对话与后台任务共用 Agent 执行入口。推断优化从现有历史取样，样本文件只在临时工作区写入。通过验证且发布时来源有效才自动生效，缺样本或验证手段时由用户决定升级或跳过。
+- 文本文档回放在试跑前按唯一匹配的原文片段计算预期全文，结束后逐字校验文档和其他样本文件。有编辑证据但缺少可核对的原文或编辑计划时，交由用户判断。
+- Skill 提取用结构化名称、描述及正文组装清单。配套文件变更以登记源目录为边界，版本发布记录先落盘再写源文件，启动时核对未完成的发布。
 - Memory Skill 从应用数据目录的 `skills/memory/SKILL.md` 按轮读取，覆盖稿优先，失效或超预算时回退内置稿。主请求和主动意图补问使用同一份当轮规则。
 - Memory Skill 定性回归只检查是否产出值得写入的候选，记忆分类用于解释输出。本机用例及逐条实验报告保存在 `docs/qa/test/`。本机规则先对照已有词条，再核对证据和语义歧义，最后判断记忆意图和价值。跨轮采纳要求问题与回答一一对应，选项逐条确认并独立提案。
 - 个性记忆整理已接入，见 PRD 030 和规格 [#69](https://github.com/l3ve/deskmon/issues/69)。自动入口仅在成功归档后后台运行，按持久化的四栏正文指纹跳过无变化版本。两种入口共用单任务，覆盖及独立复核通过后等待在途回复结束，再核对版本并整批替换。编辑时禁用手动按钮，后台刷新保留草稿和分类定位。

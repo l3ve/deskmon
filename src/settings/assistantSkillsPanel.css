@@ -39,3 +39,41 @@
   font-family: ui-monospace, monospace;
   font-size: 11px;
 }
+
+.settings-skill-optimization {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.settings-skill-versions,
+.settings-skill-review {
+  margin-block-start: 0.55rem;
+}
+
+.settings-skill-versions summary {
+  cursor: pointer;
+}
+
+.settings-skill-review {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.settings-skill-diff {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+.settings-skill-diff pre {
+  margin: 0.2rem 0 0;
+  padding: 0.4rem;
+  max-height: 13rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid currentColor;
+  border-radius: 0.3rem;
+}

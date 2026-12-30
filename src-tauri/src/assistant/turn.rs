@@ -3,7 +3,7 @@ use super::{
     document_collection,
     memory::{policy as memory_policy, turn as memory},
     session::message_bytes,
-    skills::{TurnSkills, LOAD_SKILL},
+    skills::{evolution, TurnSkills, LOAD_SKILL},
     tool_history,
     tools::{self, web_search},
     trace::TraceContext,
@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_TOOL_ROUNDS: u8 = 3;
 const MAX_MEMORY_ROUNDS: u8 = 3;
+const MAX_REPLAY_REQUESTS: u8 = 5;
 const MAX_WEB_ROUNDS_WITHOUT_REQUESTS: u8 = 2;
 const TOOL_ROUNDS_LIMIT: &str = "这轮对话的工具调用次数已达到上限";
 pub(super) const REPLY_CHART_PROMPT: &str = concat!("\n\n", include_str!("reply-charts.md"));
@@ -65,6 +66,8 @@ pub(super) struct TurnResult {
     pub(super) messages: Vec<ChatMessage>,
     pub(super) total_tokens: Option<u64>,
     pub(super) used_skills: Vec<String>,
+    pub(super) skill_revisions: std::collections::BTreeMap<String, String>,
+    pub(super) tool_observations: Vec<evolution::RecordedTool>,
     pub(super) document_citations: Option<Vec<document_collection::Citation>>,
     pub(super) document_coverage: Option<document_collection::Report>,
     pub(super) has_attachment_reference: bool,
@@ -91,6 +94,7 @@ pub(super) struct TurnContext {
     pub(super) requests: Arc<ModelRequests>,
     pub(super) web_search: Option<web_search::Turn>,
     pub(super) document_collection: Option<document_collection::Snapshot>,
+    pub(super) replay_tools: Option<Vec<ToolDefinition>>,
 }
 
 pub(super) struct ModelRequests {
@@ -487,6 +491,10 @@ where
     let uses_attachments = context.user_content.is_some();
     let history_availability = context.tool_history.availability(&context.history);
     let referenced_archives = context.archive_context.is_some();
+    let web_available = context.replay_tools.as_ref().map_or_else(
+        || client.supports_web_search(),
+        |tools| tools.iter().any(|tool| tool.name == web_search::NAME),
+    );
     let mut messages = vec![system_message(
         context.system_prompt,
         context.clock,
@@ -494,7 +502,7 @@ where
         memory.as_ref(),
         context.has_attachment_history,
         uses_attachments,
-        client.supports_web_search(),
+        web_available,
         documents.is_some(),
         history_availability,
         referenced_archives,
@@ -515,14 +523,16 @@ where
 
     let mut call_ids = std::collections::HashSet::new();
     let mut tool_outcomes = Vec::new();
-    let tools = request_tools(
-        client,
-        &skills,
-        memory.as_ref(),
-        documents.is_some(),
-        history_availability,
-        referenced_archives,
-    );
+    let tools = context.replay_tools.clone().unwrap_or_else(|| {
+        request_tools(
+            client,
+            &skills,
+            memory.as_ref(),
+            documents.is_some(),
+            history_availability,
+            referenced_archives,
+        )
+    });
     let window = client.context_window();
     let image_tokens = window.map_or(0, |window| window.image_tokens);
     if let Some(documents) = &mut documents {
@@ -560,13 +570,20 @@ where
     let mut search_stop: Option<web_search::Stop> = None;
     let mut answer_without_tools = false;
     let mut first_request = true;
+    let mut replay_requests = 0;
 
     loop {
+        if context.replay_tools.is_some() {
+            if replay_requests == MAX_REPLAY_REQUESTS {
+                return Err(TurnFailure::Request("后台验证已达到模型调用上限".into()));
+            }
+            replay_requests += 1;
+        }
         let ordinary_open = tool_rounds < MAX_TOOL_ROUNDS;
         let memory_open = memory_rounds < MAX_MEMORY_ROUNDS
             && memory.as_ref().is_some_and(memory::Capture::proposing);
         let lookup_open = lookup_rounds < tool_history::MAX_LOOKUP_ROUNDS;
-        let web_search_open = client.supports_web_search() && search_stop.is_none();
+        let web_search_open = web_available && search_stop.is_none();
         let coverage_open = documents
             .as_ref()
             .is_some_and(document_collection::Turn::coverage_open);
@@ -689,7 +706,14 @@ where
                     }
                     None => (None, false),
                 };
-                let mut history = if uses_attachments || skills.has_loaded() {
+                let tool_observations = if context.replay_tools.is_none() {
+                    evolution::capture_tools(&messages[turn_start + 1..], uses_attachments)
+                } else {
+                    Vec::new()
+                };
+                let mut history = if context.replay_tools.is_none()
+                    && (uses_attachments || skills.has_loaded())
+                {
                     // Tool calls and results can quote attachment or Skill contents.
                     vec![
                         display,
@@ -700,10 +724,13 @@ where
                 };
                 memory::remove_tool_history(&mut history);
                 document_collection::remove_tool_history(&mut history);
+                let (used_skills, skill_revisions) = skills.into_usage();
                 return Ok(TurnResult {
                     messages: history,
                     total_tokens: context.requests.total_tokens(),
-                    used_skills: skills.into_used_names(),
+                    used_skills,
+                    skill_revisions,
+                    tool_observations,
                     document_coverage: documents
                         .as_ref()
                         .and_then(document_collection::Turn::coverage_report),
@@ -746,8 +773,7 @@ where
                             && call.name != memory_policy::TOOL_NAME
                             && !tool_history::is_lookup(&call.name)
                     });
-                let unsupported_web_call =
-                    ordinary_open && has_web_calls && !client.supports_web_search();
+                let unsupported_web_call = ordinary_open && has_web_calls && !web_available;
                 if search_stop.is_some() && has_web_calls {
                     if !runs_ordinary
                         && !runs_coverage
@@ -801,6 +827,10 @@ where
                     context.web_search.as_ref().map(web_search::Turn::remaining);
                 let blocked = |call: &ToolCall| {
                     let name = call.name.as_str();
+                    if context.replay_tools.is_some() && !tools.iter().any(|tool| tool.name == name)
+                    {
+                        return Some("验证环境不提供此工具");
+                    }
                     if name == web_search::NAME {
                         (!web_search_open).then_some("当前模型服务不支持网页搜索")
                     } else if name == memory_policy::TOOL_NAME {

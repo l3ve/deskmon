@@ -53,6 +53,21 @@ pub(in crate::assistant) struct Display {
 struct Source {
     title: String,
     url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    date: Option<String>,
+}
+
+impl Display {
+    pub(in crate::assistant) fn replay_result(&self) -> (String, String) {
+        (
+            self.query.clone(),
+            json!({"query":self.query,"results":self.results}).to_string(),
+        )
+    }
+
+    pub(in crate::assistant) fn replay_public_hits(&self) -> String {
+        json!({"results":self.results}).to_string()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -212,6 +227,7 @@ impl PreparedOperation<PermissionRequirement> for PreparedSearch {
                         .map(|hit| Source {
                             title: hit.title,
                             url: hit.url,
+                            date: hit.date,
                         })
                         .collect(),
                 }),

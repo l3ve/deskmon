@@ -59,9 +59,12 @@ async fn compaction_viewer_follows_original_ranges_and_only_committed_results() 
             .filter_map(|message| message["content"].as_str())
             .find_map(|text| text.strip_prefix("已压缩的对话片段摘要：\n"))
             .unwrap();
-        assert_eq!(serde_json::from_str::<Value>(summaries).unwrap(), json!([
-            {"fragmentId":1,"summary":"第一次出现"}, {"fragmentId":2,"summary":"其余历史"}
-        ]));
+        assert_eq!(
+            serde_json::from_str::<Value>(summaries).unwrap(),
+            json!([
+                {"fragmentId":1,"summary":"第一次出现"}, {"fragmentId":2,"summary":"其余历史"}
+            ])
+        );
         reply(socket, json!({"content":"仍未压缩"}), "stop");
     });
     let summary = job.run(&client, Ok("test-key".into())).await;
@@ -84,9 +87,13 @@ async fn compaction_viewer_follows_original_ranges_and_only_committed_results() 
         ])
     );
     assert_eq!(view["result"]["messages"][2]["turn"], 2);
-    let followup = session.begin_reply("压缩后新增的正文".into(), "提示".into()).unwrap();
+    let followup = session
+        .begin_reply("压缩后新增的正文".into(), "提示".into())
+        .unwrap();
     let followup_id = followup.id;
-    let finished = complete_turn(&client, "test-key", followup, |_| {}).await.unwrap();
+    let finished = complete_turn(&client, "test-key", followup, |_| {})
+        .await
+        .unwrap();
     session.finish_reply(followup_id, Ok(finished)).unwrap();
     server.join().unwrap();
     let retry = session.begin_compaction(None).unwrap();
@@ -210,6 +217,8 @@ fn compaction_viewer_reads_saved_tool_details_for_the_selected_source_and_result
                 ],
                 total_tokens: None,
                 used_skills: vec![],
+                skill_revisions: Default::default(),
+                tool_observations: Vec::new(),
                 document_citations: None,
                 document_coverage: None,
                 has_attachment_reference: false,
@@ -271,7 +280,8 @@ fn compaction_viewer_reads_saved_tool_details_for_the_selected_source_and_result
         .finish_archive_job(
             id,
             now,
-            Ok(archive_job.prepare_archive("退款规则".into(), archive_job.fixture_summary("归档规则"))),
+            Ok(archive_job
+                .prepare_archive("退款规则".into(), archive_job.fixture_summary("归档规则"))),
         )
         .unwrap();
     assert!(session
@@ -336,7 +346,9 @@ fn upgrading_legacy_conversations_clears_the_current_chat_and_archives_once() {
     drop(legacy);
     let fixture =
         rusqlite::Connection::open(directory.path().join("conversations.sqlite3")).unwrap();
-    fixture.execute_batch("DROP TABLE archive_compaction;").unwrap();
+    fixture
+        .execute_batch("DROP TABLE archive_compaction;")
+        .unwrap();
     fixture.pragma_update(None, "user_version", 1).unwrap();
     for id in [old_archive, old_current] {
         fixture
@@ -1371,6 +1383,8 @@ fn add_completed_turn(state: &mut Session, user: &str, assistant: &str) {
                 ],
                 total_tokens: None,
                 used_skills: Vec::new(),
+                skill_revisions: Default::default(),
+                tool_observations: Vec::new(),
                 document_citations: None,
                 document_coverage: None,
                 has_attachment_reference: false,
@@ -3489,6 +3503,8 @@ fn memory_commit_trace_distinguishes_no_changes_and_write_failure() {
             messages: Vec::new(),
             total_tokens: None,
             used_skills: Vec::new(),
+            skill_revisions: Default::default(),
+            tool_observations: Vec::new(),
             document_citations: None,
             document_coverage: None,
             has_attachment_reference: false,
@@ -4641,6 +4657,8 @@ fn memory_cannot_commit_after_the_original_reply_was_cancelled() {
         messages: Vec::new(),
         total_tokens: None,
         used_skills: Vec::new(),
+        skill_revisions: Default::default(),
+        tool_observations: Vec::new(),
         document_citations: None,
         document_coverage: None,
         has_attachment_reference: false,
@@ -7048,6 +7066,93 @@ async fn skill_catalog_and_latest_selected_bodies_follow_the_model_turn_boundary
         snapshot["messages"][1]["usedSkills"],
         json!(["report", "style"])
     );
+}
+
+#[tokio::test]
+async fn background_skill_replay_edits_only_the_document_sample() {
+    use crate::assistant::skills::evolution::replay::Sample;
+
+    let original = tempfile::NamedTempFile::new().unwrap();
+    let path = original.path().to_str().unwrap().to_owned();
+    std::fs::write(&path, "Decisions: keep\nTODO: old").unwrap();
+    let arguments = json!({"path":path,"old_text":"TODO: old","new_text":"TODO: new"}).to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = ChatClient::for_test(format!(
+        "http://{}/chat/completions",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (socket, request) = recv_request(&listener);
+        let names: Vec<_> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["read_file", "edit_file", "search_file"]);
+        reply(
+            socket,
+            json!({"tool_calls":[{"index":0,"id":"edit","type":"function",
+            "function":{"name":"edit_file","arguments":arguments}}]}),
+            "tool_calls",
+        );
+        let (socket, request) = recv_request(&listener);
+        assert!(request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool"
+                && message["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("\"changed\":true")));
+        reply(socket, json!({"content":"已更新待办"}), "stop");
+    });
+    let sample = Sample::document(
+        "更新待办".into(),
+        path.clone(),
+        "Decisions: keep\nTODO: old".into(),
+    );
+    let result = sample.run(&client, "test-key", "只编辑待办").await.unwrap();
+    server.join().unwrap();
+    assert_eq!(result.files[&path], "Decisions: keep\nTODO: new");
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "Decisions: keep\nTODO: old"
+    );
+}
+
+#[test]
+fn skill_replay_rechecks_that_a_sample_source_is_still_available() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = Session::open(false, directory.path()).unwrap();
+    add_completed_turn(&mut session, "更新会议纪要", "已更新待办");
+    let source = session.scope_id();
+    let turn = session
+        .messages
+        .last()
+        .and_then(|message| message.reply_id)
+        .unwrap();
+    assert!(session.skill_sample_available(source, turn, true));
+    let now = persistence::now();
+    session.start_new_chat(false, now).unwrap();
+    assert!(!session.skill_sample_available(source, turn, false));
+    let (id, job) = session.next_archive_job(now).unwrap().unwrap();
+    let job = job.unwrap();
+    assert_eq!(id, source);
+    session
+        .finish_archive_job(
+            id,
+            now,
+            Ok(job.prepare_archive("会议纪要".into(), job.fixture_summary("纪要待办已更新"))),
+        )
+        .unwrap();
+    assert!(session.skill_sample_available(source, turn, false));
+    assert!(!session.skill_sample_available(source, turn, true));
+    session.delete_archive(source).unwrap();
+    assert!(!session.skill_sample_available(source, turn, false));
 }
 
 #[tokio::test]

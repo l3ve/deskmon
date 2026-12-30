@@ -21,7 +21,7 @@ pub(crate) struct WebSearchHit {
     pub(crate) title: String,
     pub(crate) url: String,
     summary: String,
-    date: Option<String>,
+    pub(crate) date: Option<String>,
 }
 
 impl WebSearchHit {
