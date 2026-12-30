@@ -1,7 +1,7 @@
 # PRD 036 · AI 对话界面与 Agent 设置迁移
 
 - **创建日期** 2026-12-30。
-- **状态（更新于 2026-12-30）** 已实现。隔离 macOS 开发实例使用本地模拟模型验证了三处缺 Key 入口、Key 保存与清除、设置草稿、Skill 启停和抽屉内审批定位。
+- **状态（更新于 2026-12-30）** 已实现。隔离 macOS 开发实例使用本地模拟模型验证了三处缺 Key 入口、Key 保存与清除、抽屉宽度和固定标题、设置草稿、Skill 启停和抽屉内审批定位。
 - **实施规格（新增于 2026-12-30）** [Deskmon #81](https://github.com/l3ve/deskmon/issues/81)。以隔离 macOS 实机主流程验收，复用既有自动化测试。
 - **设计稿** [聊天主界面](../designs/ai-conversation/conversation.png) · [Agent 设置](../designs/ai-conversation/agent-settings.png) · [Skill 列表](../designs/ai-conversation/skill-list.png)。
 - **覆盖关系** 实现后，工具权限和会话授权入口以本文替代 [013](013-ai-file-tool-permissions.md) 的入口安排，Skill 管理入口替代 [016](016-ai-skills-and-bash.md) 的偏好设置入口。System Prompt 和资料集设置入口分别更新 [017](017-ai-assistant-memory.md)、[021](021-ai-document-collection.md) 和 [022](022-ai-document-collection-semantic-search.md)。上下文用量与压缩操作的位置更新 [018](018-ai-context-compaction.md) 和 [034](034-ai-context-compaction-viewer.md)。缺少 API Key 的配置路径补充 [014](014-screenshot-ai-text-extraction.md) 和 [023](023-pet-conversation.md)。

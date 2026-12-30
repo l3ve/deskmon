@@ -11,8 +11,8 @@ use super::{
     permissions::{ApprovalDecision, PermissionRequest, PermissionRequirement},
     preferences::{EditablePreferences, PreferencesPatch},
     session::{
-        ConversationTarget, DraftSelection, KeyStatus, PermissionSnapshot, Presentation, Session,
-        SharedDraft, Snapshot, Submission, TargetKind,
+        ConversationTarget, DraftSelection, KeyStatus, Presentation, Session, SharedDraft,
+        Snapshot, Submission, TargetKind,
     },
     skills::{desktop as skill_desktop, evolution, SkillRegistry, TurnSkills},
     tool_history, tools,
@@ -595,13 +595,6 @@ pub(crate) fn tool_permissions_changed(app: &AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub(crate) fn assistant_session_permissions(
-    window: WebviewWindow,
-) -> Result<PermissionSnapshot, String> {
-    require_window(&window, WINDOW)?;
-    with_state(window.app_handle(), |state| state.permission_snapshot())
-}
-#[tauri::command]
 pub(crate) fn assistant_revoke_permissions(
     window: WebviewWindow,
     grant_id: Option<u64>,
@@ -682,10 +675,10 @@ fn update<T>(
     app: &AppHandle,
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let (result, snapshot, grants_changed) = {
+    let (result, snapshot) = {
         let shared = app.state::<Assistant>();
         let mut state = shared.state.lock().map_err(|_| "AI 对话状态暂不可用")?;
-        let (result, snapshot, grants_changed) = state.session.update(f)?;
+        let (result, snapshot) = state.session.update(f)?;
         let pending: Vec<_> = [
             snapshot
                 .approval
@@ -709,11 +702,8 @@ fn update<T>(
         {
             eprintln!("无法更新待处理请求的全局通知：{error}");
         }
-        (result, snapshot, grants_changed)
+        (result, snapshot)
     };
-    if let Some(permissions) = grants_changed {
-        let _ = app.emit_to(WINDOW, "deskmon-assistant-permissions", permissions);
-    }
     let _ = app.emit_to(WINDOW, STATE_EVENT, &snapshot);
     let _ = app.emit_to(pet::WINDOW, STATE_EVENT, &snapshot);
     Ok(result)

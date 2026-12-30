@@ -58,3 +58,34 @@ it("从模型服务直达后保留设置草稿，待审批时回到原卡片", a
   button(root, "Agent 设置").click();
   expect(dialog()?.querySelector("textarea")?.value).toBe("未提交的修改");
 });
+
+it("修改已被模型拒绝的草稿后收起超限操作并恢复发送", async () => {
+  mockWindows("assistant");
+  const rejected = [{ type: "text" as const, text: "旧草稿" }];
+  const state: ConversationSnapshot = {
+    revision: 1, scopeId: 3, presentation: "full", presentationRevision: 1,
+    target: null, targetRevision: 1, submitting: false, keyConfigured: true,
+    providerName: "DeepSeek", messages: [], replyRunning: false, error: null,
+    attachments: [], documentCollectionEnabled: false, attachmentConflict: null,
+    contextRevision: 1, canCompact: false, compacting: false, contextLimit: "model",
+    rejectedDraft: { id: 8, parts: rejected },
+    draft: { parts: rejected, selection: { start: 3, end: 3 }, revision: 1 },
+  };
+  mockIPC(command => {
+    if (command === "assistant_snapshot") return state;
+    if (["assistant_list_skills", "assistant_archives"].includes(command)) return [];
+    return undefined;
+  }, { shouldMockEvents: true });
+  const root = document.createElement("main");
+  document.body.append(root);
+  mountAssistant(root);
+  const resetButtons = () => [...root.querySelectorAll("button")].filter(button =>
+    !button.closest("[hidden]") && (button.getAttribute("aria-label") ?? button.textContent) === "新建对话",
+  );
+  await vi.waitFor(() => expect(resetButtons()).toHaveLength(2));
+  const editor = root.querySelector<HTMLElement>('[role="textbox"][aria-label="消息"]')!;
+  editor.textContent = "已缩短";
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+  expect(root.querySelector<HTMLButtonElement>('button[aria-label="发送"]')?.disabled).toBe(false);
+  expect(resetButtons()).toHaveLength(1);
+});

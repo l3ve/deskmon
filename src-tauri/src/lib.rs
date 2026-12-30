@@ -126,7 +126,6 @@ pub fn run() {
             assistant::desktop::assistant_remove_archive_reference,
             assistant::desktop::assistant_resolve_approval,
             assistant::desktop::assistant_revoke_permissions,
-            assistant::desktop::assistant_session_permissions,
             assistant::desktop::assistant_choose_permission_directory,
             assistant::desktop::assistant_open_settings,
             assistant::desktop::assistant_preferences,

@@ -32,6 +32,8 @@ import { renderWebSearches } from "./web-search";
 import "./styles.css";
 import { sessionPermissionDescription, type SessionPermissionGrant } from "./permissions";
 
+const COMPACT_DISCLOSURE = "压缩时，需合并或更新的旧片段原文会发送给当前模型核对。";
+
 export function mountAssistant(root: HTMLElement): void {
   const controller = new AssistantController(root);
   void controller.start();
@@ -148,6 +150,7 @@ class AssistantController {
   private readonly resetAtLimit = action("新建对话");
   private readonly compactAtLimit = action("压缩上下文");
   private readonly contextRecovery = element("div", "assistant-actions");
+  private readonly recoveryDisclosure = element("small", "assistant-hint");
   private readonly openSettings = action("打开模型服务设置");
 
   constructor(root: HTMLElement) {
@@ -202,13 +205,18 @@ class AssistantController {
     this.attachmentStatus.hidden = true;
     this.contextStatus.setAttribute("role", "status");
     this.compactDisclosure.id = "assistant-compact-disclosure";
-    this.compactDisclosure.textContent = "压缩时，需合并或更新的旧片段原文会发送给当前模型核对。";
+    this.compactDisclosure.textContent = COMPACT_DISCLOSURE;
     this.compact.setAttribute("aria-describedby", this.compactDisclosure.id);
-    this.compactAtLimit.setAttribute("aria-describedby", this.compactDisclosure.id);
+    this.recoveryDisclosure.id = "assistant-recovery-disclosure";
+    this.recoveryDisclosure.textContent = COMPACT_DISCLOSURE;
+    this.compactAtLimit.setAttribute("aria-describedby", this.recoveryDisclosure.id);
     this.contextTrigger.setAttribute("aria-label", "上下文用量");
     this.contextPercent.id = "assistant-context-percent";
     this.contextTrigger.setAttribute("aria-describedby", this.contextPercent.id);
     this.contextTrigger.title = "上下文用量";
+    this.contextTrigger.addEventListener("click", event => {
+      if (this.contextTrigger.getAttribute("aria-disabled") === "true") event.preventDefault();
+    });
     this.contextTrigger.append(createIcon(Gauge, { width: 16, height: 16, "aria-hidden": "true" }), this.contextPercent);
     const contextActions = element("div", "assistant-context-actions");
     contextActions.append(this.compact, this.viewCompaction, this.compactDisclosure);
@@ -217,7 +225,7 @@ class AssistantController {
     composerActions.append(this.restore, this.contextMenu, this.stopReply, this.send);
     const composerHints = element("div", "assistant-composer-hints");
     this.contextRecovery.append(this.compactAtLimit, this.resetAtLimit);
-    composerHints.append(this.contextStatus, this.contextRecovery, this.attachmentStatus);
+    composerHints.append(this.contextStatus, this.contextRecovery, this.recoveryDisclosure, this.attachmentStatus);
     const inputActions = element("div", "assistant-actions assistant-input-actions");
     for (const [button, label, icon] of [
       [this.attachButton, "添加附件", Paperclip], [this.referenceButton, "插入引用", AtSign],
@@ -839,11 +847,12 @@ class AssistantController {
     const usage = this.exactUsage ?? this.estimatedUsage;
     const rejected = snapshot?.rejectedDraft;
     const modelBlocked = Boolean(snapshot?.contextLimit && (!rejected || sameDraft(draft, rejected.parts)));
+    const contextBlocked = Boolean(usage?.blocked || modelBlocked);
     const usesArchives = Boolean(snapshot?.archiveReferences?.length || draft.some(part => part.type === "archive"));
     this.send.disabled = snapshot?.presentation !== "full" || !snapshot.keyConfigured || snapshot.replyRunning || snapshot.compacting || busy || this.pendingDrops > 0
-      || Boolean(usage?.blocked) || modelBlocked
+      || contextBlocked
       || !draft.length || draft.some(part => part.type === "attachment" && this.removingAttachments.has(part.id));
-    this.compact.hidden = !snapshot?.canCompact && !this.hasContextLimit();
+    this.compact.hidden = !snapshot?.canCompact;
     this.compact.disabled = !snapshot?.keyConfigured || !snapshot.canCompact || snapshot.replyRunning || snapshot.compacting || busy;
     this.viewCompaction.hidden = snapshot?.compactionResultId == null;
     this.compactDisclosure.hidden = this.compact.hidden || this.compact.disabled;
@@ -852,21 +861,25 @@ class AssistantController {
     const contextPercent = usage?.limit && usage.limit > 0
       ? Math.floor(usage.estimatedTokens * 1000 / usage.limit) / 10
       : null;
-    this.contextMenu.hidden = contextPercent === null && this.compact.hidden && this.viewCompaction.hidden;
+    const hasContextActions = !this.compact.hidden || !this.viewCompaction.hidden;
+    this.contextMenu.hidden = contextPercent === null && !hasContextActions;
+    this.contextTrigger.setAttribute("aria-disabled", String(!hasContextActions));
+    if (!hasContextActions) this.contextMenu.open = false;
     setText(this.contextPercent, contextPercent === null ? "上下文" : `${contextPercent}%`);
     const contextMessage = snapshot?.compacting ? "正在压缩上下文…"
-      : usesArchives && (usage?.blocked || modelBlocked) ? "上下文容量不足，请缩短草稿、移除归档引用或压缩上下文。"
+      : usesArchives && contextBlocked ? "上下文容量不足，请缩短草稿、移除归档引用或压缩上下文。"
       : usage?.draftTooLarge ? "本轮输入超过发送门槛，请缩短草稿或移除附件。"
       : modelBlocked && !snapshot?.canCompact ? "本轮请求超过模型容量，请缩短草稿或移除附件。"
       : modelBlocked ? "本轮请求超过模型上下文容量，请压缩上下文或新建对话。"
       : usage?.blocked ? "预计输入已达模型上下文上限的 85%，请压缩上下文或新建对话。"
       : usage?.limit === null ? "模型上限未知" : "";
     this.contextStatus.hidden = !contextMessage;
-    this.contextRecovery.hidden = !this.hasContextLimit() || Boolean(snapshot?.compacting);
+    this.contextRecovery.hidden = !contextBlocked || Boolean(snapshot?.compacting);
     this.compactAtLimit.hidden = !snapshot?.canCompact;
     this.compactAtLimit.disabled = this.compact.disabled;
+    this.recoveryDisclosure.hidden = this.contextRecovery.hidden || this.compactAtLimit.disabled;
     this.resetAtLimit.disabled = busy;
-    this.contextStatus.classList.toggle("is-blocked", Boolean(usage?.blocked || modelBlocked));
+    this.contextStatus.classList.toggle("is-blocked", contextBlocked);
     setText(this.contextStatus, contextMessage);
     this.attachmentStatus.hidden = !this.readingAttachments && !this.pendingDrops;
     setText(this.attachmentStatus, this.readingAttachments ? "正在读取附件…" : "正在添加附件…");

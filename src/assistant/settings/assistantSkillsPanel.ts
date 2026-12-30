@@ -45,7 +45,7 @@ export class AssistantSkillsPanel {
     if (this.busy) return;
     const request = ++this.request;
     try {
-      const next = await listSkills();
+      const next = await listSkills(true);
       if (request !== this.request) return;
       this.entries = next;
       this.refreshError = "";

@@ -14,11 +14,6 @@ export interface SessionPermissionGrant {
   kind: "file" | "directory" | "bashDirectory";
   level: PermissionLevel;
 }
-export interface PermissionSnapshot {
-  revision: number;
-  grants: SessionPermissionGrant[];
-}
-
 export function sessionPermissionDescription(grant: SessionPermissionGrant): string {
   if (grant.kind === "bashDirectory") {
     return `Bash 目录及子目录 · ${grant.level === 2 ? "读写" : "只读"}`;

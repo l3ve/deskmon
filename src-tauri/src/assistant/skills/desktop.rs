@@ -59,11 +59,14 @@ pub(in crate::assistant) fn registry(app: &AppHandle) -> Result<SkillRegistry, S
 #[tauri::command]
 pub(crate) async fn assistant_list_skills(
     window: WebviewWindow,
+    include_evolution: Option<bool>,
 ) -> Result<Vec<SkillEntry>, String> {
-    if window.label() != WINDOW {
+    let include_evolution = include_evolution.unwrap_or_default();
+    if include_evolution {
+        require_window(&window, WINDOW)?;
+    } else if window.label() != WINDOW {
         require_active_conversation_window(&window)?;
     }
-    let include_evolution = window.label() == WINDOW;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         if include_evolution {
