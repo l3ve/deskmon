@@ -288,3 +288,15 @@ it("把当前标注合成到会话附件，交接失败后保留画面并允许�
   }));
   expect(invokeMock.mock.calls.filter(([command]) => command === "add_screenshot_to_conversation")).toHaveLength(2);
 });
+
+it("截图识别缺少 API Key 时打开模型服务并保留当前截图", async () => {
+  const { root, button } = await openEditor();
+  invokeMock.mockImplementation(command => command === "extract_screenshot_text"
+    ? Promise.reject({ message: "未配置模型服务 API Key", missingKey: true })
+    : Promise.resolve(undefined as never));
+  button("AI 文字提取").click();
+  await vi.waitFor(() => expect(button("配置 API Key").hidden).toBe(false));
+  button("配置 API Key").click();
+  await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("open_screenshot_model_service", { captureId: "fixture" }));
+  expect(root.querySelector(".screenshot-editor")?.hasAttribute("hidden")).toBe(false);
+});

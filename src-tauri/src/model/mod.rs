@@ -139,6 +139,7 @@ pub(crate) struct ImageRequest<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ImageRequestError {
     Request(String),
+    MissingKey(String),
     Preparation,
     Dimensions,
     Bytes,
@@ -351,7 +352,7 @@ impl Provider {
     }
 
     pub(crate) fn missing_key_message(&self) -> String {
-        format!("请先在偏好设置配置 {} API Key", self.name())
+        format!("请先配置 {} API Key", self.name())
     }
 
     pub(crate) fn save_key(&self, key: &str) -> Result<(), String> {
@@ -505,12 +506,12 @@ impl ScreenshotModel {
         let provider = self.0.provider.clone();
         let key = tauri::async_runtime::spawn_blocking(move || {
             provider
-                .key()?
-                .ok_or_else(|| provider.missing_key_message())
+                .key()
+                .map_err(ImageRequestError::Request)?
+                .ok_or_else(|| ImageRequestError::MissingKey(provider.missing_key_message()))
         })
         .await
-        .map_err(|_| ImageRequestError::Request("暂时无法读取钥匙串".into()))?
-        .map_err(ImageRequestError::Request)?;
+        .map_err(|_| ImageRequestError::Request("暂时无法读取钥匙串".into()))??;
 
         self.complete_image_json_with_key(&key, request).await
     }

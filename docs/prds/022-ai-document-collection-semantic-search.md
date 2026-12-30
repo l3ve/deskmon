@@ -3,6 +3,7 @@
 - **状态** 已实现并覆盖安装。真实问答的发布验收尚未通过，BGE 量化版继续作为候选。 [规格 Issue #50](https://github.com/l3ve/deskmon/issues/50) · [发布验收 #54](https://github.com/l3ve/deskmon/issues/54)
 - **创建日期** 2026-12-08。
 - **关联需求** 扩展 [PRD 021](021-ai-document-collection.md) 的普通资料问答。目录授权、支持格式、对话内的资料集开关、引用和逐份核对规则沿用 021。
+- **后续调整（更新于 2026-12-30，已实现）** [PRD 036](036-ai-conversation-layout-and-agent-settings.md) 将检索方式、模型状态和下载入口一起迁至「AI 对话 → Agent 设置 → 资料集」。
 
 ## 问题与目标
 

@@ -1,5 +1,6 @@
 use super::CapturedPng;
 use crate::model::{ImageRequest, ImageRequestError, PngImage, ScreenshotModel};
+use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -11,10 +12,27 @@ const SYSTEM_PROMPT: &str = concat!(
 );
 const INSTRUCTION: &str = "请提取这张截图中的文字。";
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ExtractionError {
+    MissingKey {
+        message: String,
+        #[serde(rename = "missingKey")]
+        missing_key: bool,
+    },
+    Message(String),
+}
+
+impl From<String> for ExtractionError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
 pub(super) async fn transcribe(
     model: ScreenshotModel,
     capture: &CapturedPng,
-) -> Result<String, String> {
+) -> Result<String, ExtractionError> {
     let request = ImageRequest {
         image: PngImage {
             bytes: Arc::clone(&capture.bytes),
@@ -30,7 +48,7 @@ pub(super) async fn transcribe(
         .map_err(|error| recognition_error(model.provider_name(), error))?;
     parse_transcription(&content)
         .map_err(|error| recognition_error(model.provider_name(), error))?
-        .ok_or_else(|| "未识别到文字，可重试或丢弃后重新框选".into())
+        .ok_or_else(|| "未识别到文字，可重试或丢弃后重新框选".to_owned().into())
 }
 
 fn parse_transcription(content: &str) -> Result<Option<String>, ImageRequestError> {
@@ -41,8 +59,14 @@ fn parse_transcription(content: &str) -> Result<Option<String>, ImageRequestErro
     Ok((!text.trim().is_empty()).then(|| text.to_owned()))
 }
 
-fn recognition_error(provider: &str, error: ImageRequestError) -> String {
+fn recognition_error(provider: &str, error: ImageRequestError) -> ExtractionError {
     match error {
+        ImageRequestError::MissingKey(message) => {
+            return ExtractionError::MissingKey {
+                message,
+                missing_key: true,
+            }
+        }
         ImageRequestError::Request(message) => message,
         ImageRequestError::Preparation => "无法处理截图，请重试".into(),
         ImageRequestError::Dimensions => format!("截图尺寸超过 {provider} 限制，请缩小选区后重试"),
@@ -52,6 +76,7 @@ fn recognition_error(provider: &str, error: ImageRequestError) -> String {
         ImageRequestError::Filtered => format!("{provider} 无法处理这张截图"),
         ImageRequestError::Malformed => format!("{provider} 返回了无法识别的数据"),
     }
+    .into()
 }
 
 #[cfg(test)]

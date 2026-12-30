@@ -74,7 +74,7 @@ it("通过聊天里的资料集开关切换，并使用回答中的引用打开�
 
   await vi.waitFor(() => expect(root.textContent).toContain("资料集更新中"));
   expect(receive.mock.calls.some(([command]) => command === "document_collection_status")).toBe(false);
-  const toggle = [...root.querySelectorAll("button")].find(button => button.textContent === "资料集")!;
+  const toggle = root.querySelector<HTMLButtonElement>('button[aria-label="使用资料集"]')!;
   expect(toggle.getAttribute("aria-pressed")).toBe("true");
   toggle.click();
   await vi.waitFor(() => expect(toggle.getAttribute("aria-pressed")).toBe("false"));

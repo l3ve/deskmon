@@ -2,7 +2,7 @@
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, expect, it, vi } from "vitest";
 import { AssistantSkillsPanel } from "./assistantSkillsPanel";
-import type { SkillEntry } from "../assistant/skills";
+import type { SkillEntry } from "../skills";
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -10,7 +10,7 @@ afterEach(() => {
 });
 
 it.each(["upgrade", "skip"] as const)("待判断 Skill 可查看差异并执行 %s", async action => {
-  mockWindows("settings");
+  mockWindows("assistant");
   const entry: SkillEntry = {
     id: "news", name: "每日资讯", description: "", path: "/example/news", enabled: true, unavailable: null,
     evolution: {
@@ -19,8 +19,9 @@ it.each(["upgrade", "skip"] as const)("待判断 Skill 可查看差异并执行 
     },
   };
   const update = vi.fn();
+  const second = { ...entry, id: "copy", name: "文档校对", evolution: null };
   mockIPC((command, args) => {
-    if (command === "assistant_list_skills") return [entry];
+    if (command === "assistant_list_skills") return [entry, second];
     if (command === "assistant_skill_review") {
       expect(args).toEqual({ id: "news", version: "candidate" });
       return {
@@ -31,7 +32,7 @@ it.each(["upgrade", "skip"] as const)("待判断 Skill 可查看差异并执行 
     if (command === "assistant_update_skill_version") {
       update(args);
       entry.evolution!.candidate = null;
-      return [entry];
+      return [entry, second];
     }
     return undefined;
   }, { shouldMockEvents: true });
@@ -41,6 +42,11 @@ it.each(["upgrade", "skip"] as const)("待判断 Skill 可查看差异并执行 
   await panel.start();
   const button = (text: string) => Array.from(panel.element.querySelectorAll("button")).find(item => item.textContent === text);
   await vi.waitFor(() => expect(panel.element.textContent).toContain("待判断"));
+  const otherSkill = panel.element.querySelector<HTMLButtonElement>('button[aria-label="文档校对"]');
+  expect(otherSkill).not.toBeNull();
+  otherSkill!.click();
+  expect(button("查看改动")).toBeUndefined();
+  panel.element.querySelector<HTMLButtonElement>('button[aria-label="每日资讯"]')!.click();
   button("查看改动")!.click();
   await vi.waitFor(() => expect(panel.element.textContent).toContain("缺少验证数据"));
   expect(Array.from(panel.element.querySelectorAll("pre"), element => element.textContent))

@@ -495,7 +495,7 @@ fn status_error(status: StatusCode) -> &'static str {
     match status.as_u16() {
         300..=399 => "服务返回了意外的重定向",
         400 | 422 => "未接受这次对话请求，请缩短输入后重试",
-        401 | 403 => "API Key 无效或没有访问权限，请检查偏好设置",
+        401 | 403 => "API Key 无效或没有访问权限，请检查模型服务配置",
         402 => "账户余额不足，请充值后重试",
         408 | 504 => TIMED_OUT,
         413 => "请求内容超过大小限制，请缩短输入后重试",
@@ -1217,7 +1217,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "DeepSeek API Key 无效或没有访问权限，请检查偏好设置"
+            "DeepSeek API Key 无效或没有访问权限，请检查模型服务配置"
         );
         server.join().unwrap();
     }

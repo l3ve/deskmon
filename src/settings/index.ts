@@ -1,10 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import type { ActivityLevel, PetSize } from "../pet/types";
 import { ActivityAreaPanel } from "./activityAreaPanel";
-import { AssistantSettingsPanel } from "./assistantPanel";
 import { CliSettingsPanel } from "./cliPanel";
-import { ModelServicePanel } from "./modelServicePanel";
 import { NotificationPositionPanel } from "./notificationPositionPanel";
 import { ScreenshotSettingsPanel } from "./screenshotPanel";
 import { element } from "./dom";
@@ -22,8 +19,6 @@ const activityLabels: Record<ActivityLevel, string> = {
   lively: "活泼",
 };
 
-type SettingsTab = "general" | "agent";
-type SettingsDestination = "general" | "model-service";
 
 export function mountSettings(root: HTMLElement): void {
   const app = new SettingsController(root);
@@ -32,14 +27,7 @@ export function mountSettings(root: HTMLElement): void {
 
 class SettingsController {
   private bootstrap: SettingsBootstrapPayload | null = null;
-  private readonly tabs = {
-    general: element("button", "", "通用"),
-    agent: element("button", "", "Agent"),
-  };
-  private readonly tabPanels = {
-    general: element("div", "settings-workspace settings-tab-panel"),
-    agent: element("section", "settings-content settings-tab-panel"),
-  };
+  private readonly workspace = element("div", "settings-workspace");
   private readonly sidebar = element("aside", "settings-sidebar");
   private readonly generalFields = element("div", "settings-general-fields");
   private readonly activityAreaPanel = new ActivityAreaPanel(area => void this.save({ customActivityArea: area }));
@@ -49,11 +37,6 @@ class SettingsController {
   private saveVersion = 0;
   private areaStatusVersion = 0;
   private saveQueue: Promise<PreferencesSavePayload | null> = Promise.resolve(null);
-  private readonly assistantPanel = new AssistantSettingsPanel(
-    async patch => (await this.save(patch))?.settings ?? null,
-    async () => { await this.saveQueue; },
-  );
-  private readonly modelServicePanel = new ModelServicePanel();
   private readonly cliPanel = new CliSettingsPanel(() => this.renderGeneralSettings());
   private readonly screenshotPanel = new ScreenshotSettingsPanel(
     (patch, onError) => this.save({ screenshot: patch }, onError),
@@ -66,25 +49,12 @@ class SettingsController {
 
   async start(): Promise<void> {
     this.root.className = "settings-root";
-    let destination: SettingsDestination = window.location.hash === "#settings?model-service" ? "model-service" : "general";
-    await listen<SettingsDestination>("deskmon-settings-navigate", ({ payload }) => {
-      if (!this.bootstrap) {
-        destination = payload;
-        return;
-      }
-      this.navigate(payload);
-    }).catch(() => {
-      // The initial window route can still open the credential panel.
-    });
-    void this.assistantPanel.start();
     this.bootstrap = await invoke<SettingsBootstrapPayload>("get_desktop_snapshot");
     this.buildShell();
     this.activityAreaPanel.acceptSavedArea(this.bootstrap.settings.customActivityArea);
     this.cliPanel.update(this.bootstrap.cliInstallationState);
     this.updatePanels(this.bootstrap);
     this.renderGeneralSettings();
-    this.navigate(destination);
-    if (destination === "general") void this.modelServicePanel.refresh();
     this.screenshotPanel.start();
   }
 
@@ -93,65 +63,19 @@ class SettingsController {
     const header = element("header", "settings-header");
     const titleBlock = element("div", "settings-title-block");
     titleBlock.append(element("span", "settings-app-mark"), element("h1", "", "偏好设置"));
-    const tabList = element("div", "segmented");
-    tabList.setAttribute("role", "tablist");
-    tabList.setAttribute("aria-label", "偏好设置分类");
-    for (const tab of ["general", "agent"] as const) {
-      const button = this.tabs[tab];
-      const panel = this.tabPanels[tab];
-      button.type = "button";
-      button.id = `settings-${tab}-tab`;
-      button.setAttribute("role", "tab");
-      panel.id = `settings-${tab}-panel`;
-      panel.setAttribute("role", "tabpanel");
-      panel.setAttribute("aria-labelledby", button.id);
-      panel.tabIndex = 0;
-      button.setAttribute("aria-controls", panel.id);
-      button.addEventListener("click", () => this.selectTab(tab));
-      button.addEventListener("keydown", event => {
-        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-        event.preventDefault();
-        const next = event.key === "Home" ? "general" : event.key === "End" ? "agent"
-          : tab === "general" ? "agent" : "general";
-        this.selectTab(next);
-        this.tabs[next].focus();
-      });
-      tabList.append(button);
-    }
-    header.append(titleBlock, tabList);
+    header.append(titleBlock);
 
     const content = element("div", "settings-content");
     content.append(
       this.generalFields,
       this.notificationPositionPanel.element,
       this.screenshotPanel.element,
-      this.modelServicePanel.element,
       this.cliPanel.element,
       this.activityAreaPanel.element,
     );
-    this.tabPanels.general.append(this.sidebar, content);
-    this.tabPanels.agent.append(this.assistantPanel.element);
-    shell.append(header, this.tabPanels.general, this.tabPanels.agent);
+    this.workspace.append(this.sidebar, content);
+    shell.append(header, this.workspace);
     this.root.replaceChildren(shell);
-  }
-
-  private navigate(destination: SettingsDestination): void {
-    this.selectTab("general");
-    if (destination === "model-service") {
-      this.modelServicePanel.focus();
-      void this.modelServicePanel.refresh();
-    }
-  }
-
-  private selectTab(active: SettingsTab): void {
-    for (const tab of ["general", "agent"] as const) {
-      const selected = tab === active;
-      this.tabs[tab].setAttribute("aria-selected", String(selected));
-      this.tabs[tab].classList.toggle("selected", selected);
-      this.tabs[tab].tabIndex = selected ? 0 : -1;
-      this.tabPanels[tab].hidden = !selected;
-    }
-    if (active === "general") this.activityAreaPanel.draw();
   }
 
   private renderGeneralSettings(): void {
@@ -192,7 +116,7 @@ class SettingsController {
     controls.append(fields);
 
     this.generalFields.replaceChildren(controls);
-    if (!this.tabPanels.general.hidden) this.activityAreaPanel.draw();
+    this.activityAreaPanel.draw();
   }
 
   private summaryItem(label: string, value: string): HTMLElement {
@@ -290,7 +214,6 @@ class SettingsController {
   private updatePanels(bootstrap: SettingsBootstrapPayload): void {
     this.notificationPositionPanel.update(bootstrap.settings.notificationPosition);
     this.activityAreaPanel.update(bootstrap);
-    this.assistantPanel.update(bootstrap.settings);
     this.screenshotPanel.update(
       bootstrap.settings.screenshot,
       bootstrap.screenshotDirectory,

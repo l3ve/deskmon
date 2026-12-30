@@ -1,5 +1,5 @@
 use crate::{
-    assistant, menus, notifications,
+    menus, notifications,
     pet::{self, geometry::Dimensions},
     platform,
     screenshot::{
@@ -9,7 +9,7 @@ use crate::{
     settings::{apply_preferences_patch, PreferencesState, Settings, UserPreferencesPatch},
 };
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,9 +34,11 @@ pub(crate) struct DesktopSnapshot {
 
 #[tauri::command]
 pub(crate) fn get_desktop_snapshot(
+    window: WebviewWindow,
     app: AppHandle,
     state: tauri::State<'_, PreferencesState>,
 ) -> Result<DesktopSnapshot, String> {
+    require_settings_window(&window)?;
     let mut settings = state.read(Clone::clone)?;
     let layout = pet::layout(&app, &settings.pet)?;
     settings.pet.apply_layout(&layout);
@@ -54,9 +56,16 @@ pub(crate) fn get_desktop_snapshot(
 
 #[tauri::command]
 pub(crate) async fn save_user_preferences(
+    window: WebviewWindow,
     app: AppHandle,
     preferences: UserPreferencesPatch,
 ) -> Result<PreferencesSavePayload, String> {
+    require_settings_window(&window)?;
+    if preferences.assistant_system_prompt.is_some()
+        || preferences.assistant_tool_permissions.is_some()
+    {
+        return Err("请在 AI 对话的 Agent 设置中修改此项".into());
+    }
     platform::on_main_thread(app, move |app| {
         save_user_preferences_inner(&app, preferences)
     })
@@ -68,7 +77,6 @@ fn save_user_preferences_inner(
     preferences: UserPreferencesPatch,
 ) -> Result<PreferencesSavePayload, String> {
     let state = app.state::<PreferencesState>();
-    let tool_permissions_touched = preferences.assistant_tool_permissions.is_some();
     let pet_layout_touched =
         preferences.pet_size.is_some() || preferences.custom_activity_area.is_some();
     let pet_projection_touched = pet_layout_touched || preferences.always_on_top.is_some();
@@ -105,11 +113,6 @@ fn save_user_preferences_inner(
         persist()?
     };
 
-    if tool_permissions_touched {
-        if let Err(error) = assistant::tool_permissions_changed(app) {
-            eprintln!("tool permissions saved; session revocation failed: {error}");
-        }
-    }
     if pet_projection_touched {
         if let Err(error) = pet::apply_preferences(app, &settings.pet, &layout) {
             eprintln!("preferences saved; pet projection failed: {error}");
@@ -129,9 +132,11 @@ fn save_user_preferences_inner(
 
 #[tauri::command]
 pub(crate) fn get_saved_preferences(
+    window: WebviewWindow,
     app: AppHandle,
     state: tauri::State<'_, PreferencesState>,
 ) -> Result<PreferencesSavePayload, String> {
+    require_settings_window(&window)?;
     let settings = state.read(Clone::clone)?;
     let layout = pet::layout(&app, &settings.pet)?;
     let screenshot_directory = effective_screenshot_directory(&app, &settings.screenshot)?
@@ -143,6 +148,14 @@ pub(crate) fn get_saved_preferences(
         layout,
         screenshot_directory,
     ))
+}
+
+fn require_settings_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() == crate::settings::window::WINDOW {
+        Ok(())
+    } else {
+        Err("此窗口无法调用该功能".into())
+    }
 }
 
 fn preferences_payload(

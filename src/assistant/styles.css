@@ -25,10 +25,10 @@
 .assistant-shell {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
-  gap: 12px;
+  gap: 8px;
   width: 100%;
   height: 100%;
-  padding: 16px 20px;
+  padding: 0 16px 12px;
 }
 
 .assistant-header,
@@ -41,16 +41,31 @@
   min-width: 0;
 }
 
-.assistant-header h1,
 .assistant-composer p,
 .assistant-key-prompt p {
   margin: 0;
 }
 
-.assistant-header h1 {
-  font-size: 22px;
-  font-weight: 760;
-  line-height: 1.2;
+.assistant-header {
+  min-height: 46px;
+  justify-content: flex-end;
+  border-bottom: 1px solid var(--assistant-border);
+}
+
+.assistant-toolbar {
+  flex-wrap: nowrap;
+  gap: 5px;
+}
+
+.assistant-selection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.assistant-selection-actions:has(button:not([hidden]), .assistant-memory-message-feedback:not([hidden])) {
+  padding-block: 4px;
 }
 
 .assistant-composer,
@@ -147,7 +162,7 @@
 .assistant-messages {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 16px;
 }
 
 .assistant-messages:empty,
@@ -161,16 +176,17 @@
   align-self: flex-start;
   width: fit-content;
   max-width: 92%;
-  padding: 9px 12px 11px;
-  border: 1px solid var(--assistant-border);
-  border-radius: 9px;
-  background: var(--assistant-panel);
+  padding: 3px 6px;
 }
 
 .assistant-message-user {
   align-self: flex-end;
+  padding: 9px 12px;
+  border-radius: 9px;
   background: var(--assistant-tint);
 }
+
+.assistant-message-user .assistant-message-author { display: none; }
 
 .assistant-message-author,
 .assistant-message-text {
@@ -409,9 +425,11 @@
 }
 
 .assistant-composer {
+  position: relative;
   display: grid;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 12px;
 }
 
 .assistant-composer.is-dropping {
@@ -423,6 +441,112 @@
   display: grid;
   min-width: 0;
   gap: 2px;
+}
+
+.assistant-composer-hints:not(:has(> :not([hidden]))) { display: none; }
+
+.assistant-composer-hints .assistant-actions { justify-content: flex-start; }
+
+.assistant-input-actions { justify-content: flex-start; }
+
+.assistant-context-menu { position: relative; }
+
+.assistant-context-trigger {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 6px;
+  list-style: none;
+  cursor: pointer;
+  border-radius: 6px;
+  color: var(--assistant-muted);
+}
+
+.assistant-context-trigger::-webkit-details-marker { display: none; }
+
+.assistant-context-actions {
+  position: absolute;
+  z-index: 3;
+  bottom: calc(100% + 6px);
+  right: 0;
+  width: max-content;
+  max-width: min(240px, 60vw);
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--assistant-border);
+  border-radius: 8px;
+  background: var(--assistant-panel);
+  box-shadow: 0 4px 14px #0002;
+}
+
+.assistant-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.assistant-root :is(.ghost-button, .assistant-shelf-insert).assistant-icon-button:not([hidden]) {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+}
+
+.assistant-root .assistant-icon-button:not(.assistant-primary) { background: transparent; }
+.assistant-root :is(.assistant-icon-accent, .assistant-icon-button[aria-pressed="true"]):not(.assistant-primary) { background: var(--assistant-tint); }
+.assistant-root .assistant-icon-button:focus-visible::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  z-index: 4;
+  top: calc(100% + 4px);
+  right: 0;
+  padding: 2px 6px;
+  background: var(--assistant-text);
+  color: var(--assistant-panel);
+  border-radius: 4px;
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.assistant-composer .assistant-icon-button:focus-visible::after { top: auto; bottom: calc(100% + 4px); }
+.assistant-input-actions .assistant-icon-button:focus-visible::after { right: auto; left: 0; }
+
+.assistant-reference-popup {
+  position: absolute;
+  z-index: 3;
+  bottom: calc(100% + 6px);
+  inset-inline: 6px;
+  padding: 6px;
+  border: 1px solid var(--assistant-border);
+  border-radius: 8px;
+  background: var(--assistant-panel);
+  box-shadow: 0 4px 14px #0002;
+}
+
+.assistant-reference-popup .assistant-mention-menu {
+  position: static;
+  border: 0;
+  box-shadow: none;
+}
+
+.assistant-reference-popup input {
+  width: 100%;
+  margin-bottom: 4px;
+  padding: 5px 8px;
+  color: var(--assistant-text);
+  background: var(--assistant-surface);
+  border: 1px solid var(--assistant-border);
+  border-radius: 5px;
 }
 
 .assistant-attachment-status {
@@ -452,6 +576,13 @@
   font-size: 14px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.assistant-composer .assistant-input {
+  min-height: 34px;
+  max-height: min(115px, 23vh);
+  padding: 5px 3px;
+  border-color: transparent;
 }
 
 .assistant-input[data-empty=true]::before {
@@ -743,19 +874,61 @@
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
-  padding: 4px 8px;
-  border: 1px solid var(--assistant-border);
-  border-radius: 6px;
-  background: var(--assistant-panel);
+  padding: 0;
   color: var(--assistant-muted);
   font-size: 12px;
 }
 
 .assistant-document-collection [aria-pressed="true"] {
-  background: var(--assistant-surface);
   color: var(--assistant-text);
-  font-weight: 650;
-  outline: 1px solid currentColor;
+}
+
+.assistant-drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: 85%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--assistant-border);
+  background: var(--assistant-panel);
+  color: var(--assistant-text);
+}
+
+.assistant-drawer[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.assistant-drawer::backdrop { background: #32264338; }
+
+.assistant-drawer-header {
+  display: flex;
+  min-height: 48px;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--assistant-border);
+}
+
+.assistant-drawer-title {
+  margin: 0 auto 0 0;
+  font-size: 17px;
+}
+
+.assistant-root .assistant-drawer-title:focus { outline: none; }
+.assistant-drawer-actions:empty { display: none; }
+.assistant-drawer-actions .ghost-button { display: inline-flex; align-items: center; gap: 6px; }
+.assistant-root .assistant-drawer-request { background: var(--assistant-tint); }
+
+.assistant-drawer-body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px 16px 16px;
 }
 
 .assistant-document-citations:not(:empty) {

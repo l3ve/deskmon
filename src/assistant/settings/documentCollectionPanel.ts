@@ -11,8 +11,8 @@ import {
   updateDocumentCollectionModel,
   type DocumentCollectionRetrievalMode,
   type DocumentCollectionStatus,
-} from "../documentCollectionClient";
-import { element } from "./dom";
+} from "../../documentCollectionClient";
+import { element } from "../dom";
 
 function downloadPercent(progress: { downloadedBytes: number; totalBytes: number }): number {
   return Math.floor((100 * progress.downloadedBytes) / progress.totalBytes);

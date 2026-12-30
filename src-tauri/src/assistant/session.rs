@@ -95,6 +95,7 @@ pub(crate) enum TargetKind {
     Conflict,
     Editor,
     ExpiredRequest,
+    ModelService,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

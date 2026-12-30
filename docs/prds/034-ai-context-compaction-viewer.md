@@ -6,6 +6,7 @@
 - **实施规格（新增于 2026-12-25）** [Deskmon #78](https://github.com/l3ve/deskmon/issues/78)。
 - **关联需求** [PRD 032](032-ai-context-compaction-fragments.md) 定义片段摘要、内容片段与原文位置。[PRD 033](033-ai-conversation-archive-references.md) 定义对话归档的压缩结果及其生命周期。
 - **确认的界面稿（新增于 2026-12-25）** [摘要、内容片段、对话原文三栏稿](../designs/deskmon-context-compaction-viewer-v2.png)。
+- **后续调整（更新于 2026-12-30，已实现）** [PRD 036](036-ai-conversation-layout-and-agent-settings.md) 将当前对话的「查看压缩结果」放入输入区的上下文用量入口。已结束对话仍从归档列表进入查看器。
 
 ## 用户目标
 

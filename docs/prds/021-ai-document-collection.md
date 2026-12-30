@@ -4,6 +4,7 @@
 - **创建日期** 2026-12-07。
 - **关联需求** 文件工具授权见 [PRD 013](013-ai-file-tool-permissions.md)，附件见 [PRD 015](015-ai-conversation-attachments.md)，对话上下文见 [PRD 018](018-ai-context-compaction.md)，网页搜索见 [PRD 020](020-ai-web-search.md)。
 - **后续扩展** 普通问答的本地向量召回、模型管理与扩展验收见 [PRD 022](022-ai-document-collection-semantic-search.md)。
+- **后续调整（更新于 2026-12-30，已实现）** [PRD 036](036-ai-conversation-layout-and-agent-settings.md) 将目录、默认开关和检索设置迁至「AI 对话 → Agent 设置 → 资料集」，本对话开关并入完整 AI 对话的输入区。
 
 ## 问题与目标
 

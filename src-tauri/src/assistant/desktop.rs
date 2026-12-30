@@ -9,6 +9,7 @@ use super::{
     document_collection,
     memory::desktop as memory,
     permissions::{ApprovalDecision, PermissionRequest, PermissionRequirement},
+    preferences::{EditablePreferences, PreferencesPatch},
     session::{
         ConversationTarget, DraftSelection, KeyStatus, PermissionSnapshot, Presentation, Session,
         SharedDraft, Snapshot, Submission, TargetKind,
@@ -28,11 +29,7 @@ use crate::{
         on_main_thread, show_window_in_front,
     },
     screenshot::{desktop::finish_screenshot_task, ScreenshotOperation},
-    settings::{
-        model_preferences,
-        window::{open_model_service_settings, WINDOW as SETTINGS_WINDOW},
-        PreferencesState,
-    },
+    settings::{model_preferences, PreferencesState},
 };
 use serde::Serialize;
 use std::{
@@ -597,17 +594,11 @@ pub(crate) fn tool_permissions_changed(app: &AppHandle) -> Result<(), String> {
     update(app, Session::permissions_changed)
 }
 
-fn require_permission_window(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() != WINDOW && window.label() != SETTINGS_WINDOW {
-        return Err("此窗口无法管理文件授权".into());
-    }
-    Ok(())
-}
 #[tauri::command]
 pub(crate) fn assistant_session_permissions(
     window: WebviewWindow,
 ) -> Result<PermissionSnapshot, String> {
-    require_permission_window(&window)?;
+    require_window(&window, WINDOW)?;
     with_state(window.app_handle(), |state| state.permission_snapshot())
 }
 #[tauri::command]
@@ -615,7 +606,7 @@ pub(crate) fn assistant_revoke_permissions(
     window: WebviewWindow,
     grant_id: Option<u64>,
 ) -> Result<(), String> {
-    require_permission_window(&window)?;
+    require_window(&window, WINDOW)?;
     update(window.app_handle(), |state| {
         state.revoke_permissions(grant_id)
     })
@@ -624,7 +615,7 @@ pub(crate) fn assistant_revoke_permissions(
 pub(crate) async fn assistant_choose_permission_directory(
     window: WebviewWindow,
 ) -> Result<Option<PathBuf>, String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || pick_folder(&app, "选择文件工具授权目录"))
         .await
@@ -721,11 +712,7 @@ fn update<T>(
         (result, snapshot, grants_changed)
     };
     if let Some(permissions) = grants_changed {
-        let _ = app.emit_to(
-            SETTINGS_WINDOW,
-            "deskmon-assistant-permissions",
-            permissions,
-        );
+        let _ = app.emit_to(WINDOW, "deskmon-assistant-permissions", permissions);
     }
     let _ = app.emit_to(WINDOW, STATE_EVENT, &snapshot);
     let _ = app.emit_to(pet::WINDOW, STATE_EVENT, &snapshot);
@@ -759,7 +746,7 @@ pub(crate) fn configure_trace(app: &AppHandle, enabled: bool) {
 
 #[tauri::command]
 pub(crate) fn assistant_log_status(window: WebviewWindow) -> Result<TraceStatus, String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     with_state(window.app_handle(), |state| state.trace().status())
 }
 
@@ -768,7 +755,7 @@ pub(crate) async fn assistant_set_log_enabled(
     window: WebviewWindow,
     enabled: bool,
 ) -> Result<TraceStatus, String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     let trace = with_state(&app, |state| state.trace().clone())?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -795,7 +782,7 @@ pub(crate) async fn assistant_set_log_enabled(
 
 #[tauri::command]
 pub(crate) async fn assistant_open_log_directory(window: WebviewWindow) -> Result<(), String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let trace = with_state(window.app_handle(), |state| state.trace().clone())?;
     tauri::async_runtime::spawn_blocking(move || {
         let directory = trace.prepare_directory()?;
@@ -814,7 +801,7 @@ pub(crate) async fn assistant_open_log_directory(window: WebviewWindow) -> Resul
 
 #[tauri::command]
 pub(crate) async fn assistant_key_status(window: WebviewWindow) -> Result<KeyStatus, String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         with_key_access(&app, || {
@@ -830,7 +817,7 @@ pub(crate) async fn assistant_key_status(window: WebviewWindow) -> Result<KeySta
 
 #[tauri::command]
 pub(crate) async fn assistant_save_key(window: WebviewWindow, key: String) -> Result<(), String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         with_key_access(&app, || {
@@ -845,7 +832,7 @@ pub(crate) async fn assistant_save_key(window: WebviewWindow, key: String) -> Re
 
 #[tauri::command]
 pub(crate) async fn assistant_clear_key(window: WebviewWindow) -> Result<(), String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         with_key_access(&app, || {
@@ -902,10 +889,54 @@ pub(crate) async fn assistant_snapshot(
     with_state(&app, Session::snapshot)
 }
 
+pub(crate) async fn open_model_service(app: &AppHandle) -> Result<(), String> {
+    route(
+        app,
+        Presentation::Full,
+        Reveal::Simple(Some(ConversationTarget {
+            kind: TargetKind::ModelService,
+            id: None,
+        })),
+        None,
+        None,
+    )
+    .await
+}
+
 #[tauri::command]
-pub(crate) fn assistant_open_settings(window: WebviewWindow) -> Result<(), String> {
+pub(crate) async fn assistant_open_settings(window: WebviewWindow) -> Result<(), String> {
     require_active_conversation_window(&window)?;
-    open_model_service_settings(window.app_handle().clone())
+    open_model_service(window.app_handle()).await
+}
+
+#[tauri::command]
+pub(crate) fn assistant_preferences(window: WebviewWindow) -> Result<EditablePreferences, String> {
+    require_window(&window, WINDOW)?;
+    window
+        .state::<PreferencesState>()
+        .read_assistant(EditablePreferences::from_preferences)
+}
+
+#[tauri::command]
+pub(crate) async fn assistant_save_preferences(
+    window: WebviewWindow,
+    preferences: PreferencesPatch,
+) -> Result<EditablePreferences, String> {
+    require_window(&window, WINDOW)?;
+    on_main_thread(window.app_handle().clone(), move |app| {
+        let permissions_changed = preferences.tool_permissions.is_some();
+        let saved = app.state::<PreferencesState>().update(&app, |settings| {
+            preferences.apply(&mut settings.assistant)?;
+            Ok(EditablePreferences::from_preferences(&settings.assistant))
+        })?;
+        if permissions_changed {
+            if let Err(error) = tool_permissions_changed(&app) {
+                eprintln!("tool permissions saved; session update failed: {error}");
+            }
+        }
+        Ok(saved)
+    })
+    .await?
 }
 
 #[tauri::command]

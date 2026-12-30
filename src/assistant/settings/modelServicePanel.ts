@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { element } from "./dom";
+import { element } from "../dom";
 
 interface KeyStatus {
   configured: boolean;
@@ -7,7 +7,7 @@ interface KeyStatus {
 }
 
 export class ModelServicePanel {
-  readonly element = element("section", "settings-panel settings-model-service");
+  readonly element = element("section", "settings-assistant-form settings-model-service");
   private configured: boolean | null = null;
   private busy = false;
   private providerName = "模型服务";
@@ -19,11 +19,9 @@ export class ModelServicePanel {
   private readonly clear = element("button", "ghost-button", "清除 Key");
 
   constructor() {
-    const header = element("div", "panel-header");
-    const heading = element("h2", "", "模型服务");
+    const heading = element("h3", "field-label", "模型服务");
     heading.id = "settings-model-service-heading";
     this.element.setAttribute("aria-labelledby", heading.id);
-    header.append(heading, this.status);
 
     const form = element("form", "settings-model-service-form");
     const description = element("p", "cli-tool-description", "AI 对话和截图文字识别共用此 Key。Key 保存在 macOS 钥匙串中。");
@@ -32,6 +30,7 @@ export class ModelServicePanel {
     this.keyInput.type = "password";
     this.keyInput.autocomplete = "off";
     this.keyInput.spellcheck = false;
+    this.keyInput.placeholder = "输入新的 API Key";
     this.keyInput.autocapitalize = "none";
     this.keyInput.setAttribute("aria-describedby", description.id);
     this.label.htmlFor = this.keyInput.id;
@@ -40,10 +39,14 @@ export class ModelServicePanel {
     this.save.type = "submit";
     this.clear.type = "button";
     actions.append(this.save, this.clear);
-    form.append(this.label, this.keyInput, description, actions);
+    const label = element("div", "settings-model-service-label");
+    label.append(this.label, this.status);
+    const controls = element("div", "settings-model-service-controls");
+    controls.append(this.keyInput, actions);
+    form.append(label, controls, description);
     this.feedback.setAttribute("role", "status");
     this.feedback.hidden = true;
-    this.element.append(header, form, this.feedback);
+    this.element.append(heading, form, this.feedback);
 
     this.keyInput.addEventListener("input", () => this.render());
     form.addEventListener("submit", event => {
@@ -55,7 +58,7 @@ export class ModelServicePanel {
   }
 
   focus(): void {
-    this.keyInput.scrollIntoView({ block: "center", inline: "nearest" });
+    this.keyInput.scrollIntoView({ block: "nearest", inline: "nearest" });
     this.keyInput.focus({ preventScroll: true });
   }
 

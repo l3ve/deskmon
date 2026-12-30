@@ -6,6 +6,7 @@
 - **后续需求** [PRD 026](026-ai-tool-history-references.md)定义工具历史合并、长工具消息的归档与按需回读。
 - **后续覆盖** 压缩原文完整存档后才提交摘要，后续按需回读需取得用户授权。 [PRD 028](028-ai-conversation-persistence-and-archive.md)
 - **后续覆盖** [PRD 032](032-ai-context-compaction-fragments.md) 将单份对话摘要改为按内容片段生成摘要。
+- **后续调整（更新于 2026-12-30，已实现）** [PRD 036](036-ai-conversation-layout-and-agent-settings.md) 将占用百分比并入输入区工具栏，压缩和查看结果从用量入口展开；达到发送门槛时从输入区直接显示处理操作。
 
 ## 发送门槛
 

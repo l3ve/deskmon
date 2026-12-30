@@ -8,7 +8,7 @@ use crate::{
         dialogs::{confirm_dialog, pick_folder},
         on_main_thread,
     },
-    settings::{window::WINDOW as SETTINGS_WINDOW, PreferencesState},
+    settings::PreferencesState,
 };
 use std::thread;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
@@ -91,7 +91,7 @@ fn reconfigure(
 
 #[tauri::command]
 pub(crate) fn document_collection_status(window: WebviewWindow) -> Result<Status, String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     window.state::<Runtime>().status()
 }
 
@@ -106,7 +106,7 @@ pub(crate) fn document_collection_update_model(window: WebviewWindow) -> Result<
 }
 
 fn start_model_install(window: WebviewWindow, action: ModelInstall) -> Result<(), String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     let data = app
         .path()
@@ -131,7 +131,7 @@ pub(crate) fn document_collection_chat_state(window: WebviewWindow) -> Result<Ch
 pub(crate) async fn document_collection_choose_directory(
     window: WebviewWindow,
 ) -> Result<(), String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     if !confirm_dialog(
         app.clone(),
@@ -164,7 +164,7 @@ pub(crate) async fn document_collection_choose_directory(
 pub(crate) async fn document_collection_remove_directory(
     window: WebviewWindow,
 ) -> Result<(), String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     set_root(window.app_handle().clone(), None).await
 }
 
@@ -186,7 +186,7 @@ pub(crate) async fn document_collection_set_default(
     window: WebviewWindow,
     enabled: bool,
 ) -> Result<(), String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     on_main_thread(window.app_handle().clone(), move |app| {
         app.state::<PreferencesState>()
             .update_assistant(&app, |settings| {
@@ -204,7 +204,7 @@ pub(crate) async fn document_collection_set_default(
 pub(crate) fn document_collection_retry_semantic_index(
     window: WebviewWindow,
 ) -> Result<(), String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let notifier = window.app_handle().clone();
     window.state::<Runtime>().schedule_semantic(true, move || {
         let _ = notifier.emit(STATE_EVENT, ());
@@ -216,7 +216,7 @@ pub(crate) async fn document_collection_set_retrieval_mode(
     window: WebviewWindow,
     mode: RetrievalMode,
 ) -> Result<(), String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     on_main_thread(window.app_handle().clone(), move |app| {
         app.state::<PreferencesState>()
             .update_assistant(&app, |settings| {
