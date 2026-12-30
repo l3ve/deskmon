@@ -254,7 +254,6 @@ struct PendingApproval {
 pub(super) struct Permissions {
     next_id: u64,
     next_grant_id: u64,
-    grants_revision: u64,
     pending: Option<PendingApproval>,
     grants: Vec<SessionGrant>,
     denied: HashSet<(u64, FileAccess, PathBuf)>,
@@ -397,9 +396,6 @@ impl Permissions {
     pub(super) fn grants(&self) -> Vec<SessionGrant> {
         self.grants.clone()
     }
-    pub(super) fn grants_revision(&self) -> u64 {
-        self.grants_revision
-    }
     pub(super) fn pending(&self) -> Option<PendingAuthorization> {
         self.pending.as_ref().map(|p| p.authorization.clone())
     }
@@ -417,7 +413,6 @@ impl Permissions {
     }
     pub(super) fn clear(&mut self) {
         self.grants.clear();
-        self.grants_revision += 1;
         self.invalidate();
     }
     pub(super) fn revoke(&mut self, id: Option<u64>) -> Result<(), String> {
@@ -440,7 +435,6 @@ impl Permissions {
         } else {
             self.grants.clear();
         }
-        self.grants_revision += 1;
         self.invalidate();
         Ok(())
     }
@@ -542,7 +536,6 @@ impl Permissions {
         }
         if let Some((path, kind)) = grant {
             self.save_grant(path, kind, PermissionLevel::from(access));
-            self.grants_revision += 1;
         }
         Ok(())
     }
@@ -596,7 +589,6 @@ impl Permissions {
                         PermissionLevel::from(directory.access),
                     );
                 }
-                self.grants_revision += 1;
             }
             _ => {}
         }

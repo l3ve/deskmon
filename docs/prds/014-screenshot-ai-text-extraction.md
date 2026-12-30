@@ -4,6 +4,7 @@
 - **创建日期** 2026-12-01
 - **覆盖范围** 为区域截图工具栏增加 AI 提取、提取成功后复制纯文本，以及识别期间的取消路径。框选、标注和本地 PNG 保存沿用 [PRD 008](008-screenshot-annotation-editor.md)。
 - **后续覆盖** [PRD 025 全局通知](025-global-notifications.md) 实现后，提取成功使用独立浮窗提示复制与粘贴，原文只交给剪贴板。
+- **后续调整（更新于 2026-12-30，已实现）** [PRD 036](036-ai-conversation-layout-and-agent-settings.md) 为缺少 API Key 的提示提供配置入口，直达完整 AI 对话的「Agent 设置 → 模型服务」。
 
 ## 问题陈述
 

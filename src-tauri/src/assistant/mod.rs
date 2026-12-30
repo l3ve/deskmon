@@ -18,9 +18,9 @@ mod tools;
 mod trace;
 mod turn;
 
-pub(crate) use desktop::{configure_trace, tool_permissions_changed, Assistant};
+pub(crate) use desktop::{configure_trace, Assistant};
 pub(crate) use permissions::ToolPermissionsPatch;
 
-pub(crate) use preferences::AssistantPreferences;
 #[cfg(test)]
 pub(crate) use preferences::DEFAULT_SYSTEM_PROMPT;
+pub(crate) use preferences::{AssistantPreferences, PreferencesPatch};

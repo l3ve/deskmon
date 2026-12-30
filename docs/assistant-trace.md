@@ -1,6 +1,6 @@
 # AI 对话日志
 
-在 **偏好设置 → Agent** 开启「AI 对话日志」，再发起需要排查的对话。点「打开日志目录」在 Finder 查看文件。macOS 默认位置为 `~/Library/Logs/com.sansan.deskmon/assistant/`。开关默认关闭，关闭后停止写入，已有文件可继续查看。
+在 **AI 对话 → Agent 设置** 开启「AI 对话日志」，再发起需要排查的对话。点「打开日志目录」在 Finder 查看文件。macOS 默认位置为 `~/Library/Logs/com.sansan.deskmon/assistant/`。开关默认关闭，关闭后停止写入，已有文件可继续查看。
 
 一个 `.jsonl` 文件对应一个对话。关窗再打开沿用同一个文件，新建对话后使用新文件。每行是一个完整 JSON 对象，便于从文件中间读取，或用脚本按事件类型筛选。
 

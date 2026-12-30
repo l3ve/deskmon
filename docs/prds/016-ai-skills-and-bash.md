@@ -5,6 +5,7 @@
 - **需求来源** 本次会话确认的 Skill 管理、调用及 Bash 权限需求。
 - **相关需求** [PRD 013 · AI 文件工具权限](013-ai-file-tool-permissions.md)与 [PRD 015 · AI 对话附件](015-ai-conversation-attachments.md)。功能 Skill 与 Inner Skill 的分类见 [PRD 030](030-memory-skill.md#skill-分类)。
 - **覆盖关系** 助手全局工具权限增加 3 级「完全访问」，目录规则保留 0–2 级。0–2 级的文件工具权限沿用 013，附件授权与生命周期沿用 015。
+- **后续调整（更新于 2026-12-30，已实现）** [PRD 036](036-ai-conversation-layout-and-agent-settings.md) 将 Skill 管理入口迁至 AI 对话顶部的独立「Skill 列表」。工具权限迁入同一窗口的 Agent 设置。
 
 ## 问题陈述
 

@@ -149,7 +149,7 @@ pub(crate) struct ScreenshotPreferencesPatch {
     pub(crate) shortcut: Option<Option<String>>,
 }
 
-fn nullable_patch<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(crate) fn nullable_patch<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<T>>, D::Error> {
     Option::<T>::deserialize(deserializer).map(Some)
@@ -162,12 +162,11 @@ pub(crate) fn apply_preferences_patch(
     if let Some(position) = patch.notification_position {
         updated.notification_position = position;
     }
-    if let Some(patch) = patch.assistant_tool_permissions {
-        patch.apply(&mut updated.assistant.tool_permissions)?;
+    crate::assistant::PreferencesPatch {
+        tool_permissions: patch.assistant_tool_permissions,
+        system_prompt: patch.assistant_system_prompt,
     }
-    if let Some(value) = patch.assistant_system_prompt {
-        updated.assistant.set_system_prompt(value);
-    }
+    .apply(&mut updated.assistant)?;
     if let Some(value) = patch.pet_size {
         updated.pet.pet_size = value;
     }

@@ -120,10 +120,6 @@ button {
   min-height: 0;
 }
 
-.settings-tab-panel[hidden] {
-  display: none;
-}
-
 .settings-general-fields {
   display: contents;
 }
@@ -193,30 +189,6 @@ button {
 
 .settings-controls {
   flex: 0 0 auto;
-}
-
-.settings-model-service {
-  flex: 0 0 auto;
-}
-
-.settings-model-service-form {
-  display: grid;
-  gap: 8px;
-  padding: 12px 16px;
-}
-
-.settings-model-key-input {
-  width: 100%;
-  min-height: 32px;
-  padding: 5px 8px;
-  border: 1px solid #cbd5ca;
-  border-radius: 6px;
-  color: inherit;
-  background: #f9fbf8;
-}
-
-.settings-model-service-actions {
-  justify-content: flex-end;
 }
 
 .settings-controls h2,
@@ -1245,7 +1217,6 @@ button {
   }
 
   .settings-summary-item,
-  .settings-model-key-input,
   .remember-form-input,
   .remember-form-textarea,
   .remember-text {

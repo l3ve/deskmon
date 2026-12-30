@@ -95,6 +95,7 @@ pub(crate) enum TargetKind {
     Conflict,
     Editor,
     ExpiredRequest,
+    ModelService,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -286,11 +287,6 @@ pub(crate) struct Snapshot {
     rejected_draft: Option<RejectedDraft>,
 }
 
-#[derive(Clone, Serialize)]
-pub(crate) struct PermissionSnapshot {
-    revision: u64,
-    grants: Vec<SessionGrant>,
-}
 impl Session {
     pub(super) fn new(document_collection_enabled: bool) -> Self {
         Self {
@@ -877,13 +873,6 @@ impl Session {
                     .archive_available(scope, persistence::now())
                     .unwrap_or(false)
             })
-    }
-
-    pub(super) fn permission_snapshot(&self) -> PermissionSnapshot {
-        PermissionSnapshot {
-            revision: self.permissions.grants_revision(),
-            grants: self.permissions.grants(),
-        }
     }
 
     fn trace_scope(&self) -> TraceContext {
@@ -1689,8 +1678,7 @@ impl Session {
     pub(super) fn update<T>(
         &mut self,
         action: impl FnOnce(&mut Self) -> Result<T, String>,
-    ) -> Result<(T, Snapshot, Option<PermissionSnapshot>), String> {
-        let grants_revision = self.permissions.grants_revision();
+    ) -> Result<(T, Snapshot), String> {
         let result = action(self)?;
         if !std::mem::take(&mut self.streaming_update)
             || self
@@ -1700,9 +1688,7 @@ impl Session {
             self.checkpoint();
         }
         self.revision += 1;
-        let grants = (grants_revision != self.permissions.grants_revision())
-            .then(|| self.permission_snapshot());
-        Ok((result, self.snapshot(), grants))
+        Ok((result, self.snapshot()))
     }
 
     pub(super) fn key_status(&self) -> Option<&KeyStatus> {

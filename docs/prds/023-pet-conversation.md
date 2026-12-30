@@ -6,6 +6,7 @@
 - **覆盖关系** 左键点击桌宠切换对话，替代 PRD 001 的左键无操作规则。桌宠对话可见时的统一提醒排队和倒计时结束提示按本文处理。 [PRD 001](001-tauri-mac-desktop-pet.md) · [PRD 011](011-unified-pet-dialog-notifications.md)
 - **倒计时提示** [PRD 024](024-agent-local-time-and-countdown-reminders.md) 规定在输入条旁逐条显示倒计时事项，以及过期任务的原定时间和事项。
 - **后续覆盖** [PRD 025 全局通知](025-global-notifications.md) 实现后，两处对话都收起时的待处理请求、正常到点与过期的倒计时提示改走全局浮窗。
+- **后续调整（更新于 2026-12-30，已实现）** [PRD 036](036-ai-conversation-layout-and-agent-settings.md) 更新完整 AI 对话界面。桌宠缺少 API Key 时的配置入口直达完整 AI 对话的「Agent 设置 → 模型服务」，资料集管理也迁入 Agent 设置。
 - **关联需求** 附件、Skill、个性记忆、上下文、富文本、工具授权和资料集沿用各自的现有需求。 [PRD 013](013-ai-file-tool-permissions.md) · [PRD 015](015-ai-conversation-attachments.md) · [PRD 016](016-ai-skills-and-bash.md) · [PRD 017](017-ai-assistant-memory.md) · [PRD 018](018-ai-context-compaction.md) · [PRD 019](019-ai-conversation-streaming-markdown.md) · [PRD 020](020-ai-web-search.md) · [PRD 021](021-ai-document-collection.md)
 
 ## 目标

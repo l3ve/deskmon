@@ -74,6 +74,8 @@ test("the full conversation follows a summary through its fragment to exact posi
   });
   const root = mount(backend);
   await vi.waitFor(() => expect(button(root, "查看压缩结果").hidden).toBe(false));
+  expect(button(root, "查看压缩结果").closest("details")?.open).toBe(false);
+  root.querySelector<HTMLElement>('summary[aria-label="上下文用量"]')!.click();
   button(root, "查看压缩结果").click();
   await vi.waitFor(() => expect(root.querySelector("dialog[open]")?.textContent).toContain("退款期限"));
   const dialog = root.querySelector<HTMLDialogElement>("dialog[open]")!;

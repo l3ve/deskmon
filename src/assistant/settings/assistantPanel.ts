@@ -1,13 +1,11 @@
 import "./assistantPanel.css";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import {
-  sessionPermissionDescription, type GlobalPermissionLevel, type PermissionLevel,
-  type PermissionSnapshot, type SessionPermissionGrant, type ToolPermissions,
-} from "../assistant/permissions";
-import type { AssistantPreferences, AssistantPreferencesPatch } from "../assistant/preferences";
-import { element } from "./dom";
-import { AssistantSkillsPanel } from "./assistantSkillsPanel";
+  type GlobalPermissionLevel, type PermissionLevel, type ToolPermissions,
+} from "../permissions";
+import type { AssistantPreferences, AssistantPreferencesPatch } from "../preferences";
+import { element } from "../dom";
+import { ModelServicePanel } from "./modelServicePanel";
 import { DocumentCollectionPanel } from "./documentCollectionPanel";
 
 type AssistantLogOperation = "reading" | "saving" | "opening";
@@ -19,16 +17,20 @@ interface AssistantLogStatus {
 
 export class AssistantSettingsPanel {
   private preferences: AssistantPreferences | null = null;
+  private loading = false;
+  private started = false;
+  private readonly loadStatus = element("p", "assistant-hint");
+  private saveQueue: Promise<AssistantPreferences | null> = Promise.resolve(null);
   private assistantLogStatus: AssistantLogStatus | null = null;
   private assistantLogOperation: AssistantLogOperation | null = null;
   private readonly assistantLogToggle = element("input", "");
-  private readonly assistantLogState = element("span", "cli-tool-state");
-  private readonly assistantLogFeedback = element("p", "cli-tool-feedback error");
+  private readonly assistantLogState = element("span", "assistant-setting-note");
+  private readonly assistantLogFeedback = element("p", "assistant-setting-feedback error");
   private readonly assistantLogOpen = element("button", "ghost-button", "打开日志目录");
   private assistantPromptLoaded = false;
   private assistantPromptBusy = false;
   private readonly assistantPromptInput = element("textarea", "settings-assistant-prompt-input");
-  private readonly assistantPromptFeedback = element("p", "cli-tool-feedback");
+  private readonly assistantPromptFeedback = element("p", "assistant-setting-feedback");
   private readonly assistantPromptSave = element("button", "ghost-button", "保存");
   private readonly assistantPromptReset = element("button", "ghost-button", "恢复默认");
   private readonly permissionDefault = element("select", "settings-tool-permission");
@@ -36,31 +38,51 @@ export class AssistantSettingsPanel {
   private readonly permissionDirectoryForm = element("form", "settings-permission-add");
   private readonly permissionDirectoryPath = element("input", "settings-permission-path-input");
   private readonly permissionDirectoryLevel = element("select", "settings-tool-permission");
-  private readonly permissionRevoke = element("button", "ghost-button", "撤销全部会话授权");
-  private readonly permissionFeedback = element("p", "cli-tool-feedback");
-  private readonly permissionSessionList = element("div", "settings-permission-list");
-  private permissionSnapshot: PermissionSnapshot | null = null;
+  private readonly permissionFeedback = element("p", "assistant-setting-feedback");
   private permissionBusy = false;
-  private readonly skills = new AssistantSkillsPanel();
+  private readonly modelService = new ModelServicePanel();
   private readonly documentCollection = new DocumentCollectionPanel();
   readonly element = this.buildAssistantPanel();
 
-  constructor(
-    private readonly save: (patch: AssistantPreferencesPatch) => Promise<AssistantPreferences | null>,
-    private readonly waitForSaves: () => Promise<void>,
-  ) {}
-
-  async start(): Promise<void> {
-    void this.skills.start();
-    void this.documentCollection.start();
+  open(focusModel: boolean): void {
+    if (!this.started) {
+      this.started = true;
+      void this.documentCollection.start();
+    }
+    if (!this.preferences && !this.loading) void this.load();
     void this.updateAssistantLogStatus();
-    await listen<PermissionSnapshot>("deskmon-assistant-permissions", ({ payload }) => this.acceptPermissionSnapshot(payload))
-      .catch(() => { /* Refresh on focus still recovers the current grants. */ });
-    void this.refreshPermissionSnapshot();
-    window.addEventListener("focus", () => void this.refreshPermissionSnapshot());
+    void this.modelService.refresh();
+    if (focusModel) this.modelService.focus();
   }
 
-  update(preferences: AssistantPreferences): void {
+  private async load(): Promise<void> {
+    this.loading = true;
+    this.loadStatus.hidden = false;
+    this.loadStatus.textContent = "正在读取 Agent 设置…";
+    try {
+      this.update(await invoke<AssistantPreferences>("assistant_preferences"));
+      this.loadStatus.hidden = true;
+    } catch (error) {
+      this.loadStatus.textContent = `无法读取 Agent 设置。${String(error)}`;
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  private save(patch: AssistantPreferencesPatch): Promise<AssistantPreferences | null> {
+    this.saveQueue = this.saveQueue.then(async () => {
+      try {
+        const saved = await invoke<AssistantPreferences>("assistant_save_preferences", { preferences: patch });
+        this.update(saved);
+        return saved;
+      } catch {
+        return null;
+      }
+    });
+    return this.saveQueue;
+  }
+
+  private update(preferences: AssistantPreferences): void {
     this.preferences = preferences;
     this.renderToolPermissions();
     if (!this.assistantPromptLoaded) {
@@ -71,37 +93,40 @@ export class AssistantSettingsPanel {
   }
 
   private buildAssistantPanel(): HTMLElement {
-    const panel = element("section", "settings-panel settings-assistant-panel");
-    panel.setAttribute("aria-labelledby", "settings-assistant-heading");
-    const header = element("div", "panel-header");
-    const heading = element("h2", "", "AI 对话");
-    heading.id = "settings-assistant-heading";
-    header.append(heading);
+    const panel = element("section", "settings-assistant-panel");
+    this.loadStatus.setAttribute("role", "status");
+    this.loadStatus.hidden = true;
     panel.append(
-      header,
-      this.buildAssistantPromptSettings(), this.documentCollection.element, this.skills.element,
+      this.modelService.element, this.loadStatus,
+      this.buildAssistantPromptSettings(), this.documentCollection.element,
       this.buildToolPermissionSettings(), this.buildAssistantLogSettings(),
     );
     return panel;
   }
 
   private buildAssistantPromptSettings(): HTMLElement {
-    const form = element("form", "settings-assistant-form");
-    const label = element("label", "field-label", "System Prompt");
+    const form = element("form", "settings-assistant-form settings-assistant-prompt");
+    const label = element("label", "assistant-setting-title", "System Prompt");
     label.htmlFor = "settings-assistant-prompt";
     this.assistantPromptInput.id = label.htmlFor;
     this.assistantPromptInput.rows = 6;
     this.assistantPromptInput.spellcheck = false;
-    const description = element("p", "cli-tool-description", "保存后从下一轮对话生效。");
+    this.assistantPromptInput.disabled = true;
+    this.assistantPromptSave.disabled = true;
+    this.assistantPromptReset.disabled = true;
+    const description = element("p", "assistant-setting-note", "保存后从下一轮对话生效。");
     description.id = "settings-assistant-prompt-description";
     this.assistantPromptInput.setAttribute("aria-describedby", description.id);
-    const actions = element("div", "screenshot-directory-actions settings-assistant-actions");
+    const actions = element("div", "assistant-setting-actions");
     this.assistantPromptSave.type = "submit";
+    this.assistantPromptSave.classList.add("assistant-primary");
     this.assistantPromptReset.type = "button";
     actions.append(this.assistantPromptReset, this.assistantPromptSave);
     this.assistantPromptFeedback.setAttribute("role", "status");
     this.assistantPromptFeedback.hidden = true;
-    form.append(label, this.assistantPromptInput, description, actions, this.assistantPromptFeedback);
+    const footer = element("div", "assistant-setting-line");
+    footer.append(description, actions);
+    form.append(label, this.assistantPromptInput, footer, this.assistantPromptFeedback);
     this.assistantPromptInput.addEventListener("input", () => {
       this.assistantPromptFeedback.hidden = true;
       this.renderAssistantPromptState();
@@ -123,11 +148,11 @@ export class AssistantSettingsPanel {
   }
 
   private buildToolPermissionSettings(): HTMLElement {
-    const section = element("section", "settings-assistant-form");
-    section.append(element("h3", "field-label", "工具权限"),
-      element("p", "cli-tool-description", "0–2 级按目录规则授权文件工具，Bash 可按次授权。3 级允许文件工具和 Bash 直接执行，Bash 可联网并使用当前系统账户的权限。"));
+    const section = element("section", "settings-assistant-form assistant-setting-columns");
+    const content = element("div", "assistant-setting-content");
+    section.append(element("h3", "assistant-setting-title", "工具权限"), content);
     const row = element("div", "settings-tool-permission-row");
-    const label = element("label", "field-label", "全局默认等级");
+    const label = element("label", "", "全局默认等级");
     this.permissionDefault.id = "permission-default-level";
     label.htmlFor = this.permissionDefault.id;
     this.fillPermissionLevels(this.permissionDefault);
@@ -135,11 +160,14 @@ export class AssistantSettingsPanel {
     fullAccess.value = "3";
     this.permissionDefault.append(fullAccess);
     this.permissionDefault.addEventListener("change", () => {
-      this.save({ assistantToolPermissions: { defaultLevel: Number(this.permissionDefault.value) as GlobalPermissionLevel } });
+      const defaultLevel = Number(this.permissionDefault.value) as GlobalPermissionLevel;
+      void this.savePermissions({ defaultLevel });
     });
     row.append(label, this.permissionDefault);
-    section.append(row, element("h4", "field-label", "目录规则"),
-      element("p", "cli-tool-description", "包含子目录，子目录规则优先于父目录。使用规范化后的真实路径匹配。"), this.permissionDirectories);
+    content.append(row, element("p", "assistant-setting-note",
+      "0–2 级按目录规则授权文件工具，Bash 可按次授权。3 级允许文件工具和 Bash 直接执行，Bash 可联网并使用当前系统账户的权限。"),
+      element("h4", "assistant-setting-subheading", "目录规则"),
+      element("p", "assistant-setting-note", "包含子目录，子目录规则优先于父目录。使用规范化后的真实路径匹配。"), this.permissionDirectories);
     const form = this.permissionDirectoryForm;
     this.permissionDirectoryPath.placeholder = "绝对目录路径或 ~/ 路径";
     this.permissionDirectoryPath.setAttribute("aria-label", "授权目录路径");
@@ -166,12 +194,11 @@ export class AssistantSettingsPanel {
       const level = Number(this.permissionDirectoryLevel.value) as PermissionLevel;
       void this.changePermissionDirectories(rules => [...rules, { path, level }], path);
     });
-    this.permissionRevoke.type = "button";
-    this.permissionRevoke.addEventListener("click", () => void this.revokePermission());
     this.permissionFeedback.setAttribute("role", "status");
-    section.append(form, element("h4", "field-label", "本会话授权"),
-      element("p", "cli-tool-description", "匹配的会话规则会覆盖持久设置，包括以较低等级覆盖。修改设置保留会话授权；新建对话或退出后清除。保存权限或撤销授权会停止当前回复。"),
-      this.permissionSessionList, this.permissionRevoke, this.permissionFeedback);
+    content.append(form, this.permissionFeedback);
+    this.permissionDefault.disabled = true;
+    form.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>("input, select, button")
+      .forEach(control => { control.disabled = true; });
     return section;
   }
 
@@ -180,7 +207,7 @@ export class AssistantSettingsPanel {
     this.permissionBusy = true;
     this.renderToolPermissions();
     try {
-      await this.waitForSaves();
+      await this.saveQueue;
       if (!this.preferences) return;
       const directories = change(this.preferences.assistantToolPermissions.directories);
       const saved = await this.save({ assistantToolPermissions: { directories } });
@@ -195,15 +222,15 @@ export class AssistantSettingsPanel {
   }
 
   private renderToolPermissions(): void {
-    if (!this.preferences) return;
-    const rules = this.preferences.assistantToolPermissions;
-    this.permissionDefault.value = String(rules.defaultLevel);
-    this.permissionDefault.disabled = this.permissionBusy;
+    const rules = this.preferences?.assistantToolPermissions;
+    this.permissionDefault.value = String(rules?.defaultLevel ?? 0);
+    this.permissionDefault.disabled = this.permissionBusy || !rules;
     this.permissionDirectoryForm.querySelectorAll("input, select, button").forEach(control => {
-      (control as HTMLInputElement | HTMLSelectElement | HTMLButtonElement).disabled = this.permissionBusy;
+      (control as HTMLInputElement | HTMLSelectElement | HTMLButtonElement).disabled = this.permissionBusy || !rules;
     });
     this.permissionDirectories.replaceChildren();
-    if (!rules.directories.length) this.permissionDirectories.append(element("p", "cli-tool-description", "未配置目录规则，使用全局默认等级。"));
+    if (!rules) return;
+    if (!rules.directories.length) this.permissionDirectories.append(element("p", "assistant-setting-note", "未配置目录规则，使用全局默认等级。"));
     for (const rule of rules.directories) {
       const row = element("div", "settings-permission-rule");
       const path = element("span", "settings-permission-path", rule.path);
@@ -223,53 +250,23 @@ export class AssistantSettingsPanel {
       row.append(path, level, remove);
       this.permissionDirectories.append(row);
     }
-    this.renderSessionPermissions();
   }
 
-  private acceptPermissionSnapshot(snapshot: PermissionSnapshot): void {
-    if (this.permissionSnapshot && snapshot.revision <= this.permissionSnapshot.revision) return;
-    this.permissionSnapshot = snapshot;
-    this.renderSessionPermissions();
-  }
-
-  private async refreshPermissionSnapshot(): Promise<void> {
-    try { this.acceptPermissionSnapshot(await invoke<PermissionSnapshot>("assistant_session_permissions")); }
-    catch (error) { this.permissionFeedback.textContent = String(error); }
-  }
-
-  private renderSessionPermissions(): void {
-    const grants = this.permissionSnapshot?.grants ?? [];
-    this.permissionSessionList.replaceChildren();
-    if (!grants.length) this.permissionSessionList.append(element("p", "cli-tool-description", "暂无会话授权。"));
-    for (const grant of grants) {
-      const row = element("div", "settings-permission-rule");
-      row.append(element("span", "settings-permission-path", grant.path),
-        element("span", "cli-tool-description", sessionPermissionDescription(grant)));
-      const remove = element("button", "ghost-button", "撤销");
-      remove.type = "button";
-      remove.disabled = this.permissionBusy;
-      remove.addEventListener("click", () => void this.revokePermission(grant));
-      row.append(remove);
-      this.permissionSessionList.append(row);
-    }
-    this.permissionRevoke.disabled = !grants.length || this.permissionBusy;
-  }
-
-  private async revokePermission(grant?: SessionPermissionGrant): Promise<void> {
+  private async savePermissions(patch: Partial<ToolPermissions>): Promise<void> {
     if (this.permissionBusy) return;
     this.permissionBusy = true;
     this.renderToolPermissions();
     try {
-      await this.waitForSaves();
-      await invoke("assistant_revoke_permissions", { grantId: grant?.id ?? null });
-      await this.refreshPermissionSnapshot();
-      this.permissionFeedback.textContent = grant ? "该会话授权已撤销，重新按其余规则判断。" : "全部会话授权已撤销。";
-    } catch (error) { this.permissionFeedback.textContent = String(error); }
-    finally { this.permissionBusy = false; this.renderToolPermissions(); }
+      const saved = await this.save({ assistantToolPermissions: patch });
+      this.permissionFeedback.textContent = saved ? "工具权限已保存。" : "工具权限保存失败，请重试。";
+    } finally {
+      this.permissionBusy = false;
+      this.renderToolPermissions();
+    }
   }
 
   private renderAssistantPromptState(): void {
-    this.assistantPromptInput.disabled = this.assistantPromptBusy;
+    this.assistantPromptInput.disabled = !this.preferences || this.assistantPromptBusy;
     this.assistantPromptSave.disabled = !this.preferences || this.assistantPromptBusy ||
       this.assistantPromptInput.value === this.preferences.assistantSystemPrompt;
     this.assistantPromptReset.disabled = !this.preferences || this.assistantPromptBusy;
@@ -294,29 +291,26 @@ export class AssistantSettingsPanel {
   }
 
   private buildAssistantLogSettings(): HTMLElement {
-    const section = element("div", "settings-assistant-log");
+    const section = element("section", "settings-assistant-form");
     const row = element("div", "settings-assistant-log-row");
-    const copy = element("div", "cli-tool-copy");
-    const label = element("label", "field-label", "AI 对话日志");
-    const description = element("p", "cli-tool-description", "开启后会在本机保存对话内容、模型请求和流式回复。");
+    const copy = element("div", "assistant-setting-content");
+    const label = element("label", "assistant-setting-title", "AI 对话日志");
+    const description = element("p", "assistant-setting-note", "开启后会在本机保存对话内容、模型请求和流式回复。");
     label.htmlFor = "settings-assistant-log-toggle";
     description.id = "settings-assistant-log-description";
     copy.append(label, description);
 
     const controls = element("div", "settings-assistant-log-controls");
-    const switchEl = element("span", "switch");
-    const track = element("span", "switch-track");
-    track.setAttribute("aria-hidden", "true");
     this.assistantLogToggle.id = label.htmlFor;
     this.assistantLogToggle.type = "checkbox";
+    this.assistantLogToggle.className = "assistant-toggle";
     this.assistantLogToggle.setAttribute("role", "switch");
     this.assistantLogToggle.setAttribute("aria-describedby", description.id);
-    switchEl.append(this.assistantLogToggle, track);
     this.assistantLogState.setAttribute("role", "status");
-    controls.append(this.assistantLogState, switchEl);
+    controls.append(this.assistantLogState, this.assistantLogToggle);
     row.append(copy, controls);
 
-    const actions = element("div", "screenshot-directory-actions settings-assistant-actions");
+    const actions = element("div", "assistant-setting-actions assistant-setting-actions-end");
     this.assistantLogOpen.type = "button";
     actions.append(this.assistantLogOpen);
     this.assistantLogFeedback.setAttribute("role", "status");

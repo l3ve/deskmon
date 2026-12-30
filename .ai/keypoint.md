@@ -12,7 +12,7 @@
 - `src/pet/reminderPresentation/dialog.ts`: 会话内部 DOM Adapter，负责最终正文高度测量、呈现、交互事件和实时悬停状态。
 - `src/pet/reminderPresentation/frame.ts`: 会话内部动态像素 SVG 外框、尖角和叠卡几何。
 - `src/pet/reminderPresentation/layout.ts`: 会话内部布局 Implementation，保持桌宠锚点并按右、左、下选择位置。
-- `src/settings/`: 设置窗口入口编排面板和保存队列，独立面板负责助手、截图、CLI 和活动区域交互。
+- `src/settings/`: 应用偏好设置窗口编排桌宠、截图、CLI 和活动区域面板，Agent 专属面板在 `src/assistant/settings/`。
 - `src/pet/slime.ts`: 默认史莱姆 sprite sheet 加载、逐帧裁剪、锚点归一化和代码绘制兜底。
 - `src/assets/slime/*.png`: 默认史莱姆 7 个状态的 sprite sheet 素材。
 - `src-tauri/src/lib.rs`: Tauri 启动、状态注册、事件与命令注册。
@@ -74,7 +74,7 @@
 - `docs/prds/029-ai-assistant-memory-writing.md`：个性记忆的独立词条、跨轮证据、新增、修改、合并与冲突规则，以及已验证的提取和复核 Prompt。
 - `src-tauri/src/assistant/memory/writing/`：自动写入的提取与复核 Prompt、提案结构和证据准入。
 - `src-tauri/src/assistant/memory/writing/end_to_end_tests.rs`：用合成对话及临时记忆库跑真实模型提案、复核和落盘验收。用例与报告通过环境变量指定，诊断区分模型或复核错误与写入预期偏差。
-- `docs/designs/agent-preferences.md`: Agent 标签页、共用模型服务和个性记忆入口的设计决策。
+- `docs/prds/036-ai-conversation-layout-and-agent-settings.md`: 完整 AI 对话与 Agent 设置迁移的验收规格（Issue #81），最终 UI 图在 `docs/designs/ai-conversation/`，历史决策在 `docs/designs/agent-preferences.md`。
 - `docs/prds/018-ai-context-compaction.md`：对话上下文预算、手动压缩、超限恢复和诊断日志的规格。
 - `docs/prds/019-ai-conversation-streaming-markdown.md`：AI 对话回答正文的流式 Markdown 格式、工具调用边界、验收场景和内嵌图表需求。
 - `docs/prds/020-ai-web-search.md`：AI 对话网页搜索的工具执行、逐次联网审批、结果展示和验收规格。
@@ -104,7 +104,10 @@
 
 - `src-tauri/src` 中有子模块的模块使用目录内的 `mod.rs` 作为入口，单文件模块使用同名 `.rs` 文件。
 - 各功能模块定义自己的配置类型、默认值和校验，`settings/` 负责组装、持久化和迁移。设置文件继续使用原有字段，功能模块经对应的偏好接口读写。
-- 偏好设置默认打开「通用」；Agent 专属配置集中在「Agent」标签页。对话和截图文字识别共用的 API Key 归入「通用 → 模型服务」，AI 对话缺 Key 时直接聚焦该输入框。
+- Agent 设置和 Skill 列表通过完整 AI 对话的独立 85% 宽右侧抽屉打开。模型服务在设置首组，完整对话、桌宠和截图共用模型服务导航目标。只有完整 AI 对话窗口可操作 Agent 持久设置、模型凭据、Skill 和资料集管理，桌宠和截图入口只负责打开目标。
+- 完整对话的资料集开关使用工具栏图标按钮。`assistant-shelf-insert` 属于附件标签并自带 `::before` 文件标记。Agent 设置与 Skill 列表的颜色和排版由抽屉样式定义，设置分组和 Skill 条目使用各自的控件样式。
+- 完整对话在 macOS 隐藏原生标题栏文字并保留窗口按钮。Agent 设置和 Skill 列表共用抽屉阴影，发送按钮的主色样式覆盖通用按钮的禁用悬停底色。
+- 完整对话发送成功后定位消息和回复状态，首段渲染后按需露出回复开头。等待期间手动滚动会取消补滚，后续流式更新保留阅读位置。回复引用和待处理请求仍可定位到对应内容。
 - Deskmon 整体使用 MIT License 发布；Node 与 Rust 包元数据统一使用 SPDX 标识 `MIT`。
 - 左键单击桌宠切换桌宠对话，拖动仍移动桌宠，右键打开原生菜单。
 - 鼠标悬停在宠物上时，自主移动暂停，但动画和计时器继续。

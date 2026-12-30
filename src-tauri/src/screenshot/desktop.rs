@@ -1,4 +1,5 @@
 use super::{
+    recognition::ExtractionError,
     shortcut::{self, ScreenshotShortcutStatus},
     ScreenshotCoordinator,
 };
@@ -70,12 +71,16 @@ pub(crate) fn handle_window_event(window: &Window, event: &WindowEvent) {
         }
     }
 
-    if !window.label().starts_with(SCREENSHOT_WINDOW_PREFIX)
-        || !matches!(
-            event,
-            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
-        )
-    {
+    if !window.label().starts_with(SCREENSHOT_WINDOW_PREFIX) {
+        return;
+    }
+    if matches!(event, WindowEvent::Focused(true)) {
+        let _ = window.set_always_on_top(true);
+    }
+    if !matches!(
+        event,
+        WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+    ) {
         return;
     }
 
@@ -403,16 +408,16 @@ pub(crate) async fn extract_screenshot_text(
     window: WebviewWindow,
     state: tauri::State<'_, ScreenshotDesktop>,
     capture_id: String,
-) -> Result<(), String> {
+) -> Result<(), ExtractionError> {
     let app = window.app_handle().clone();
     let coordinator = state.screenshot.clone();
     let recognition = coordinator.begin_operation(window.label(), &capture_id)?;
     if app.get_webview_window(window.label()).is_none() {
-        return Err("截图选区已失效".into());
+        return Err("截图选区已失效".to_owned().into());
     }
     let text = tokio::select! {
         biased;
-        _ = recognition.cancellation().cancelled() => return Err("已取消文字提取".into()),
+        _ = recognition.cancellation().cancelled() => return Err("已取消文字提取".to_owned().into()),
         result = async {
             let model = model_preferences(&app)?.screenshot_model()?;
             super::recognition::transcribe(model, &recognition.capture).await
@@ -436,7 +441,27 @@ pub(crate) async fn extract_screenshot_text(
         result
     })
     .await
-    .map_err(|_| "无法写入系统剪贴板，请重试")?
+    .map_err(|_| "无法写入系统剪贴板，请重试".to_owned())?
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub(crate) async fn open_screenshot_model_service(
+    window: WebviewWindow,
+    state: tauri::State<'_, ScreenshotDesktop>,
+    capture_id: String,
+) -> Result<(), String> {
+    state
+        .screenshot
+        .validate_capture(window.label(), &capture_id)?;
+    window
+        .set_always_on_top(false)
+        .map_err(|error| error.to_string())?;
+    let result = assistant::desktop::open_model_service(window.app_handle()).await;
+    if result.is_err() {
+        let _ = window.set_always_on_top(true);
+    }
+    result
 }
 
 #[cfg(target_os = "macos")]

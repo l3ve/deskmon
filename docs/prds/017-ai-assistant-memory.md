@@ -3,6 +3,7 @@
 - **状态** 首版已实现并覆盖安装。自动化测试、模拟界面和新版启动已验证，真实模型及原生交互端到端待验收。
 - **创建日期** 2026-12-03
 - **新版覆盖** [PRD 029 · 个性记忆的定义与写入](029-ai-assistant-memory-writing.md)定义现行的自动写入和四类正文管理。本文保留首版的作用域、主题、手动总结和整理设计。
+- **后续调整（更新于 2026-12-30，已实现）** [PRD 036](036-ai-conversation-layout-and-agent-settings.md) 将自定义 System Prompt 入口迁入完整 AI 对话的 Agent 设置，个性记忆从对话工具栏图标打开。
 - **追踪** [个性记忆首版 #28](https://github.com/l3ve/deskmon/issues/28) · [整理记忆 #35](https://github.com/l3ve/deskmon/issues/35)。
 - **相关需求** [PRD 012 · Deskmon 记忆链](012-memory-chain.md)、[PRD 013 · AI 文件工具权限](013-ai-file-tool-permissions.md)、[PRD 015 · AI 对话附件](015-ai-conversation-attachments.md)、[PRD 016 · AI 对话 Skill 与 Bash 工具](016-ai-skills-and-bash.md)。
 

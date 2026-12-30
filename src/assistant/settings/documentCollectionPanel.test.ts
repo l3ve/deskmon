@@ -2,7 +2,7 @@
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, expect, it, vi } from "vitest";
-import { DOCUMENT_COLLECTION_CHANGED, type DocumentCollectionRetrievalMode } from "../documentCollectionClient";
+import { DOCUMENT_COLLECTION_CHANGED, type DocumentCollectionRetrievalMode } from "../../documentCollectionClient";
 import { DocumentCollectionPanel } from "./documentCollectionPanel";
 
 afterEach(() => {
@@ -11,7 +11,7 @@ afterEach(() => {
 });
 
 it("资料集状态加载恢复后能查看文件和目录的处理结果", async () => {
-  mockWindows("settings");
+  mockWindows("assistant");
   let failing = true;
   const status = {
     revision: 1,
@@ -58,7 +58,7 @@ it("资料集状态加载恢复后能查看文件和目录的处理结果", asyn
 });
 
 it("只有主动点击才下载模型，后台失败可重试且关键词状态持续可见", async () => {
-  mockWindows("settings");
+  mockWindows("assistant");
   let model: unknown = { kind: "missing", totalBytes: 24_449_967 };
   let downloads = 0;
   mockIPC(command => {
@@ -109,7 +109,7 @@ it("只有主动点击才下载模型，后台失败可重试且关键词状态�
 });
 
 it("检索三档独立于对话默认启用，仅向量需要就绪的索引", async () => {
-  mockWindows("settings");
+  mockWindows("assistant");
   let mode: DocumentCollectionRetrievalMode = "hybrid";
   let retries = 0;
   let index: unknown = { kind: "building", completed: 1, total: 2 };
@@ -183,7 +183,7 @@ it("检索三档独立于对话默认启用，仅向量需要就绪的索引", a
 });
 
 it("显示当前模型和可用新版本，更新失败后可主动重试", async () => {
-  mockWindows("settings");
+  mockWindows("assistant");
   let update: unknown = { kind: "available", version: "bge/v2", label: "新版 BGE" };
   let updates = 0;
   mockIPC(command => {

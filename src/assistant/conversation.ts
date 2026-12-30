@@ -14,7 +14,7 @@ export const PRESENTATION_RESUME_EVENT = "deskmon-assistant-presentation-resume"
 
 export type ConversationPresentation = "closed" | "pet" | "full";
 export interface ConversationTarget {
-  kind: "reply" | "citations" | "approval" | "conflict" | "editor" | "expiredRequest";
+  kind: "reply" | "citations" | "approval" | "conflict" | "editor" | "expiredRequest" | "modelService";
   id?: number | null;
 }
 

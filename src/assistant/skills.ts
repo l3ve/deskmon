@@ -36,6 +36,6 @@ export interface SkillReview {
 
 export const SKILLS_CHANGED_EVENT = "deskmon-assistant-skills";
 
-export function listSkills(): Promise<SkillEntry[]> {
-  return invoke<SkillEntry[]>("assistant_list_skills");
+export function listSkills(includeEvolution = false): Promise<SkillEntry[]> {
+  return invoke<SkillEntry[]>("assistant_list_skills", { includeEvolution });
 }

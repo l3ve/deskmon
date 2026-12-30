@@ -5,7 +5,7 @@ use super::{
 use crate::{
     assistant::desktop::{require_active_conversation_window, require_window, WINDOW},
     platform::dialogs::pick_folder,
-    settings::{window::WINDOW as SETTINGS_WINDOW, PreferencesState},
+    settings::PreferencesState,
 };
 use std::{path::Path, process::Command};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
@@ -59,14 +59,17 @@ pub(in crate::assistant) fn registry(app: &AppHandle) -> Result<SkillRegistry, S
 #[tauri::command]
 pub(crate) async fn assistant_list_skills(
     window: WebviewWindow,
+    include_evolution: Option<bool>,
 ) -> Result<Vec<SkillEntry>, String> {
-    if !matches!(window.label(), SETTINGS_WINDOW | WINDOW) {
+    let include_evolution = include_evolution.unwrap_or_default();
+    if include_evolution {
+        require_window(&window, WINDOW)?;
+    } else if window.label() != WINDOW {
         require_active_conversation_window(&window)?;
     }
-    let settings = window.label() == SETTINGS_WINDOW;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if settings {
+        if include_evolution {
             list(&app)
         } else {
             Ok(registry(&app)?.list())
@@ -80,7 +83,7 @@ pub(crate) async fn assistant_list_skills(
 pub(crate) async fn assistant_import_skill(
     window: WebviewWindow,
 ) -> Result<Vec<SkillEntry>, String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let Some(path) = pick_folder(&app, "选择包含 SKILL.md 的文件夹")? else {
@@ -102,7 +105,7 @@ pub(crate) async fn assistant_skill_review(
     id: String,
     version: String,
 ) -> Result<ReviewDetails, String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         registry(&app)?.find(&id)?;
@@ -118,7 +121,7 @@ pub(crate) async fn assistant_update_skill_version(
     id: String,
     action: Action,
 ) -> Result<Vec<SkillEntry>, String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let registry = registry(&app)?;
@@ -137,7 +140,7 @@ pub(crate) async fn assistant_set_skill_enabled(
     id: String,
     enabled: bool,
 ) -> Result<Vec<SkillEntry>, String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         update(&app, |skills| skills.set_enabled(&id, enabled))
@@ -151,7 +154,7 @@ pub(crate) async fn assistant_remove_skill(
     window: WebviewWindow,
     id: String,
 ) -> Result<Vec<SkillEntry>, String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let result = update(&app, |skills| skills.remove(&id))?;
@@ -169,7 +172,7 @@ pub(crate) async fn assistant_open_skill_folder(
     window: WebviewWindow,
     id: String,
 ) -> Result<(), String> {
-    require_window(&window, SETTINGS_WINDOW)?;
+    require_window(&window, WINDOW)?;
     let entries = registry(window.app_handle())?;
     tauri::async_runtime::spawn_blocking(move || {
         let path = &entries.find(&id)?.path;

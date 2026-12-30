@@ -56,6 +56,7 @@ interface ScreenshotSaveError {
 
 interface FeedbackState extends ScreenshotSaveError {
   repaired: boolean;
+  missingKey?: boolean;
 }
 
 interface TextDraft {
@@ -244,8 +245,16 @@ export const mountScreenshot = (root: HTMLElement) => {
   const restoreDesktopButton = document.createElement("button");
   restoreDesktopButton.type = "button";
   restoreDesktopButton.textContent = "恢复桌面";
+  const configureKeyButton = document.createElement("button");
+  configureKeyButton.type = "button";
+  configureKeyButton.textContent = "配置 API Key";
+  configureKeyButton.setAttribute("aria-label", "配置 API Key");
+  const keyActions = createDiv("screenshot-save-feedback-actions");
+  keyActions.hidden = true;
+  configureKeyButton.hidden = true;
+  keyActions.append(configureKeyButton);
   feedbackActions.append(chooseDirectoryButton, restoreDesktopButton);
-  feedback.append(feedbackMessage, feedbackActions);
+  feedback.append(feedbackMessage, feedbackActions, keyActions);
   toolbarStack.append(toolbar, feedback);
   overlay.append(fullMask, selectionFrame, editingMask, editor, toolbarStack, deleteAnnotationButton);
   root.replaceChildren(overlay);
@@ -418,6 +427,8 @@ export const mountScreenshot = (root: HTMLElement) => {
     addLabel.textContent = addingToConversation ? "添加中…" : "添加到对话";
 
     feedback.hidden = !feedbackState;
+    configureKeyButton.hidden = !feedbackState?.missingKey;
+    keyActions.hidden = configureKeyButton.hidden;
     if (feedbackState) {
       feedback.classList.toggle("is-repaired", feedbackState.repaired);
       feedbackMessage.textContent = feedbackState.message;
@@ -794,15 +805,27 @@ export const mountScreenshot = (root: HTMLElement) => {
     try {
       await invoke("extract_screenshot_text", { captureId: capture.captureId });
     } catch (error) {
-      const message =
-        typeof error === "string" && error
-          ? error
-          : "AI 文字提取失败，请重试";
-      feedbackState = { message, directoryUnavailable: false, repaired: false };
+      const missing = error && typeof error === "object" && "missingKey" in error && error.missingKey === true
+        && "message" in error && typeof error.message === "string" ? error.message : null;
+      const message = missing ?? (typeof error === "string" && error ? error : "AI 文字提取失败，请重试");
+      feedbackState = { message, directoryUnavailable: false, repaired: false, missingKey: missing !== null };
       extracting = false;
       render();
     }
   };
+
+  configureKeyButton.addEventListener("click", async () => {
+    if (!capture || !feedbackState?.missingKey || configureKeyButton.disabled) return;
+    configureKeyButton.disabled = true;
+    try {
+      await invoke("open_screenshot_model_service", { captureId: capture.captureId });
+    } catch (error) {
+      if (feedbackState?.missingKey) feedbackState = { ...feedbackState, message: String(error) };
+      render();
+    } finally {
+      configureKeyButton.disabled = false;
+    }
+  });
 
   const repairDirectory = async (action: "choose" | "desktop") => {
     if (repairingDirectory || isBusy()) {
