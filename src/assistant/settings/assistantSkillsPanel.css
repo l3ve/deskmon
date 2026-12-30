@@ -1,123 +1,204 @@
-.settings-skill-header {
+.settings-skills {
+  min-height: 100%;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px 12px;
-  overflow-wrap: anywhere;
-}
-
-.settings-skill-header h3 {
-  margin: 0;
-}
-
-.settings-skill-row .screenshot-directory-actions button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+  flex-direction: column;
 }
 
 .settings-skill-workspace {
+  flex: 1;
   display: grid;
   grid-template-columns: minmax(118px, 30%) minmax(0, 1fr);
-  min-height: 0;
 }
 
 .settings-skill-list {
   display: grid;
   align-content: start;
-  gap: 4px;
+  gap: 5px;
   margin: 0;
-  padding: 8px 8px 8px 0;
+  padding: 11px 9px;
   list-style: none;
-  border-right: 1px solid var(--assistant-border);
+  border-right: 1px solid var(--assistant-drawer-rule);
 }
 
-.settings-skill-list:empty {
-  display: none;
-}
-
-.assistant-root .settings-skill-choice {
+.settings-skill-choice {
   display: flex;
   align-items: center;
   width: 100%;
-  gap: 8px;
-  border-color: transparent;
+  min-width: 0;
+  gap: 12px;
+  padding: 8px 11px;
+  border: 0;
+  border-radius: 8px;
+  color: inherit;
+  background: transparent;
   text-align: start;
-  white-space: normal;
+  font: inherit;
   overflow-wrap: anywhere;
+  cursor: pointer;
 }
 
-.assistant-root .settings-skill-choice[aria-pressed="true"] { background: var(--assistant-tint); }
-.settings-skill-choice svg { flex-shrink: 0; }
-.settings-skill-choice small { display: block; color: var(--assistant-muted); }
+.settings-skill-choice:hover:not(:disabled) { background: var(--assistant-tint); }
+.settings-skill-choice[aria-pressed="true"] { background: var(--assistant-drawer-selection); }
+.settings-skill-choice:focus-visible { outline-offset: -2px; }
+.settings-skill-choice:disabled { cursor: default; opacity: .65; }
+.settings-skill-choice svg { flex-shrink: 0; color: var(--assistant-accent); }
+.settings-skill-choice strong { font-size: 14px; font-weight: 670; }
+.settings-skill-choice small { display: block; color: var(--assistant-muted); font-size: 12px; }
+.settings-skill-choice .is-pending { color: var(--assistant-drawer-warning); }
 
-.settings-skill-detail { min-width: 0; padding-inline-start: 12px; }
+.settings-skill-detail {
+  min-width: 0;
+  padding: 15px clamp(12px, 2vw, 19px) 18px;
+}
 
 .settings-skill-row {
-  display: grid;
-  gap: 6px;
-  padding: 9px 0;
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.settings-skill-row > label.settings-skill-header {
-  padding-block: 5px;
-  border-top: 1px solid var(--assistant-border);
+.settings-skill-detail-header,
+.settings-skill-detail-actions,
+.settings-skill-header,
+.settings-skill-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
 }
 
-.settings-skill-review {
-  border-radius: 8px;
-  padding: 8px;
-  background: var(--assistant-tint);
-}
+.settings-skill-detail-header { align-items: flex-start; }
+.settings-skill-detail-actions { flex: 0 0 auto; gap: 7px; }
+.settings-skill-heading { min-width: 0; }
 
-.settings-skill-row p {
+.settings-skill-heading h3 {
   margin: 0;
+  font-size: 20px;
+  font-weight: 730;
+  line-height: 1.25;
 }
+
+.settings-skill-status { color: var(--assistant-muted); }
+.settings-skill-metadata { display: grid; gap: 4px; padding: 12px 0 14px; }
+.settings-skill-row p { margin: 0; }
 
 .settings-skill-path {
+  color: var(--assistant-muted);
   font-family: ui-monospace, monospace;
   font-size: 11px;
 }
 
-.settings-skill-optimization {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex: 1 1 auto;
-  gap: 8px;
-}
+.settings-skill-menu { position: relative; }
 
-.settings-skill-versions,
-.settings-skill-review {
-  margin-block-start: 0.55rem;
-}
-
-.settings-skill-versions summary {
+.settings-skill-icon,
+.assistant-root .assistant-drawer .ghost-button.settings-skill-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  color: var(--assistant-text);
+  background: var(--assistant-drawer-selection);
+  list-style: none;
   cursor: pointer;
 }
 
+.settings-skill-icon::-webkit-details-marker,
+.settings-skill-versions summary::-webkit-details-marker { display: none; }
+
+.settings-skill-menu-items {
+  position: absolute;
+  z-index: 1;
+  inset-inline-end: 0;
+  top: calc(100% + 4px);
+  padding: 4px;
+  border: 1px solid var(--assistant-drawer-rule);
+  border-radius: 7px;
+  background: var(--assistant-drawer-bg);
+  box-shadow: 0 4px 12px #0002;
+}
+
+.settings-skill-setting {
+  min-height: 38px;
+  padding: 6px 0;
+  border-block: 1px solid var(--assistant-drawer-rule);
+}
+
+.settings-skill-setting + .settings-skill-setting {
+  border-block-start: 0;
+}
+
+.settings-skill-candidate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px 9px;
+  margin-block: 14px 7px;
+  padding: 6px 8px;
+  border: 1px solid var(--assistant-drawer-warning-border);
+  border-radius: 7px;
+  background: var(--assistant-drawer-warning-bg);
+}
+
+.settings-skill-candidate strong {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--assistant-drawer-warning);
+}
+
+.settings-skill-candidate span { flex: 1 1 95px; }
+.settings-skill-candidate button { margin-inline-start: auto; }
+
+.settings-skill-header { flex-wrap: wrap; }
+
+.settings-skill-versions,
+.settings-skill-review {
+  margin-block-start: 12px;
+}
+
+.settings-skill-versions {
+  border-block: 1px solid var(--assistant-drawer-rule);
+}
+
+.settings-skill-versions summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-block: 8px;
+  list-style: none;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.settings-skill-versions[open] summary svg { transform: rotate(180deg); }
+.settings-skill-versions .settings-skill-header { padding-block: 4px; }
+.settings-skill-notice { padding: 12px 16px; }
+
 .settings-skill-review {
   display: grid;
-  gap: 0.45rem;
+  gap: 7px;
   min-width: 0;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--assistant-drawer-selection);
 }
 
 .settings-skill-diff {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.5rem;
+  gap: 8px;
 }
 
 .settings-skill-diff pre {
-  margin: 0.2rem 0 0;
-  padding: 0.4rem;
+  margin: 3px 0 0;
+  padding: 6px;
   max-height: 13rem;
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  border: 1px solid currentColor;
-  border-radius: 0.3rem;
+  border: 1px solid var(--assistant-drawer-control);
+  border-radius: 5px;
 }

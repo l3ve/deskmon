@@ -24,13 +24,13 @@ export class AssistantSettingsPanel {
   private assistantLogStatus: AssistantLogStatus | null = null;
   private assistantLogOperation: AssistantLogOperation | null = null;
   private readonly assistantLogToggle = element("input", "");
-  private readonly assistantLogState = element("span", "cli-tool-state");
-  private readonly assistantLogFeedback = element("p", "cli-tool-feedback error");
+  private readonly assistantLogState = element("span", "assistant-setting-note");
+  private readonly assistantLogFeedback = element("p", "assistant-setting-feedback error");
   private readonly assistantLogOpen = element("button", "ghost-button", "打开日志目录");
   private assistantPromptLoaded = false;
   private assistantPromptBusy = false;
   private readonly assistantPromptInput = element("textarea", "settings-assistant-prompt-input");
-  private readonly assistantPromptFeedback = element("p", "cli-tool-feedback");
+  private readonly assistantPromptFeedback = element("p", "assistant-setting-feedback");
   private readonly assistantPromptSave = element("button", "ghost-button", "保存");
   private readonly assistantPromptReset = element("button", "ghost-button", "恢复默认");
   private readonly permissionDefault = element("select", "settings-tool-permission");
@@ -38,7 +38,7 @@ export class AssistantSettingsPanel {
   private readonly permissionDirectoryForm = element("form", "settings-permission-add");
   private readonly permissionDirectoryPath = element("input", "settings-permission-path-input");
   private readonly permissionDirectoryLevel = element("select", "settings-tool-permission");
-  private readonly permissionFeedback = element("p", "cli-tool-feedback");
+  private readonly permissionFeedback = element("p", "assistant-setting-feedback");
   private permissionBusy = false;
   private readonly modelService = new ModelServicePanel();
   private readonly documentCollection = new DocumentCollectionPanel();
@@ -93,7 +93,7 @@ export class AssistantSettingsPanel {
   }
 
   private buildAssistantPanel(): HTMLElement {
-    const panel = element("section", "settings-panel settings-assistant-panel");
+    const panel = element("section", "settings-assistant-panel");
     this.loadStatus.setAttribute("role", "status");
     this.loadStatus.hidden = true;
     panel.append(
@@ -105,26 +105,28 @@ export class AssistantSettingsPanel {
   }
 
   private buildAssistantPromptSettings(): HTMLElement {
-    const form = element("form", "settings-assistant-form");
-    const label = element("label", "field-label", "System Prompt");
+    const form = element("form", "settings-assistant-form settings-assistant-prompt");
+    const label = element("label", "assistant-setting-title", "System Prompt");
     label.htmlFor = "settings-assistant-prompt";
     this.assistantPromptInput.id = label.htmlFor;
-    this.assistantPromptInput.rows = 7;
+    this.assistantPromptInput.rows = 6;
     this.assistantPromptInput.spellcheck = false;
     this.assistantPromptInput.disabled = true;
     this.assistantPromptSave.disabled = true;
     this.assistantPromptReset.disabled = true;
-    const description = element("p", "cli-tool-description", "保存后从下一轮对话生效。");
+    const description = element("p", "assistant-setting-note", "保存后从下一轮对话生效。");
     description.id = "settings-assistant-prompt-description";
     this.assistantPromptInput.setAttribute("aria-describedby", description.id);
-    const actions = element("div", "screenshot-directory-actions settings-assistant-actions");
+    const actions = element("div", "assistant-setting-actions");
     this.assistantPromptSave.type = "submit";
     this.assistantPromptSave.classList.add("assistant-primary");
     this.assistantPromptReset.type = "button";
     actions.append(this.assistantPromptReset, this.assistantPromptSave);
     this.assistantPromptFeedback.setAttribute("role", "status");
     this.assistantPromptFeedback.hidden = true;
-    form.append(label, this.assistantPromptInput, description, actions, this.assistantPromptFeedback);
+    const footer = element("div", "assistant-setting-line");
+    footer.append(description, actions);
+    form.append(label, this.assistantPromptInput, footer, this.assistantPromptFeedback);
     this.assistantPromptInput.addEventListener("input", () => {
       this.assistantPromptFeedback.hidden = true;
       this.renderAssistantPromptState();
@@ -146,11 +148,11 @@ export class AssistantSettingsPanel {
   }
 
   private buildToolPermissionSettings(): HTMLElement {
-    const section = element("section", "settings-assistant-form");
-    section.append(element("h3", "field-label", "工具权限"),
-      element("p", "cli-tool-description", "0–2 级按目录规则授权文件工具，Bash 可按次授权。3 级允许文件工具和 Bash 直接执行，Bash 可联网并使用当前系统账户的权限。"));
+    const section = element("section", "settings-assistant-form assistant-setting-columns");
+    const content = element("div", "assistant-setting-content");
+    section.append(element("h3", "assistant-setting-title", "工具权限"), content);
     const row = element("div", "settings-tool-permission-row");
-    const label = element("label", "field-label", "全局默认等级");
+    const label = element("label", "", "全局默认等级");
     this.permissionDefault.id = "permission-default-level";
     label.htmlFor = this.permissionDefault.id;
     this.fillPermissionLevels(this.permissionDefault);
@@ -162,8 +164,10 @@ export class AssistantSettingsPanel {
       void this.savePermissions({ defaultLevel });
     });
     row.append(label, this.permissionDefault);
-    section.append(row, element("h4", "field-label", "目录规则"),
-      element("p", "cli-tool-description", "包含子目录，子目录规则优先于父目录。使用规范化后的真实路径匹配。"), this.permissionDirectories);
+    content.append(row, element("p", "assistant-setting-note",
+      "0–2 级按目录规则授权文件工具，Bash 可按次授权。3 级允许文件工具和 Bash 直接执行，Bash 可联网并使用当前系统账户的权限。"),
+      element("h4", "assistant-setting-subheading", "目录规则"),
+      element("p", "assistant-setting-note", "包含子目录，子目录规则优先于父目录。使用规范化后的真实路径匹配。"), this.permissionDirectories);
     const form = this.permissionDirectoryForm;
     this.permissionDirectoryPath.placeholder = "绝对目录路径或 ~/ 路径";
     this.permissionDirectoryPath.setAttribute("aria-label", "授权目录路径");
@@ -191,7 +195,7 @@ export class AssistantSettingsPanel {
       void this.changePermissionDirectories(rules => [...rules, { path, level }], path);
     });
     this.permissionFeedback.setAttribute("role", "status");
-    section.append(form, this.permissionFeedback);
+    content.append(form, this.permissionFeedback);
     this.permissionDefault.disabled = true;
     form.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>("input, select, button")
       .forEach(control => { control.disabled = true; });
@@ -226,7 +230,7 @@ export class AssistantSettingsPanel {
     });
     this.permissionDirectories.replaceChildren();
     if (!rules) return;
-    if (!rules.directories.length) this.permissionDirectories.append(element("p", "cli-tool-description", "未配置目录规则，使用全局默认等级。"));
+    if (!rules.directories.length) this.permissionDirectories.append(element("p", "assistant-setting-note", "未配置目录规则，使用全局默认等级。"));
     for (const rule of rules.directories) {
       const row = element("div", "settings-permission-rule");
       const path = element("span", "settings-permission-path", rule.path);
@@ -287,29 +291,26 @@ export class AssistantSettingsPanel {
   }
 
   private buildAssistantLogSettings(): HTMLElement {
-    const section = element("div", "settings-assistant-log");
+    const section = element("section", "settings-assistant-form");
     const row = element("div", "settings-assistant-log-row");
-    const copy = element("div", "cli-tool-copy");
-    const label = element("label", "field-label", "AI 对话日志");
-    const description = element("p", "cli-tool-description", "开启后会在本机保存对话内容、模型请求和流式回复。");
+    const copy = element("div", "assistant-setting-content");
+    const label = element("label", "assistant-setting-title", "AI 对话日志");
+    const description = element("p", "assistant-setting-note", "开启后会在本机保存对话内容、模型请求和流式回复。");
     label.htmlFor = "settings-assistant-log-toggle";
     description.id = "settings-assistant-log-description";
     copy.append(label, description);
 
     const controls = element("div", "settings-assistant-log-controls");
-    const switchEl = element("span", "switch");
-    const track = element("span", "switch-track");
-    track.setAttribute("aria-hidden", "true");
     this.assistantLogToggle.id = label.htmlFor;
     this.assistantLogToggle.type = "checkbox";
+    this.assistantLogToggle.className = "assistant-toggle";
     this.assistantLogToggle.setAttribute("role", "switch");
     this.assistantLogToggle.setAttribute("aria-describedby", description.id);
-    switchEl.append(this.assistantLogToggle, track);
     this.assistantLogState.setAttribute("role", "status");
-    controls.append(this.assistantLogState, switchEl);
+    controls.append(this.assistantLogState, this.assistantLogToggle);
     row.append(copy, controls);
 
-    const actions = element("div", "screenshot-directory-actions settings-assistant-actions");
+    const actions = element("div", "assistant-setting-actions assistant-setting-actions-end");
     this.assistantLogOpen.type = "button";
     actions.append(this.assistantLogOpen);
     this.assistantLogFeedback.setAttribute("role", "status");

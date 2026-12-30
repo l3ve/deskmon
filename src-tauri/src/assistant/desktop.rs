@@ -134,15 +134,17 @@ fn full_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(window) = app.get_webview_window(WINDOW) {
         return Ok(window);
     }
-    WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("index.html#assistant".into()))
-        .title("AI 对话")
-        .inner_size(820.0, 700.0)
-        .min_inner_size(560.0, 480.0)
-        .center()
-        .resizable(true)
-        .visible(false)
-        .build()
-        .map_err(|err| err.to_string())
+    let builder =
+        WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("index.html#assistant".into()))
+            .title("AI 对话")
+            .inner_size(820.0, 700.0)
+            .min_inner_size(560.0, 480.0)
+            .center()
+            .resizable(true)
+            .visible(false);
+    #[cfg(target_os = "macos")]
+    let builder = builder.hidden_title(true);
+    builder.build().map_err(|err| err.to_string())
 }
 
 enum Reveal {

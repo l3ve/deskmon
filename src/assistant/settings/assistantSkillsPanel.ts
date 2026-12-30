@@ -1,18 +1,18 @@
 import "./assistantSkillsPanel.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { createElement, Folder, FolderPlus, Puzzle } from "lucide";
+import { ChevronDown, CircleAlert, createElement, Ellipsis, Folder, FolderPlus, Puzzle } from "lucide";
 import { listSkills, SKILLS_CHANGED_EVENT, type SkillEntry, type SkillReview } from "../skills";
-import { element } from "../dom";
+import { element, setActionIcon } from "../dom";
 
 export class AssistantSkillsPanel {
-  readonly element = element("section", "settings-assistant-form");
+  readonly element = element("section", "settings-skills");
   readonly importButton = element("button", "ghost-button assistant-primary", "导入文件夹");
   private readonly list = element("ul", "settings-skill-list");
   private readonly detail = element("section", "settings-skill-detail");
   private selectedId: string | null = null;
-  private readonly empty = element("p", "cli-tool-description", "正在读取 Skill…");
-  private readonly feedback = element("p", "cli-tool-feedback error");
+  private readonly empty = element("p", "assistant-setting-note settings-skill-notice", "正在读取 Skill…");
+  private readonly feedback = element("p", "assistant-setting-feedback settings-skill-notice error");
   private entries: SkillEntry[] | null = null;
   private busy = false;
   private request = 0;
@@ -21,7 +21,6 @@ export class AssistantSkillsPanel {
   private review: { id: string; version: string; value: SkillReview } | null = null;
 
   constructor() {
-    this.element.className = "settings-skills";
     this.list.setAttribute("aria-label", "已登记的 Skill");
     this.importButton.type = "button";
     this.importButton.prepend(createElement(FolderPlus, { width: 16, height: 16, "aria-hidden": "true" }));
@@ -95,13 +94,16 @@ export class AssistantSkillsPanel {
 
   private renderChoice(item: SkillEntry): HTMLElement {
     const row = element("li", "");
-    const select = element("button", "ghost-button settings-skill-choice");
+    const select = element("button", "settings-skill-choice");
     const copy = element("span", "");
     const state = item.unavailable ? "不可用" : item.evolution?.candidate ? "待判断" : item.enabled ? "已启用" : "已停用";
-    copy.append(element("strong", "", item.name), element("small", "", state));
+    const status = element("small", "", state);
+    status.classList.toggle("is-pending", !item.unavailable && Boolean(item.evolution?.candidate));
+    copy.append(element("strong", "", item.name), status);
     select.type = "button";
     select.disabled = this.busy;
     select.setAttribute("aria-label", item.name);
+    select.setAttribute("aria-description", state);
     select.setAttribute("aria-pressed", String(item.id === this.selectedId));
     select.append(createElement(Puzzle, { width: 19, height: 19, "aria-hidden": "true" }), copy);
     select.addEventListener("click", () => {
@@ -118,41 +120,67 @@ export class AssistantSkillsPanel {
 
   private renderSkill(item: SkillEntry): HTMLElement {
     const row = element("div", "settings-skill-row");
-    const header = element("div", "settings-skill-header");
-    const status = element("span", "cli-tool-state", item.unavailable ? "不可用" : item.enabled ? "已启用" : "已停用");
-    status.classList.toggle("success", item.enabled && !item.unavailable);
-    header.append(element("h3", "", item.name), status);
+    const header = element("div", "settings-skill-detail-header");
+    const heading = element("div", "settings-skill-heading");
+    heading.append(element("h3", "", item.name),
+      element("span", "settings-skill-status", item.unavailable ? "不可用" : item.enabled ? "已启用" : "已停用"));
+    header.append(heading, this.renderDetailActions(item));
     row.append(header);
-    if (item.description) row.append(element("p", "cli-tool-description", item.description));
-    row.append(element("p", "settings-skill-path", item.path));
-    if (item.unavailable) row.append(element("p", "cli-tool-feedback error", item.unavailable));
+    const metadata = element("div", "settings-skill-metadata");
+    if (item.description) metadata.append(element("p", "", item.description));
+    metadata.append(element("p", "settings-skill-path", item.path));
+    if (item.unavailable) metadata.append(element("p", "assistant-setting-feedback error", item.unavailable));
+    row.append(metadata);
 
-    const actions = element("div", "screenshot-directory-actions");
     const enabled = element("input", "");
     enabled.type = "checkbox";
     enabled.setAttribute("role", "switch");
     enabled.className = "assistant-toggle";
     enabled.checked = item.enabled;
     enabled.disabled = this.busy;
-    const enableLabel = element("label", "settings-skill-header", "启用 Skill");
+    const enableLabel = element("label", "settings-skill-setting", "启用 Skill");
     enableLabel.append(enabled);
     enabled.addEventListener("change", () => void this.perform(() => invoke<SkillEntry[]>("assistant_set_skill_enabled", {
       id: item.id, enabled: enabled.checked,
     })));
-    const folder = this.action("在 Finder 中打开", item.name, () => invoke<void>("assistant_open_skill_folder", { id: item.id }));
-    folder.prepend(createElement(Folder, { width: 16, height: 16, "aria-hidden": "true" }));
-    actions.append(folder, this.action("移除", item.name, () => invoke<SkillEntry[]>("assistant_remove_skill", { id: item.id })));
-    row.append(actions);
     row.append(enableLabel);
     this.renderEvolution(row, item);
     return row;
   }
 
+  private renderDetailActions(item: SkillEntry): HTMLElement {
+    const actions = element("div", "settings-skill-detail-actions");
+    const folder = this.action("在 Finder 中打开", item.name, () => invoke<void>("assistant_open_skill_folder", { id: item.id }));
+    folder.classList.add("assistant-icon-button", "settings-skill-icon");
+    setActionIcon(folder, `在 Finder 中打开 ${item.name}`, Folder);
+    const menu = element("details", "settings-skill-menu");
+    const summary = element("summary", "settings-skill-icon");
+    summary.setAttribute("aria-label", `更多操作 ${item.name}`);
+    summary.title = "更多操作";
+    summary.append(createElement(Ellipsis, { width: 19, height: 19, "aria-hidden": "true" }));
+    summary.addEventListener("click", () => summary.focus({ preventScroll: true }));
+    const remove = this.action("移除", item.name, () => invoke<SkillEntry[]>("assistant_remove_skill", { id: item.id }));
+    const menuItems = element("div", "settings-skill-menu-items");
+    menuItems.append(remove);
+    menu.append(summary, menuItems);
+    menu.addEventListener("focusout", event => {
+      if (!(event.relatedTarget instanceof Node) || !menu.contains(event.relatedTarget)) menu.open = false;
+    });
+    menu.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || !menu.open) return;
+      event.preventDefault();
+      event.stopPropagation();
+      menu.open = false;
+      summary.focus();
+    });
+    actions.append(folder, menu);
+    return actions;
+  }
+
   private renderEvolution(row: HTMLElement, item: SkillEntry): void {
     const evolution = item.evolution;
     if (!evolution) return;
-    const controls = element("div", "settings-skill-header");
-    const label = element("label", "settings-skill-optimization", "自动优化");
+    const label = element("label", "settings-skill-setting", "自动优化");
     const toggle = element("input", "assistant-toggle");
     toggle.type = "checkbox";
     toggle.checked = evolution.automatic;
@@ -163,18 +191,19 @@ export class AssistantSkillsPanel {
     });
     toggle.setAttribute("role", "switch");
     label.append(toggle);
-    controls.append(label);
-    if (evolution.current) {
-      controls.append(element("span", "cli-tool-description", `当前版本 · ${this.versionDate(evolution.current.at)}`));
-    }
-    row.append(controls);
+    row.append(label);
+    const version = element("div", "settings-skill-setting");
+    version.append(element("span", "", "当前版本"), element("span", "settings-skill-status",
+      evolution.current ? this.versionDate(evolution.current.at) : "暂无版本记录"));
+    row.append(version);
 
     const candidate = evolution.candidate;
     if (candidate) {
-      const pending = element("div", "settings-skill-header");
+      const pending = element("div", "settings-skill-candidate");
+      const title = element("strong", "", "待判断");
+      title.prepend(createElement(CircleAlert, { width: 16, height: 16, "aria-hidden": "true" }));
       pending.append(
-        element("span", "cli-tool-state", "待判断"),
-        element("span", "cli-tool-description", candidate.review.reason ?? candidate.reason),
+        title, element("span", "", candidate.review.reason ?? candidate.reason),
         this.action("查看改动", item.name, () => this.loadReview(item.id, candidate.id)),
       );
       row.append(pending);
@@ -182,7 +211,9 @@ export class AssistantSkillsPanel {
     if (evolution.history.length > 0) {
       const history = element("details", "settings-skill-versions");
       history.open = evolution.history.some(version => this.review?.id === item.id && this.review.version === version.id);
-      history.append(element("summary", "", "版本记录"));
+      const summary = element("summary", "", "版本记录");
+      summary.append(createElement(ChevronDown, { width: 16, height: 16, "aria-hidden": "true" }));
+      history.append(summary);
       for (const version of evolution.history) {
         const entry = element("div", "settings-skill-header");
         entry.append(
@@ -206,7 +237,7 @@ export class AssistantSkillsPanel {
     panel.append(element("strong", "", review.reason));
     if (review.review.reason) {
       const reason = review.review.status === "missingData" ? "缺少验证数据" : "验证手段不足";
-      panel.append(element("p", "cli-tool-description", `${reason} · ${review.review.reason}`));
+      panel.append(element("p", "assistant-setting-note", `${reason} · ${review.review.reason}`));
     }
     for (const file of review.changes) {
       const pair = element("div", "settings-skill-diff");

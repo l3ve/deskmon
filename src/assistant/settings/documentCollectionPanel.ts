@@ -29,32 +29,36 @@ export class DocumentCollectionPanel {
   private readonly choose = element("button", "ghost-button", "选择目录");
   private readonly remove = element("button", "ghost-button", "移除目录");
   private readonly defaultEnabled = element("input", "");
-  private readonly progress = element("p", "cli-tool-feedback");
+  private readonly progress = element("p", "assistant-setting-feedback settings-document-progress");
   private readonly issues = element("details", "settings-document-issues");
   private readonly issueSummary = element("summary", "");
   private readonly issueList = element("ul", "");
   private readonly model = element("div", "settings-document-model");
   private readonly retrievalMode = element("select", "settings-tool-permission");
   private readonly vectorOption = new Option("仅向量", "vector");
-  private readonly retrievalStatus = element("p", "cli-tool-feedback");
-  private readonly modelStatus = element("p", "cli-tool-feedback");
-  private readonly updateStatus = element("p", "cli-tool-feedback");
+  private readonly retrievalStatus = element("p", "assistant-setting-feedback");
+  private readonly modelStatus = element("p", "assistant-setting-feedback");
+  private readonly updateStatus = element("p", "assistant-setting-feedback");
   private readonly updateModel = element("button", "ghost-button", "更新模型");
   private readonly retryIndex = element("button", "ghost-button", "重试建立索引");
   private readonly downloadModel = element("button", "ghost-button", "下载模型");
-  readonly element = element("section", "settings-assistant-form");
+  readonly element = element("section", "settings-assistant-form assistant-setting-columns");
 
   constructor() {
-    const title = element("h3", "field-label", "资料集");
+    const title = element("h3", "assistant-setting-title", "资料集");
     this.choose.type = "button";
     this.remove.type = "button";
-    const actions = element("div", "screenshot-directory-actions");
+    const actions = element("div", "assistant-setting-actions");
     actions.append(this.choose, this.remove);
     this.defaultEnabled.type = "checkbox";
+    this.defaultEnabled.className = "assistant-toggle";
+    this.defaultEnabled.setAttribute("role", "switch");
     const defaultLabel = element("label", "settings-document-default");
-    defaultLabel.append(this.defaultEnabled, "新对话默认启用");
-    const description = element("p", "cli-tool-description",
+    defaultLabel.append("新对话默认启用", this.defaultEnabled);
+    const description = element("p", "assistant-setting-note",
       "Deskmon 在本机读取所选目录及其子目录。对话启用资料集后，每轮会先在本机检索。命中的原文片段可能随消息交给当前配置的模型服务。");
+    const usage = element("details", "assistant-setting-note settings-document-usage");
+    usage.append(element("summary", "", "资料集如何使用"), description);
     this.progress.setAttribute("role", "status");
     this.issues.append(this.issueSummary, this.issueList);
     this.downloadModel.type = "button";
@@ -66,10 +70,18 @@ export class DocumentCollectionPanel {
     this.retrievalStatus.setAttribute("role", "status");
     this.modelStatus.setAttribute("role", "status");
     this.updateStatus.setAttribute("role", "status");
-    const modelActions = element("div", "screenshot-directory-actions");
+    const modelActions = element("div", "assistant-setting-actions settings-document-model-actions");
     modelActions.append(this.downloadModel, this.updateModel, this.retryIndex);
-    this.model.append(element("h4", "field-label", "语义检索"), retrievalLabel, this.retrievalStatus, this.modelStatus, this.updateStatus, modelActions);
-    this.element.append(title, description, this.directory, actions, defaultLabel, this.progress, this.issues, this.model);
+    const retrievalRow = element("div", "settings-document-retrieval");
+    retrievalRow.append(retrievalLabel, this.modelStatus);
+    this.model.append(retrievalRow, this.retrievalStatus, this.updateStatus, modelActions);
+    const directoryRow = element("div", "assistant-setting-line settings-document-row");
+    const directoryInfo = element("div", "settings-document-info");
+    directoryInfo.append(this.directory, this.progress);
+    directoryRow.append(directoryInfo, actions);
+    const content = element("div", "assistant-setting-content");
+    content.append(directoryRow, defaultLabel, this.model, this.issues, usage);
+    this.element.append(title, content);
     this.choose.addEventListener("click", () => void this.change(chooseDocumentCollectionDirectory));
     this.remove.addEventListener("click", () => void this.change(removeDocumentCollectionDirectory));
     this.downloadModel.addEventListener("click", () => void this.change(downloadDocumentCollectionModel));

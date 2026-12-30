@@ -63,6 +63,7 @@ class AssistantController {
   private skillListError: string | null = null;
   private readingAttachments = false;
   private pendingTarget: ConversationTarget | null = null;
+  private sentTurn: { messageIndex: number; scrollTop?: number } | null = null;
   private documentCollection: DocumentCollectionChatState | null = null;
 
   private readonly drawer = new AssistantDrawer(() => this.openPendingRequest());
@@ -88,9 +89,8 @@ class AssistantController {
     openLink: this.openLink,
     copyCode: text => invoke<void>("assistant_copy_reply_code", { text }),
   }, render => {
-    const followingReply = this.isFollowingReply();
     render();
-    if (!this.revealTarget() && followingReply) this.scrollToReply();
+    if (!this.revealTarget()) this.revealSentTurn();
   });
   private readonly memory = new AssistantMemory();
   private readonly memorySelection = new MemorySelection(
@@ -130,7 +130,7 @@ class AssistantController {
     id => this.editor.insertAttachment(id), id => void this.removeAttachment(id, false),
   );
   private readonly collectionShelf = element("div", "assistant-document-collection");
-  private readonly collectionToggle = action("资料集", "assistant-shelf-insert");
+  private readonly collectionToggle = action("资料集");
   private readonly attachButton = action("添加附件");
   private readonly referenceButton = action("插入引用");
   private readonly collectionStatus = element("span", "");
@@ -438,9 +438,12 @@ class AssistantController {
     const previous = this.snapshot;
     if (previous && snapshot.revision <= previous.revision) return;
 
-    const followingReply = this.isFollowingReply();
+    const hasNewRequest = (snapshot.approval && snapshot.approval.id !== previous?.approval?.id)
+      || (snapshot.attachmentConflict && snapshot.attachmentConflict.id !== previous?.attachmentConflict?.id);
+    const revealRequest = hasNewRequest && this.isFollowingReply();
     const scopeChanged = previous && previous.scopeId !== snapshot.scopeId;
     this.snapshot = snapshot;
+    if (scopeChanged || snapshot.presentation !== "full") this.sentTurn = null;
     this.compactionViewer.currentChanged(snapshot.scopeId, snapshot.compactionResultId ?? null, snapshot.compacting);
     this.archiveReferences.update(snapshot.scopeId, snapshot.archiveReferences ?? []);
     if (scopeChanged) {
@@ -474,36 +477,34 @@ class AssistantController {
       this.scheduleDraftCheck();
     }
 
-    const messagesChanged = snapshot.messages.length !== previous?.messages.length ||
-      snapshot.messages.some((message, index) => {
-        const old = previous?.messages[index];
-        return message.text !== old?.text || message.completed !== old?.completed || message.replyId !== old?.replyId ||
-          message.totalTokens !== old?.totalTokens || message.webSearches?.length !== old?.webSearches?.length
-          || message.documentCitations?.length !== old?.documentCitations?.length;
-      });
     this.render();
     if (this.revealTarget()) return;
     if (scopeChanged) {
       this.stream.scrollTop = 0;
-    } else if ((messagesChanged || snapshot.approval?.id !== previous?.approval?.id
-      || snapshot.attachmentConflict?.id !== previous?.attachmentConflict?.id) && followingReply) {
-      this.scrollToReply();
+    } else if (revealRequest) {
+      const request = snapshot.attachmentConflict ? this.conflict : this.approval.root;
+      request.scrollIntoView({ block: "nearest" });
+    } else {
+      this.revealSentTurn();
     }
   }
 
   private async submit(): Promise<void> {
-    if (this.send.disabled || this.editor.isComposing) return;
+    const snapshot = this.snapshot;
+    if (!snapshot || this.send.disabled || this.editor.isComposing) return;
     const parts = prepareDraft(this.editor.draft);
     const version = this.editor.version;
-    const scope = this.snapshot?.scopeId;
+    const sentTurn = { messageIndex: snapshot.messages.length };
+    this.sentTurn = sentTurn;
     this.editor.focus();
     this.readingAttachments = attachmentIds(parts).size > 0;
     this.cancelDraftCheck();
-    await this.run<ContextUsage | null>("assistant_send", () => this.sharedDraft.flush(), usage => {
+    const sent = await this.run<ContextUsage | null>("assistant_send", () => this.sharedDraft.flush(), usage => {
       if (!usage) return true;
-      if (this.snapshot?.scopeId === scope && this.editor.version === version) this.exactUsage = usage;
+      if (this.snapshot?.scopeId === snapshot.scopeId && this.editor.version === version) this.exactUsage = usage;
       return false;
     });
+    if (!sent && this.sentTurn === sentTurn) this.sentTurn = null;
     this.readingAttachments = false;
     this.scheduleDraftCheck();
     this.removeUnusedAttachments();
@@ -773,6 +774,7 @@ class AssistantController {
   private revealTarget(): boolean {
     const target = this.pendingTarget;
     if (!target) return false;
+    this.sentTurn = null;
     switch (target.kind) {
       case "modelService":
         this.openAgentSettings(true);
@@ -817,17 +819,44 @@ class AssistantController {
     target.scrollIntoView({ block: "start" });
   }
 
+  private revealSentTurn(): void {
+    const { sentTurn, snapshot } = this;
+    if (!sentTurn || !snapshot || snapshot.messages[sentTurn.messageIndex]?.role !== "user") return;
+    if (this.drawer.dialog.open || (sentTurn.scrollTop !== undefined && Math.abs(this.stream.scrollTop - sentTurn.scrollTop) > 1)) {
+      this.sentTurn = null;
+      return;
+    }
+
+    const message = this.messages.children[sentTurn.messageIndex];
+    const reply = snapshot.messages[sentTurn.messageIndex + 1];
+    const replyBody = reply?.role === "assistant"
+      ? this.messages.children[sentTurn.messageIndex + 1]?.querySelector<HTMLElement>(".assistant-message-text")
+      : null;
+    const preview = replyBody && (replyBody.childElementCount || replyBody.textContent?.trim()) ? replyBody : null;
+    if (sentTurn.scrollTop === undefined || preview) {
+      const viewport = this.stream.getBoundingClientRect();
+      const start = message.getBoundingClientRect().top - viewport.top - 2;
+      const status = snapshot.replyRunning ? this.replyStatus : message;
+      let bottom = status.getBoundingClientRect().bottom;
+      if (preview) {
+        const bounds = preview.getBoundingClientRect();
+        const lineHeight = Number.parseFloat(getComputedStyle(preview).lineHeight);
+        bottom = Number.isFinite(lineHeight) ? bounds.top + 2 * lineHeight : bounds.bottom;
+      }
+      const end = bottom - viewport.bottom + 4;
+      // Keep the end of an oversized message beside the start of the reply.
+      this.stream.scrollTop += Math.max(end, Math.min(0, start));
+      sentTurn.scrollTop = this.stream.scrollTop;
+    }
+    if (preview || (!snapshot.replyRunning && !reply?.text.trim())) this.sentTurn = null;
+  }
+
   private isFollowingReply(): boolean {
     if (this.messages.contains(document.activeElement)) return false;
     if (this.stream.scrollHeight - this.stream.scrollTop - this.stream.clientHeight < 48) return true;
     const bounds = this.stream.getBoundingClientRect();
     const bottom = this.replyStatus.getBoundingClientRect().bottom;
     return bottom >= bounds.top && bottom <= bounds.bottom + 48;
-  }
-
-  private scrollToReply(): void {
-    const next = this.snapshot?.attachmentConflict ? this.conflict : this.snapshot?.approval ? this.approval.root : this.replyStatus;
-    next.scrollIntoView({ block: "nearest" });
   }
 
   private renderError(): void {
